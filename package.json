@@ -8,6 +8,7 @@
     "dev:web": "vite dev",
     "build": "vite build",
     "deploy": "vite build && wrangler deploy",
+    "test": "vitest run",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p worker/tsconfig.json && tsc --noEmit -p worker/tsconfig.test.json",
     "db:migrate:local": "wrangler d1 migrations apply order-shipment-db --local",
     "db:migrate:remote": "wrangler d1 migrations apply order-shipment-db --remote",
