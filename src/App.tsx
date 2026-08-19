@@ -3,6 +3,8 @@ import { Navigate, Route, Routes } from "react-router-dom";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import Layout from "./components/Layout";
 import LoginPage from "./pages/LoginPage";
+import DashboardPage from "./pages/DashboardPage";
+import AnomaliesPage from "./pages/AnomaliesPage";
 import ImportsPage from "./pages/ImportsPage";
 import OrdersPage from "./pages/OrdersPage";
 import ShipQueuePage from "./pages/ShipQueuePage";
@@ -43,7 +45,9 @@ export default function App() {
             </RequireAuth>
           }
         >
-          <Route path="/" element={<Navigate to="/ship-queue" replace />} />
+          <Route path="/" element={<Navigate to="/dashboard" replace />} />
+          <Route path="/dashboard" element={<DashboardPage />} />
+          <Route path="/anomalies" element={<AnomaliesPage />} />
           <Route path="/imports" element={<ImportsPage />} />
           <Route path="/orders" element={<OrdersPage />} />
           <Route path="/ship-queue" element={<ShipQueuePage />} />

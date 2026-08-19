@@ -10,9 +10,12 @@ import { shipQueueRoutes } from "./routes/shipQueue";
 import { shippingBatchesRoutes } from "./routes/shippingBatches";
 import { shipmentsRoutes } from "./routes/shipments";
 import { webhooksEasypostRoutes } from "./routes/webhooksEasypost";
+import { anomaliesRoutes } from "./routes/anomalies";
+import { dashboardRoutes } from "./routes/dashboard";
 import { getDb } from "./db/client";
 import { runHoldReleaseJob } from "./jobs/holdRelease";
 import { runEasyPostReconciliationJob } from "./jobs/easypostReconciliation";
+import { runAnomalyScanJob } from "./jobs/anomalyScan";
 
 const app = new Hono<AppEnv>();
 
@@ -33,6 +36,8 @@ app.route("/api/v1/ship-queue", shipQueueRoutes);
 app.route("/api/v1/shipping-batches", shippingBatchesRoutes);
 app.route("/api/v1/shipments", shipmentsRoutes);
 app.route("/api/v1/webhooks/easypost", webhooksEasypostRoutes);
+app.route("/api/v1/anomalies", anomaliesRoutes);
+app.route("/api/v1/dashboard", dashboardRoutes);
 
 app.onError((err, c) => {
   console.error(err);
@@ -45,13 +50,18 @@ export default {
   fetch: app.fetch,
   async scheduled(_event, env, ctx) {
     const db = getDb(env.DB);
-    const jobs = [runHoldReleaseJob(db), runEasyPostReconciliationJob(db, env.EASYPOST_API_KEY)];
+    // Anomaly scan runs last so it sees the results of the other two jobs
+    // from this same tick (spec: scan should run "after imports, shipment
+    // events... and scheduled runs").
     ctx.waitUntil(
-      Promise.allSettled(jobs).then((results) => {
-        for (const result of results) {
-          if (result.status === "rejected") console.error("scheduled job failed", result.reason);
-        }
-      }),
+      Promise.allSettled([runHoldReleaseJob(db), runEasyPostReconciliationJob(db, env.EASYPOST_API_KEY)])
+        .then((results) => {
+          for (const result of results) {
+            if (result.status === "rejected") console.error("scheduled job failed", result.reason);
+          }
+          return runAnomalyScanJob(db);
+        })
+        .catch((err) => console.error("anomaly scan failed", err)),
     );
   },
 } satisfies ExportedHandler<AppEnv["Bindings"]>;

@@ -1,5 +1,5 @@
 import type { Kysely } from "kysely";
-import type { Database, NormalizedShipmentStatus, Shipment } from "../db/types";
+import type { Database, NormalizedShipmentStatus, OrderStatus, Shipment } from "../db/types";
 import type { EasyPostTracker } from "./easypost";
 import { normalizeEasyPostStatus, detectAddressChangeRequired } from "./shipmentStatus";
 import { recordAudit } from "./audit";
@@ -104,6 +104,10 @@ export async function applyTrackerSnapshot(
 
   await db.updateTable("shipments").set(patch).where("id", "=", shipment.id).execute();
 
+  if (applyStatus || incomingStatus === "RETURN_TO_SENDER" || addressIssue) {
+    await propagateStatusToOrder(db, shipment.order_id, incomingStatus, nowIso);
+  }
+
   // Spec: return-to-sender is always high priority and creates an anomaly
   // immediately; address-change never silently overwrites the CET address —
   // it flags the shipment and requires an audited acknowledgment (handled
@@ -164,4 +168,73 @@ export async function applyTrackerSnapshot(
   }
 
   return { updated: applyStatus, newAnomalies };
+}
+
+const ORDER_POST_SHIPMENT_PRECEDENCE: Record<string, number> = {
+  LABEL_CREATED: 1,
+  IN_TRANSIT: 2,
+  DELIVERED: 3,
+};
+const ORDER_LOCKING_STATUSES = new Set<OrderStatus>(["RETURN_TO_SENDER", "CANCELED"]);
+
+function shipmentStatusToOrderStatus(status: NormalizedShipmentStatus): OrderStatus | null {
+  switch (status) {
+    case "NOT_CREATED":
+    case "LABEL_CREATED":
+      return "LABEL_CREATED";
+    case "PRE_TRANSIT":
+    case "IN_TRANSIT":
+    case "OUT_FOR_DELIVERY":
+      return "IN_TRANSIT";
+    case "DELIVERED":
+      return "DELIVERED";
+    case "DELIVERY_EXCEPTION":
+      return "DELIVERY_EXCEPTION";
+    case "ADDRESS_CHANGE_REQUIRED":
+      return "ADDRESS_CHANGE_REQUIRED";
+    case "RETURN_TO_SENDER":
+      return "RETURN_TO_SENDER";
+    case "CANCELED":
+      return "CANCELED";
+    default:
+      return null; // UNKNOWN: don't touch the order's status
+  }
+}
+
+/**
+ * Keeps orders.order_status in sync with shipment tracking so the order
+ * itself (not just its shipment record) reflects reality — order search,
+ * the dashboard, and the ship-history timeline all read order_status
+ * directly. Uses the same "never regress, exceptions lock" shape as
+ * shouldApplyNewStatus, but over the order's own (wider) status enum.
+ */
+async function propagateStatusToOrder(
+  db: Kysely<Database>,
+  orderId: string,
+  incomingShipmentStatus: NormalizedShipmentStatus,
+  nowIso: string,
+): Promise<void> {
+  const mapped = shipmentStatusToOrderStatus(incomingShipmentStatus);
+  if (!mapped) return;
+
+  const order = await db.selectFrom("orders").select(["order_status"]).where("id", "=", orderId).executeTakeFirst();
+  if (!order) return;
+
+  const current = order.order_status;
+  if (ORDER_LOCKING_STATUSES.has(current)) return; // locked, nothing auto-overrides it
+
+  let shouldApply: boolean;
+  if (ORDER_LOCKING_STATUSES.has(mapped)) {
+    shouldApply = true;
+  } else if (mapped === "DELIVERY_EXCEPTION" || mapped === "ADDRESS_CHANGE_REQUIRED") {
+    shouldApply = true;
+  } else {
+    const currentRank = ORDER_POST_SHIPMENT_PRECEDENCE[current] ?? 0;
+    const mappedRank = ORDER_POST_SHIPMENT_PRECEDENCE[mapped] ?? 0;
+    shouldApply = mappedRank >= currentRank;
+  }
+
+  if (shouldApply && mapped !== current) {
+    await db.updateTable("orders").set({ order_status: mapped, updated_at: nowIso }).where("id", "=", orderId).execute();
+  }
 }

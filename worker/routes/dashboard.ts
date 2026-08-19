@@ -1,0 +1,104 @@
+import { Hono } from "hono";
+import { getDb } from "../db/client";
+import { currentCentralDateKey } from "../lib/centralTime";
+import { requireAuth, type AppEnv } from "../middleware/auth";
+
+export const dashboardRoutes = new Hono<AppEnv>();
+dashboardRoutes.use("*", requireAuth);
+
+const PENDING_STATUSES = ["ON_HOLD", "READY_TO_SHIP", "BATCHED", "LABEL_CREATED"] as const;
+const SHIPPED_STATUSES = ["IN_TRANSIT", "DELIVERED", "DELIVERY_EXCEPTION", "ADDRESS_CHANGE_REQUIRED", "RETURN_TO_SENDER"] as const;
+
+dashboardRoutes.get("/", async (c) => {
+  const db = getDb(c.env.DB);
+  const todayKey = currentCentralDateKey();
+  const yearStart = `${todayKey.slice(0, 4)}-01-01T00:00:00.000Z`;
+
+  // Area 1: orders received but not shipped (spec §10.1)
+  const notShippedRows = await db
+    .selectFrom("orders")
+    .select(["order_status", "created_at"])
+    .where("import_mode", "=", "OPERATIONAL")
+    .where("order_status", "in", [...PENDING_STATUSES])
+    .execute();
+
+  const notShippedByStatus: Record<string, number> = {};
+  let oldestAgeDays: number | null = null;
+  for (const r of notShippedRows) {
+    notShippedByStatus[r.order_status] = (notShippedByStatus[r.order_status] ?? 0) + 1;
+    const ageDays = Math.floor((Date.now() - new Date(r.created_at).getTime()) / 86_400_000);
+    if (oldestAgeDays === null || ageDays > oldestAgeDays) oldestAgeDays = ageDays;
+  }
+
+  // Area 2: orders shipped year to date (spec §10.2)
+  const shippedYtdRows = await db
+    .selectFrom("shipments")
+    .innerJoin("orders", "orders.id", "shipments.order_id")
+    .select(["shipments.shipped_at"])
+    .where("shipments.shipped_at", ">=", yearStart)
+    .where("orders.import_mode", "=", "OPERATIONAL")
+    .execute();
+
+  const monthlyTrend: Record<string, number> = {};
+  for (const r of shippedYtdRows) {
+    if (!r.shipped_at) continue;
+    const month = r.shipped_at.slice(0, 7);
+    monthlyTrend[month] = (monthlyTrend[month] ?? 0) + 1;
+  }
+
+  // Area 3: state breakdown (spec §10.3)
+  const stateRows = await db
+    .selectFrom("orders")
+    .select(["state", "order_status"])
+    .where("import_mode", "=", "OPERATIONAL")
+    .execute();
+
+  const byState: Record<string, { received: number; pending: number; shipped: number }> = {};
+  for (const r of stateRows) {
+    byState[r.state] ??= { received: 0, pending: 0, shipped: 0 };
+    const bucket = byState[r.state]!;
+    bucket.received += 1;
+    if ((PENDING_STATUSES as readonly string[]).includes(r.order_status)) bucket.pending += 1;
+    else if ((SHIPPED_STATUSES as readonly string[]).includes(r.order_status)) bucket.shipped += 1;
+  }
+
+  // Area 4: top 5 possible errors (spec §10.4) — never invent findings; if
+  // fewer than 5 valid OPEN anomalies exist, show fewer.
+  const topAnomalies = await db
+    .selectFrom("anomalies")
+    .selectAll()
+    .where("status", "=", "OPEN")
+    .orderBy("severity", "desc")
+    .orderBy("last_detected_at", "desc")
+    .limit(5)
+    .execute();
+
+  // Data freshness (spec §9)
+  const [lastCetUpload, jobRuns] = await Promise.all([
+    db
+      .selectFrom("import_batches")
+      .select("uploaded_at")
+      .where("import_mode", "=", "OPERATIONAL")
+      .orderBy("uploaded_at", "desc")
+      .executeTakeFirst(),
+    db.selectFrom("job_runs").selectAll().execute(),
+  ]);
+
+  return c.json({
+    receivedNotShipped: {
+      total: notShippedRows.length,
+      oldestAgeDays,
+      byStatus: notShippedByStatus,
+    },
+    shippedYtd: {
+      total: shippedYtdRows.length,
+      monthlyTrend,
+    },
+    stateBreakdown: byState,
+    topAnomalies,
+    dataFreshness: {
+      lastCetUpload: lastCetUpload?.uploaded_at ?? null,
+      jobs: jobRuns,
+    },
+  });
+});
