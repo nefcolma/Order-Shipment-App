@@ -7,6 +7,7 @@ import ImportsPage from "./pages/ImportsPage";
 import OrdersPage from "./pages/OrdersPage";
 import ShipQueuePage from "./pages/ShipQueuePage";
 import ShippingBatchesPage from "./pages/ShippingBatchesPage";
+import AccountSettingsPage from "./pages/AccountSettingsPage";
 import HoldRulesPage from "./pages/admin/HoldRulesPage";
 import UsersPage from "./pages/admin/UsersPage";
 import AuditLogPage from "./pages/admin/AuditLogPage";
@@ -47,6 +48,7 @@ export default function App() {
           <Route path="/orders" element={<OrdersPage />} />
           <Route path="/ship-queue" element={<ShipQueuePage />} />
           <Route path="/shipping-batches" element={<ShippingBatchesPage />} />
+          <Route path="/account" element={<AccountSettingsPage />} />
           <Route
             path="/admin/hold-rules"
             element={

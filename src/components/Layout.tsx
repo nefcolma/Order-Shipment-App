@@ -47,6 +47,9 @@ export default function Layout() {
               {user?.email} · {user?.role}
             </div>
           </div>
+          <NavLink to="/account" className={({ isActive }) => `sidebar-link${isActive ? " active" : ""}`} style={{ padding: "0.4rem 0.5rem" }}>
+            Account settings
+          </NavLink>
           <button type="button" className="btn" onClick={() => logout()}>
             Log out
           </button>

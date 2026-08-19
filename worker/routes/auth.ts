@@ -135,3 +135,39 @@ authRoutes.post("/logout", requireAuth, async (c) => {
 authRoutes.get("/me", requireAuth, async (c) => {
   return c.json(publicUser(c.get("user")));
 });
+
+authRoutes.post("/change-password", requireAuth, async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const currentPassword = typeof body?.current_password === "string" ? body.current_password : "";
+  const newPassword = typeof body?.new_password === "string" ? body.new_password : "";
+
+  if (!isPasswordStrongEnough(newPassword)) {
+    return c.json({ error: "INVALID_INPUT", message: "New password must be at least 12 characters." }, 400);
+  }
+
+  const user = c.get("user");
+  const db = getDb(c.env.DB);
+  const fullUser = await db.selectFrom("users").selectAll().where("id", "=", user.id).executeTakeFirstOrThrow();
+
+  const ok = await verifyPassword(currentPassword, fullUser.password_hash);
+  if (!ok) {
+    return c.json({ error: "INVALID_CREDENTIALS", message: "Current password is incorrect." }, 401);
+  }
+
+  const newHash = await hashPassword(newPassword);
+  await db
+    .updateTable("users")
+    .set({ password_hash: newHash, updated_at: new Date().toISOString() })
+    .where("id", "=", user.id)
+    .execute();
+
+  await recordAudit(db, {
+    userId: user.id,
+    action: "PASSWORD_CHANGED",
+    entityType: "USER",
+    entityId: user.id,
+    correlationId: c.get("correlationId"),
+  });
+
+  return c.json({ ok: true });
+});
