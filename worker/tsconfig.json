@@ -11,7 +11,7 @@
     "resolveJsonModule": true,
     "isolatedModules": true,
     "noEmit": true,
-    "types": ["@cloudflare/workers-types", "./worker-configuration.d.ts"]
+    "types": ["@cloudflare/workers-types", "../worker-configuration.d.ts"]
   },
   "include": ["../worker", "../worker-configuration.d.ts"]
 }

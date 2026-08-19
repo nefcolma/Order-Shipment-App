@@ -1,0 +1,393 @@
+import type { Generated, Insertable, Selectable, Updateable } from "kysely";
+
+type Bool = 0 | 1;
+type ISODate = string;
+
+export interface UsersTable {
+  id: string;
+  name: string;
+  email: string;
+  password_hash: string;
+  role: "OPERATIONS" | "ADMIN";
+  active: Generated<Bool>;
+  last_login_at: string | null;
+  created_at: Generated<ISODate>;
+  updated_at: Generated<ISODate>;
+}
+
+export interface SessionsTable {
+  id: string;
+  user_id: string;
+  created_at: Generated<ISODate>;
+  expires_at: ISODate;
+  ip_address: string | null;
+  user_agent: string | null;
+}
+
+export interface LoginAttemptsTable {
+  id: string;
+  email: string;
+  success: Bool;
+  ip_address: string | null;
+  attempted_at: Generated<ISODate>;
+}
+
+export type HoldRuleState = "AZ" | "OR" | "TX" | "WA" | "CA" | "FL" | "NV";
+
+export interface HoldRulesTable {
+  id: string;
+  state: string;
+  nominal_business_days: number;
+  allowed_variance_days: Generated<number>;
+  effective_from: ISODate;
+  effective_to: ISODate | null;
+  active: Generated<Bool>;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: Generated<ISODate>;
+  updated_at: Generated<ISODate>;
+}
+
+export type ImportMode = "OPERATIONAL" | "HISTORICAL_BACKFILL";
+export type ImportBatchStatus =
+  | "UPLOADED"
+  | "VALIDATING"
+  | "REJECTED"
+  | "IMPORTED"
+  | "IMPORTED_WITH_WARNINGS"
+  | "FAILED";
+
+export interface ImportBatchesTable {
+  id: string;
+  import_mode: ImportMode;
+  original_filename: string;
+  file_hash: string;
+  storage_location: string;
+  uploaded_by: string;
+  uploaded_at: Generated<ISODate>;
+  status: ImportBatchStatus;
+  total_rows: Generated<number>;
+  imported_rows: Generated<number>;
+  duplicate_rows: Generated<number>;
+  error_rows: Generated<number>;
+  immediate_queue_rows: Generated<number>;
+  held_rows: Generated<number>;
+  prior_batch_id: string | null;
+  completed_at: string | null;
+}
+
+export type OrderStatus =
+  | "ON_HOLD"
+  | "READY_TO_SHIP"
+  | "BATCHED"
+  | "LABEL_CREATED"
+  | "IN_TRANSIT"
+  | "DELIVERED"
+  | "HISTORICAL_UNRECONCILED"
+  | "DELIVERY_EXCEPTION"
+  | "ADDRESS_CHANGE_REQUIRED"
+  | "RETURN_TO_SENDER"
+  | "CANCELED";
+
+export interface OrdersTable {
+  id: string;
+  contract_number: string;
+
+  sale_date: string | null;
+  sale_entry_date: string;
+
+  purchaser_name: string | null;
+  primary_street_address: string | null;
+  secondary_address: string | null;
+  city: string | null;
+  state_raw: string | null;
+  state: string;
+  zip: string | null;
+
+  primary_phone_raw: string | null;
+  primary_phone_normalized: string | null;
+  email_raw: string | null;
+  email_normalized: string | null;
+
+  beneficiary_name: string | null;
+  beneficiary_last_name: string | null;
+  beneficiary_first_name: string | null;
+  beneficiary_middle_name: string | null;
+  beneficiary_prefix: string | null;
+
+  sales_type_cd: string | null;
+  sales_status_cd: string | null;
+  sales_need_type_cd: string | null;
+  special_comments: string | null;
+
+  shipping_recipient_name: string;
+  shipping_recipient_source: "PURCHASER" | "BENEFICIARY" | "MANUAL";
+
+  hold_rule_id: string | null;
+  hold_days_applied: Generated<number>;
+  hold_override_days: number | null;
+  hold_override_reason: string | null;
+  hold_override_by: string | null;
+  hold_override_at: string | null;
+
+  eligible_ship_at: ISODate;
+  queue_entered_at: string | null;
+
+  order_status: OrderStatus;
+
+  import_mode: ImportMode;
+  source_import_batch_id: string;
+  source_row_number: number;
+  raw_source_row: string;
+
+  active_shipping_batch_id: string | null;
+
+  created_at: Generated<ISODate>;
+  updated_at: Generated<ISODate>;
+}
+
+export type ImportIssueCode =
+  | "MISSING_REQUIRED_FIELD"
+  | "INVALID_DATE"
+  | "INVALID_STATE"
+  | "NO_HOLD_RULE"
+  | "INVALID_ZIP"
+  | "DUPLICATE_IN_FILE"
+  | "DUPLICATE_EXISTING_ORDER"
+  | "CONFLICTING_DUPLICATE"
+  | "FILE_SCHEMA_MISMATCH"
+  | "UNSAFE_FILE"
+  | "LATE_ORDER_RECEIVED";
+
+export interface ImportIssuesTable {
+  id: string;
+  import_batch_id: string;
+  row_number: number;
+  contract_number: string | null;
+  field_name: string | null;
+  issue_code: ImportIssueCode;
+  severity: "LOW" | "MEDIUM" | "HIGH";
+  message: string;
+  incoming_value: string | null;
+  existing_order_id: string | null;
+  resolved_at: string | null;
+  resolved_by: string | null;
+  resolution_notes: string | null;
+  created_at: Generated<ISODate>;
+}
+
+export interface ShippingBatchesTable {
+  id: string;
+  batch_number: string;
+  business_date: string;
+  status: "GENERATING" | "COMPLETE" | "FAILED" | "VOIDED";
+  generated_by: string;
+  generated_at: Generated<ISODate>;
+  report_version: Generated<number>;
+  order_count: Generated<number>;
+  idempotency_key: string | null;
+  voided_at: string | null;
+  voided_by: string | null;
+  void_reason: string | null;
+}
+
+export interface ShippingBatchOrdersTable {
+  shipping_batch_id: string;
+  order_id: string;
+  added_at: Generated<ISODate>;
+}
+
+export interface ReportFilesTable {
+  id: string;
+  shipping_batch_id: string;
+  template_key: "REPORT_1" | "REPORT_2" | "REPORT_3" | "REPORT_4";
+  version: Generated<number>;
+  format: "XLSX" | "CSV";
+  storage_location: string;
+  checksum: string;
+  row_count: Generated<number>;
+  generated_by: string;
+  generated_at: Generated<ISODate>;
+}
+
+export type NormalizedShipmentStatus =
+  | "NOT_CREATED"
+  | "LABEL_CREATED"
+  | "PRE_TRANSIT"
+  | "IN_TRANSIT"
+  | "OUT_FOR_DELIVERY"
+  | "DELIVERED"
+  | "DELIVERY_EXCEPTION"
+  | "ADDRESS_CHANGE_REQUIRED"
+  | "RETURN_TO_SENDER"
+  | "CANCELED"
+  | "UNKNOWN";
+
+export interface ShipmentsTable {
+  id: string;
+  order_id: string;
+  shipping_batch_id: string | null;
+  provider: Generated<string>;
+  provider_shipment_id: string | null;
+  provider_tracker_id: string | null;
+  carrier: string | null;
+  tracking_number: string | null;
+  normalized_status: Generated<NormalizedShipmentStatus>;
+  provider_status: string | null;
+  label_created_at: string | null;
+  shipped_at: string | null;
+  delivered_at: string | null;
+  return_to_sender: Generated<Bool>;
+  address_change_required: Generated<Bool>;
+  address_change_acknowledged_at: string | null;
+  address_change_acknowledged_by: string | null;
+  provider_detail: string | null;
+  sync_stale: Generated<Bool>;
+  last_synced_at: string | null;
+  created_at: Generated<ISODate>;
+  updated_at: Generated<ISODate>;
+}
+
+export interface ShipmentEventsTable {
+  id: string;
+  shipment_id: string;
+  provider_event_id: string | null;
+  event_type: string | null;
+  provider_status: string | null;
+  normalized_status: string | null;
+  event_time: ISODate;
+  received_at: Generated<ISODate>;
+  raw_payload: string | null;
+}
+
+export interface InvoicesTable {
+  id: string;
+  invoice_number: string;
+  contract_number: string;
+  order_id: string | null;
+  invoice_date: string | null;
+  amount: number | null;
+  currency: Generated<string>;
+  source_import_batch_id: string | null;
+  reconciliation_status: Generated<"PENDING" | "MATCHED" | "DISCREPANCY" | "RESOLVED">;
+  created_at: Generated<ISODate>;
+}
+
+export interface PaymentStatusSnapshotsTable {
+  id: string;
+  order_id: string | null;
+  invoice_id: string | null;
+  odoo_record_id: string | null;
+  raw_odoo_status: string | null;
+  normalized_payment_status:
+    | "UNKNOWN"
+    | "UNPAID"
+    | "PARTIALLY_PAID"
+    | "PAID"
+    | "OVERDUE"
+    | "CANCELED"
+    | "REVERSED"
+    | null;
+  amount_due: number | null;
+  amount_paid: number | null;
+  synced_at: Generated<ISODate>;
+}
+
+export interface ReconciliationFindingsTable {
+  id: string;
+  finding_type: string;
+  order_id: string | null;
+  invoice_id: string | null;
+  severity: "LOW" | "MEDIUM" | "HIGH";
+  message: string;
+  status: Generated<"OPEN" | "RESOLVED" | "DISMISSED">;
+  resolved_at: string | null;
+  resolved_by: string | null;
+  resolution_notes: string | null;
+  created_at: Generated<ISODate>;
+}
+
+export interface AnomaliesTable {
+  id: string;
+  finding_type: string;
+  scope: string | null;
+  severity: "LOW" | "MEDIUM" | "HIGH";
+  confidence: number | null;
+  title: string;
+  explanation: string | null;
+  evidence: string;
+  recommended_action: string | null;
+  affected_record_count: Generated<number>;
+  status: Generated<"OPEN" | "RESOLVED" | "DISMISSED">;
+  first_detected_at: Generated<ISODate>;
+  last_detected_at: Generated<ISODate>;
+  resolved_at: string | null;
+  resolved_by: string | null;
+  resolution_notes: string | null;
+  generator_type: "RULE" | "STATISTICAL" | "AI";
+  generator_version: string | null;
+}
+
+export interface AuditLogTable {
+  id: string;
+  user_id: string | null;
+  action: string;
+  entity_type: string;
+  entity_id: string | null;
+  previous_values: string | null;
+  new_values: string | null;
+  reason: string | null;
+  timestamp: Generated<ISODate>;
+  request_correlation_id: string | null;
+}
+
+export interface JobRunsTable {
+  job_name: string;
+  last_run_at: string | null;
+  last_success_at: string | null;
+  last_status: string | null;
+  last_error: string | null;
+  last_detail: string | null;
+}
+
+export interface Database {
+  users: UsersTable;
+  sessions: SessionsTable;
+  login_attempts: LoginAttemptsTable;
+  hold_rules: HoldRulesTable;
+  import_batches: ImportBatchesTable;
+  orders: OrdersTable;
+  import_issues: ImportIssuesTable;
+  shipping_batches: ShippingBatchesTable;
+  shipping_batch_orders: ShippingBatchOrdersTable;
+  report_files: ReportFilesTable;
+  shipments: ShipmentsTable;
+  shipment_events: ShipmentEventsTable;
+  invoices: InvoicesTable;
+  payment_status_snapshots: PaymentStatusSnapshotsTable;
+  reconciliation_findings: ReconciliationFindingsTable;
+  anomalies: AnomaliesTable;
+  audit_log: AuditLogTable;
+  job_runs: JobRunsTable;
+}
+
+export type User = Selectable<UsersTable>;
+export type NewUser = Insertable<UsersTable>;
+export type UserUpdate = Updateable<UsersTable>;
+
+export type Order = Selectable<OrdersTable>;
+export type NewOrder = Insertable<OrdersTable>;
+export type OrderUpdate = Updateable<OrdersTable>;
+
+export type HoldRule = Selectable<HoldRulesTable>;
+export type NewHoldRule = Insertable<HoldRulesTable>;
+
+export type ImportBatch = Selectable<ImportBatchesTable>;
+export type NewImportBatch = Insertable<ImportBatchesTable>;
+
+export type ImportIssue = Selectable<ImportIssuesTable>;
+export type NewImportIssue = Insertable<ImportIssuesTable>;
+
+export type ShippingBatch = Selectable<ShippingBatchesTable>;
+export type Shipment = Selectable<ShipmentsTable>;
+export type Anomaly = Selectable<AnomaliesTable>;

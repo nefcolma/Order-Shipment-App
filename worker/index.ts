@@ -1,15 +1,31 @@
 import { Hono } from "hono";
+import type { AppEnv } from "./middleware/auth";
+import { authRoutes } from "./routes/auth";
+import { holdRulesRoutes } from "./routes/admin/holdRules";
+import { usersRoutes } from "./routes/admin/users";
+import { auditLogRoutes } from "./routes/auditLog";
 
-export type Env = {
-  DB: D1Database;
-  FILES: R2Bucket;
-  ASSETS: Fetcher;
-};
+const app = new Hono<AppEnv>();
 
-const app = new Hono<{ Bindings: Env }>();
+app.use("*", async (c, next) => {
+  c.set("correlationId", crypto.randomUUID());
+  await next();
+});
 
 app.get("/api/health", (c) => c.json({ ok: true, time: new Date().toISOString() }));
 
+app.route("/api/v1/auth", authRoutes);
+app.route("/api/v1/admin/hold-rules", holdRulesRoutes);
+app.route("/api/v1/admin/users", usersRoutes);
+app.route("/api/v1/audit-log", auditLogRoutes);
+
+app.onError((err, c) => {
+  console.error(err);
+  return c.json({ error: "INTERNAL_ERROR", message: "Something went wrong." }, 500);
+});
+
+app.notFound((c) => c.json({ error: "NOT_FOUND" }, 404));
+
 export default {
   fetch: app.fetch,
-} satisfies ExportedHandler<Env>;
+} satisfies ExportedHandler<AppEnv["Bindings"]>;
