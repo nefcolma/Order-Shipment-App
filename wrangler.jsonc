@@ -14,7 +14,7 @@
     {
       "binding": "DB",
       "database_name": "order-shipment-db",
-      "database_id": "REPLACE_WITH_REAL_ID_AFTER_D1_CREATE",
+      "database_id": "545faca1-6387-4594-8448-eafdafeb45ee",
       "migrations_dir": "./migrations"
     }
   ],

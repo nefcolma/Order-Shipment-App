@@ -1,4 +1,10 @@
-const PBKDF2_ITERATIONS = 210_000;
+// 100,000 is the Workers runtime's hard ceiling for PBKDF2 (Web Crypto
+// throws NotSupportedError above it — a documented DoS-prevention limit).
+// OWASP's general PBKDF2-SHA256 guidance is higher (~210k+), but this is the
+// actual platform maximum, confirmed by a real production failure the first
+// time this ran outside local dev's simulator (which doesn't enforce the
+// cap, so this bug was invisible until the first real deploy).
+const PBKDF2_ITERATIONS = 100_000;
 const SALT_BYTES = 16;
 const KEY_BITS = 256;
 

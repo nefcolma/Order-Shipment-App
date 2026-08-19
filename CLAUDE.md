@@ -111,15 +111,38 @@ Desktop — never commit them to the repo (private, contain real PII).
   inserts. Confirmed working for both an 8-row and a 63-row real import.
   Re-test this if ever revisiting multi-row inserts — may be fixed in a
   later wrangler/miniflare version, or may also affect real (non-local) D1.
+- **The Workers runtime hard-caps PBKDF2 at 100,000 iterations** — Web
+  Crypto throws `NotSupportedError: Pbkdf2 failed: iteration counts above
+  100000 are not supported` above that (a documented DoS-prevention limit).
+  `wrangler dev`'s local simulator does **not** enforce this — the original
+  210,000-iteration constant (following OWASP's general guidance, higher
+  than Workers actually allows) worked perfectly in every local test and
+  only failed the first time it ran on the real platform, on the very
+  first production bootstrap call. Always sanity-check platform-specific
+  runtime limits like this against real Workers, not just local dev, before
+  they're load-bearing. Fixed by lowering `PBKDF2_ITERATIONS` in
+  `worker/lib/passwords.ts` to 100,000 (the actual ceiling).
 
 ## Repo / deploy status
 
-- GitHub remote (`nefcolma/Order-Shipment-App`) not yet connected — local `gh`
-  and SSH auth are both broken (`gh auth status` shows invalid token, SSH gets
-  "Permission denied (publickey)"). User needs to fix auth (or push manually)
-  before this can be pushed.
-- Never deployed to Cloudflare yet — no real D1 database or R2 bucket created
-  in the account, `wrangler.jsonc`'s `database_id` is still a placeholder.
+- **Live**: https://order-shipment-app.neftali-7ee.workers.dev (Cloudflare
+  account: Neftali@colma.com's Account). D1 database `order-shipment-db`
+  (id `545faca1-6387-4594-8448-eafdafeb45ee`) and R2 bucket
+  `order-shipment-files` created and migrated. `EASYPOST_API_KEY` and
+  `EASYPOST_WEBHOOK_SECRET` set as Worker secrets (production-mode EasyPost
+  key — real key, not a sandbox one). EasyPost webhook `hook_
+  579211aa9c0c11f1b8466f83aad53f09` registered against the real deployed
+  URL. Admin account bootstrapped immediately after first successful
+  deploy (`neftali@updurns.com`) to close the window where the
+  self-disabling bootstrap endpoint would otherwise be reachable by anyone
+  who found the URL first.
+- GitHub remote (`nefcolma/Order-Shipment-App`, private) connected via a
+  user-supplied classic PAT (`gh auth login --with-token`, stored in the
+  system keychain by `gh` itself — never written to a file in this repo).
+  Pushed to `main`.
+- Redeploy after any change: `npm run build && npx wrangler deploy`.
+  Re-run `npx wrangler d1 migrations apply order-shipment-db --remote`
+  after adding new migration files.
 
 ## Milestone status
 
