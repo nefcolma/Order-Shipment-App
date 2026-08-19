@@ -90,6 +90,27 @@ Desktop — never commit them to the repo (private, contain real PII).
 - `npx wrangler d1 migrations apply order-shipment-db --local` works fully
   offline (no Cloudflare account needed) — use this for all schema iteration;
   only needs real `wrangler login` at actual deploy time.
+- **`kysely-d1`'s `.transaction()`/`.beginTransaction()` throws `"Transactions
+  are not supported yet."`** (checked directly in
+  `node_modules/kysely-d1/dist/index.js` — not just undocumented, actually
+  unimplemented). For anything the spec requires atomic (e.g. CET import:
+  batch record + orders + issues must commit together or not at all), build
+  each statement with Kysely for type safety via `.compile()` (never touches
+  the DB) and execute the array through D1's own native `env.DB.batch()`,
+  which Cloudflare's docs confirm is a true atomic transaction. See
+  `worker/db/batch.ts` (`runAtomicBatch`).
+- **Inside a `d1.batch()` call, avoid Kysely's chunked multi-row
+  `INSERT ... VALUES (...), (...), ...` shape** — hit `"too many SQL
+  variables at offset 1002"` in local dev with only ~295 total bound
+  parameters across 2 statements (SQLite's real limit is ~999, so this
+  wasn't an actual parameter-count problem — something about multi-row
+  VALUES specifically, mixed with another statement, inside one batch() call
+  breaks the local D1 simulator's parameter counting). Fixed by switching to
+  Cloudflare's own documented bulk-insert pattern instead: one statement per
+  row (same SQL shape, different bound params), not chunked multi-row
+  inserts. Confirmed working for both an 8-row and a 63-row real import.
+  Re-test this if ever revisiting multi-row inserts — may be fixed in a
+  later wrangler/miniflare version, or may also affect real (non-local) D1.
 
 ## Repo / deploy status
 
@@ -109,10 +130,22 @@ milestones land.
 
 - [x] Milestone 0 — scaffold (Worker + assets + D1 + R2 + Hono + React, verified
       booting locally)
-- [ ] Milestone 1 — foundation (schema done as part of scaffold; auth, audit
-      service, R2 storage service, hold_rules CRUD+seed still open)
-- [ ] Milestone 2 — CET import + duplicate prevention
-- [ ] Milestone 3 — hold engine + ship queue
+- [x] Milestone 1 — foundation: PBKDF2 auth + sessions, self-disabling
+      bootstrap, RBAC middleware, append-only audit log, R2 storage helpers,
+      hold_rules CRUD+seed. Verified end-to-end via curl.
+- [x] Milestone 2 — CET import + duplicate prevention: header
+      canonicalization (handles real-file quirks), date/state/zip/contract
+      normalization, all-or-nothing required-field validation, in-file +
+      against-existing + file-hash duplicate detection, atomic commit,
+      OPERATIONAL vs HISTORICAL_BACKFILL modes. Verified end-to-end against
+      both real sample files (8 and 63 rows) plus synthetic edge-case files
+      for every duplicate/rejection/backfill scenario. Hold-date math
+      cross-checked against a real Memorial Day skip in the actual data.
+      Not yet built: ship queue UI, admin ±1 override endpoint, midnight
+      release Cron job (those are Milestone 3).
+- [ ] Milestone 3 — hold engine (calculateReleaseDate + holidays already
+      built and tested as part of M2) + admin override endpoint + midnight
+      release Cron job + Orders/Ship Queue UI
 - [ ] Milestone 4 — shipping batches + 4-report engine
 - [ ] Milestone 5 — EasyPost integration
 - [ ] Milestone 6 — dashboard + anomaly engine (rules, stats, AI explanation)

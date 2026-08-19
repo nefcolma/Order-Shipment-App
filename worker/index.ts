@@ -4,6 +4,7 @@ import { authRoutes } from "./routes/auth";
 import { holdRulesRoutes } from "./routes/admin/holdRules";
 import { usersRoutes } from "./routes/admin/users";
 import { auditLogRoutes } from "./routes/auditLog";
+import { importsRoutes } from "./routes/imports";
 
 const app = new Hono<AppEnv>();
 
@@ -18,6 +19,7 @@ app.route("/api/v1/auth", authRoutes);
 app.route("/api/v1/admin/hold-rules", holdRulesRoutes);
 app.route("/api/v1/admin/users", usersRoutes);
 app.route("/api/v1/audit-log", auditLogRoutes);
+app.route("/api/v1/imports", importsRoutes);
 
 app.onError((err, c) => {
   console.error(err);
