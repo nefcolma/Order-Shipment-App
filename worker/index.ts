@@ -8,8 +8,11 @@ import { importsRoutes } from "./routes/imports";
 import { ordersRoutes } from "./routes/orders";
 import { shipQueueRoutes } from "./routes/shipQueue";
 import { shippingBatchesRoutes } from "./routes/shippingBatches";
+import { shipmentsRoutes } from "./routes/shipments";
+import { webhooksEasypostRoutes } from "./routes/webhooksEasypost";
 import { getDb } from "./db/client";
 import { runHoldReleaseJob } from "./jobs/holdRelease";
+import { runEasyPostReconciliationJob } from "./jobs/easypostReconciliation";
 
 const app = new Hono<AppEnv>();
 
@@ -28,6 +31,8 @@ app.route("/api/v1/imports", importsRoutes);
 app.route("/api/v1/orders", ordersRoutes);
 app.route("/api/v1/ship-queue", shipQueueRoutes);
 app.route("/api/v1/shipping-batches", shippingBatchesRoutes);
+app.route("/api/v1/shipments", shipmentsRoutes);
+app.route("/api/v1/webhooks/easypost", webhooksEasypostRoutes);
 
 app.onError((err, c) => {
   console.error(err);
@@ -40,7 +45,7 @@ export default {
   fetch: app.fetch,
   async scheduled(_event, env, ctx) {
     const db = getDb(env.DB);
-    const jobs = [runHoldReleaseJob(db)];
+    const jobs = [runHoldReleaseJob(db), runEasyPostReconciliationJob(db, env.EASYPOST_API_KEY)];
     ctx.waitUntil(
       Promise.allSettled(jobs).then((results) => {
         for (const result of results) {

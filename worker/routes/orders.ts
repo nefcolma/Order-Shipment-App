@@ -3,6 +3,9 @@ import { getDb } from "../db/client";
 import { recordAudit } from "../lib/audit";
 import { calculateReleaseDate, nextBusinessDay, previousBusinessDay } from "../lib/holdEngine";
 import { zonedMidnightToUtc, CENTRAL_TZ } from "../lib/centralTime";
+import { createTracker, EasyPostError } from "../lib/easypost";
+import { normalizeEasyPostStatus } from "../lib/shipmentStatus";
+import { applyTrackerSnapshot } from "../lib/shipmentSync";
 import { requireAuth, requireRole, type AppEnv } from "../middleware/auth";
 import type { OrderStatus } from "../db/types";
 
@@ -166,4 +169,80 @@ ordersRoutes.post("/:orderId/hold-override", requireRole("ADMIN"), async (c) => 
 
   const updated = await db.selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirstOrThrow();
   return c.json(updated);
+});
+
+ordersRoutes.post("/:orderId/shipments", async (c) => {
+  if (!c.env.EASYPOST_API_KEY) {
+    return c.json(
+      { error: "EASYPOST_NOT_CONFIGURED", message: "EasyPost isn't configured on this deployment yet." },
+      503,
+    );
+  }
+
+  const db = getDb(c.env.DB);
+  const orderId = c.req.param("orderId");
+  if (!orderId) return c.json({ error: "INVALID_INPUT" }, 400);
+
+  const order = await db.selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirst();
+  if (!order) return c.json({ error: "NOT_FOUND" }, 404);
+
+  const body = await c.req.json().catch(() => null);
+  const trackingNumber = typeof body?.tracking_number === "string" ? body.tracking_number.trim() : "";
+  const carrier = typeof body?.carrier === "string" ? body.carrier.trim() : "";
+
+  if (!trackingNumber) {
+    return c.json({ error: "INVALID_INPUT", message: "tracking_number is required." }, 400);
+  }
+
+  const user = c.get("user");
+  const nowIso = new Date().toISOString();
+
+  let tracker;
+  try {
+    tracker = await createTracker(c.env.EASYPOST_API_KEY, trackingNumber, carrier || undefined);
+  } catch (err) {
+    const message = err instanceof EasyPostError ? JSON.stringify(err.body) : "Could not reach EasyPost.";
+    return c.json({ error: "EASYPOST_REQUEST_FAILED", message }, 502);
+  }
+
+  const shipmentId = crypto.randomUUID();
+  await db
+    .insertInto("shipments")
+    .values({
+      id: shipmentId,
+      order_id: orderId,
+      shipping_batch_id: order.active_shipping_batch_id,
+      provider: "EASYPOST",
+      provider_tracker_id: tracker.id,
+      carrier: tracker.carrier,
+      tracking_number: tracker.tracking_code,
+      normalized_status: normalizeEasyPostStatus(tracker.status),
+      provider_status: tracker.status,
+      label_created_at: nowIso,
+      last_synced_at: nowIso,
+    })
+    .execute();
+
+  const shipment = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirstOrThrow();
+  await applyTrackerSnapshot(db, shipment, tracker);
+
+  if (order.order_status === "BATCHED" || order.order_status === "READY_TO_SHIP") {
+    await db
+      .updateTable("orders")
+      .set({ order_status: "LABEL_CREATED", updated_at: nowIso })
+      .where("id", "=", orderId)
+      .execute();
+  }
+
+  await recordAudit(db, {
+    userId: user.id,
+    action: "SHIPMENT_ASSOCIATED",
+    entityType: "ORDER",
+    entityId: orderId,
+    newValues: { shipmentId, trackingNumber, carrier: tracker.carrier },
+    correlationId: c.get("correlationId"),
+  });
+
+  const updated = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirstOrThrow();
+  return c.json(updated, 201);
 });

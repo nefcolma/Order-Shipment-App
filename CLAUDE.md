@@ -178,10 +178,30 @@ milestones land.
       status badges, both shipping batches with correct COMPLETE/VOIDED
       status, all 7 hold rules editable). No console errors besides the
       expected pre-login 401 from the session check.
-- [ ] Milestone 5 — EasyPost integration (not started — no API key
-      available yet, even a sandbox one; will build the adapter/webhook/
-      normalizer against EasyPost's public docs and flag clearly that live
-      testing needs a real key from the user)
+- [x] Milestone 5 — EasyPost integration: client (createTracker/getTracker,
+      Basic Auth per their docs), status normalizer, webhook handler with
+      HMAC signature verification ported line-for-line from EasyPost's own
+      Node SDK source (fetched from GitHub — includes a real, non-obvious
+      "weight" field float-serialization quirk their own client works
+      around; independently tested against Node's crypto module, not just
+      self-consistency), event dedup, shipment-status precedence rules
+      (locking RETURN_TO_SENDER/CANCELED, non-locking DELIVERY_EXCEPTION/
+      ADDRESS_CHANGE_REQUIRED, monotonic transit progression), automatic
+      high-priority anomaly creation for return-to-sender, best-effort
+      address-change detection (no dedicated EasyPost status for this —
+      keyword-matched against tracking_details messages, flagged as
+      needing refinement once real carrier messages are observed),
+      reconciliation Cron job with staleness-triggered anomalies, and a
+      manual admin resync endpoint. Everything is built and typechecked
+      but **not live-tested** — no real EasyPost credentials were available
+      while building it. `EASYPOST_API_KEY` / `EASYPOST_WEBHOOK_SECRET` are
+      wired as Worker secrets (never sent to the frontend); see `.dev.vars.
+      example`. Found and fixed a real routing bug during this work: a
+      Hono sub-app mounted at bare `/api/v1` leaked its own `requireAuth`
+      wildcard middleware onto sibling routes (including the necessarily-
+      public EasyPost webhook) — always mount an auth-gated sub-router at
+      its own specific prefix, never at a shared root others also live
+      under.
 - [ ] Milestone 6 — dashboard + anomaly engine (rules, stats, AI explanation)
 - [ ] Milestone 7 — invoices + Odoo reconciliation
 - [ ] Milestone 8 — hardening (security/E2E/load tests, acceptance checklist)

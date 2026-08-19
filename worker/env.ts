@@ -4,4 +4,5 @@ export type Env = {
   ASSETS: Fetcher;
   ANTHROPIC_API_KEY?: string;
   EASYPOST_API_KEY?: string;
+  EASYPOST_WEBHOOK_SECRET?: string;
 };

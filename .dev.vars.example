@@ -1,0 +1,15 @@
+# Copy this file to `.dev.vars` (gitignored) and fill in real values for
+# local development. Never commit `.dev.vars` itself.
+
+# EasyPost API key (test-mode key is fine for local dev). Used server-side
+# only — never sent to the frontend.
+EASYPOST_API_KEY=
+
+# Secret shared with EasyPost when registering the webhook URL (see
+# createWebhook in worker/lib/easypost.ts, or set it up from the EasyPost
+# dashboard). Used to verify incoming webhook signatures.
+EASYPOST_WEBHOOK_SECRET=
+
+# Optional — only needed once the AI anomaly-explanation layer (Milestone 6
+# Layer 3) is wired up.
+ANTHROPIC_API_KEY=
