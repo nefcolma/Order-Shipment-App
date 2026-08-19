@@ -5,6 +5,11 @@ import { holdRulesRoutes } from "./routes/admin/holdRules";
 import { usersRoutes } from "./routes/admin/users";
 import { auditLogRoutes } from "./routes/auditLog";
 import { importsRoutes } from "./routes/imports";
+import { ordersRoutes } from "./routes/orders";
+import { shipQueueRoutes } from "./routes/shipQueue";
+import { shippingBatchesRoutes } from "./routes/shippingBatches";
+import { getDb } from "./db/client";
+import { runHoldReleaseJob } from "./jobs/holdRelease";
 
 const app = new Hono<AppEnv>();
 
@@ -20,6 +25,9 @@ app.route("/api/v1/admin/hold-rules", holdRulesRoutes);
 app.route("/api/v1/admin/users", usersRoutes);
 app.route("/api/v1/audit-log", auditLogRoutes);
 app.route("/api/v1/imports", importsRoutes);
+app.route("/api/v1/orders", ordersRoutes);
+app.route("/api/v1/ship-queue", shipQueueRoutes);
+app.route("/api/v1/shipping-batches", shippingBatchesRoutes);
 
 app.onError((err, c) => {
   console.error(err);
@@ -30,4 +38,15 @@ app.notFound((c) => c.json({ error: "NOT_FOUND" }, 404));
 
 export default {
   fetch: app.fetch,
+  async scheduled(_event, env, ctx) {
+    const db = getDb(env.DB);
+    const jobs = [runHoldReleaseJob(db)];
+    ctx.waitUntil(
+      Promise.allSettled(jobs).then((results) => {
+        for (const result of results) {
+          if (result.status === "rejected") console.error("scheduled job failed", result.reason);
+        }
+      }),
+    );
+  },
 } satisfies ExportedHandler<AppEnv["Bindings"]>;

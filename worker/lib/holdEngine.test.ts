@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { calculateReleaseDate } from "./holdEngine";
+import { calculateReleaseDate, nextBusinessDay, previousBusinessDay } from "./holdEngine";
 import { isBusinessDay, isFederalHoliday } from "./holidays";
 
 // Reference facts used below, independently cross-checked against two
@@ -84,5 +84,17 @@ describe("calculateReleaseDate", () => {
   it("counts correctly across a year boundary, including New Year's Day", () => {
     // 2025-12-29 is a Monday. Dec30(1) Dec31(2) Jan1-holiday(skip) Jan2(3).
     expect(calculateReleaseDate("2025-12-29", 3)).toBe("2026-01-02");
+  });
+});
+
+describe("nextBusinessDay / previousBusinessDay (admin ±1 override boundaries)", () => {
+  it("steps over a weekend", () => {
+    expect(nextBusinessDay("2026-06-05")).toBe("2026-06-08"); // Fri -> Mon
+    expect(previousBusinessDay("2026-06-08")).toBe("2026-06-05"); // Mon -> Fri
+  });
+
+  it("steps over a holiday-adjacent weekend (3 consecutive non-business days)", () => {
+    expect(nextBusinessDay("2026-07-02")).toBe("2026-07-06"); // Thu -> Mon, skipping observed July 4th + weekend
+    expect(previousBusinessDay("2026-07-06")).toBe("2026-07-02");
   });
 });

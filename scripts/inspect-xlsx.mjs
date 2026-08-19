@@ -1,5 +1,6 @@
 import XLSX from "xlsx";
 import process from "node:process";
+import { readFileSync } from "node:fs";
 
 const filePath = process.argv[2];
 if (!filePath) {
@@ -10,7 +11,10 @@ if (!filePath) {
 const fieldsArgIndex = process.argv.indexOf("--fields");
 const onlyFields = fieldsArgIndex !== -1 ? process.argv[fieldsArgIndex + 1].split(",") : null;
 
-const wb = XLSX.readFile(filePath, { cellDates: true });
+// XLSX.readFile()'s own path-based reader intermittently fails to access
+// files in this environment; reading the buffer ourselves and passing it to
+// XLSX.read() sidesteps whatever that is.
+const wb = XLSX.read(readFileSync(filePath), { cellDates: true });
 
 console.log("File:", filePath);
 

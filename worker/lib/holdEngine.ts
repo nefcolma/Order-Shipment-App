@@ -8,6 +8,25 @@ function addCalendarDay(dateKey: string): string {
   return date.toISOString().slice(0, 10);
 }
 
+function subCalendarDay(dateKey: string): string {
+  const [y, m, d] = dateKey.split("-").map(Number) as [number, number, number];
+  const date = new Date(Date.UTC(y, m - 1, d));
+  date.setUTCDate(date.getUTCDate() - 1);
+  return date.toISOString().slice(0, 10);
+}
+
+export function nextBusinessDay(dateKey: string): string {
+  let d = addCalendarDay(dateKey);
+  while (!isBusinessDay(d)) d = addCalendarDay(d);
+  return d;
+}
+
+export function previousBusinessDay(dateKey: string): string {
+  let d = subCalendarDay(dateKey);
+  while (!isBusinessDay(d)) d = subCalendarDay(d);
+  return d;
+}
+
 /**
  * saleEntryDateKey: "YYYY-MM-DD" (the CET Sale Entry date — canonical
  * hold-start field per spec §3, NOT Sale Date and NOT the upload date).

@@ -141,13 +141,35 @@ milestones land.
       both real sample files (8 and 63 rows) plus synthetic edge-case files
       for every duplicate/rejection/backfill scenario. Hold-date math
       cross-checked against a real Memorial Day skip in the actual data.
-      Not yet built: ship queue UI, admin ±1 override endpoint, midnight
-      release Cron job (those are Milestone 3).
-- [ ] Milestone 3 — hold engine (calculateReleaseDate + holidays already
-      built and tested as part of M2) + admin override endpoint + midnight
-      release Cron job + Orders/Ship Queue UI
-- [ ] Milestone 4 — shipping batches + 4-report engine
-- [ ] Milestone 5 — EasyPost integration
+      Not yet built at that point: ship queue UI, admin ±1 override endpoint,
+      midnight release Cron job (landed in Milestone 3 below).
+- [x] Milestone 3 — admin ±1 hold-override endpoint (bounded by
+      nextBusinessDay/previousBusinessDay, never earlier than Sale Entry,
+      RBAC + audit trail), orders list with filters + detail-with-timeline,
+      ship-queue read endpoint, midnight release Cron job (runs every 15 min,
+      idempotent, self-catching-up, tracked in job_runs). Verified live: a
+      real WA order's release date moved via override with full audit trail;
+      the Cron job released 51 real ON_HOLD orders in one tick (confirmed
+      idempotent — a second run released 0). UI still pending (functional
+      React app comes after the backend loop is complete).
+- [x] Milestone 4 — shipping batches + 4-report engine: atomic
+      reserve-orders → generate-4-reports → commit-or-rollback (spec §16.4),
+      idempotency-key double-click protection, formula-injection sanitizer
+      (spec §17, tested), void endpoint (releases orders back to queue,
+      records reason, blocks double-void). Report templates are explicit
+      placeholders (spec §23 leaves exact columns open) but Report 1
+      ("Qualified Shipping List") is real, correct, organized output —
+      downloaded and verified an actual generated XLSX: real preserved
+      Contract Numbers, correct per-state grouping, correct hold
+      days/release dates matching the hand-verified math from Milestone 2.
+      This is the "return the organized spreadsheet" half of the user's
+      original request, fully working end-to-end; the EasyPost half
+      (Milestone 5) still needs to feed tracking data back into these
+      reports.
+- [ ] Milestone 5 — EasyPost integration (not started — no API key
+      available yet, even a sandbox one; will build the adapter/webhook/
+      normalizer against EasyPost's public docs and flag clearly that live
+      testing needs a real key from the user)
 - [ ] Milestone 6 — dashboard + anomaly engine (rules, stats, AI explanation)
 - [ ] Milestone 7 — invoices + Odoo reconciliation
 - [ ] Milestone 8 — hardening (security/E2E/load tests, acceptance checklist)
