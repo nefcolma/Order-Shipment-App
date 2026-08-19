@@ -166,6 +166,18 @@ milestones land.
       original request, fully working end-to-end; the EasyPost half
       (Milestone 5) still needs to feed tracking data back into these
       reports.
+- [x] Functional UI (not a milestone in the original numbering, but
+      necessary to actually use everything above): login + self-service
+      first-admin bootstrap, sidebar nav, CET upload with history/issues,
+      orders search, ship queue with generate-batch, shipping-batch
+      detail/download/void, and admin pages for hold rules/users/audit log.
+      Plain functional styling (burgundy accent, Inter, light mode) per
+      explicit user instruction to skip Bento-grid/glassmorphism polish for
+      now. Verified live in-browser (not just curl): logged in, navigated
+      every page, confirmed real data renders correctly (75 orders, correct
+      status badges, both shipping batches with correct COMPLETE/VOIDED
+      status, all 7 hold rules editable). No console errors besides the
+      expected pre-login 401 from the session check.
 - [ ] Milestone 5 — EasyPost integration (not started — no API key
       available yet, even a sandbox one; will build the adapter/webhook/
       normalizer against EasyPost's public docs and flag clearly that live
