@@ -7,6 +7,7 @@ import { createTracker, EasyPostError } from "../lib/easypost";
 import { normalizeEasyPostStatus } from "../lib/shipmentStatus";
 import { applyTrackerSnapshot } from "../lib/shipmentSync";
 import { requireAuth, requireRole, type AppEnv } from "../middleware/auth";
+import { runAtomicBatch } from "../db/batch";
 import type { OrderStatus } from "../db/types";
 
 export const ordersRoutes = new Hono<AppEnv>();
@@ -245,4 +246,72 @@ ordersRoutes.post("/:orderId/shipments", async (c) => {
 
   const updated = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirstOrThrow();
   return c.json(updated, 201);
+});
+
+/**
+ * Deletes a single order, permanently. Blocked (409) if it already has a
+ * real shipment/label — same "before a label is created" line the customer
+ * portal's own cancel-shipment rule uses (CLAUDE.md); once a label exists
+ * the order has real-world fulfillment history that shouldn't be erasable.
+ */
+ordersRoutes.delete("/:orderId", requireRole("ADMIN"), async (c) => {
+  const db = getDb(c.env.DB);
+  const orderId = c.req.param("orderId");
+  if (!orderId) return c.json({ error: "INVALID_INPUT" }, 400);
+
+  const order = await db.selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirst();
+  if (!order) return c.json({ error: "NOT_FOUND" }, 404);
+
+  const hasShipment = await db.selectFrom("shipments").select("id").where("order_id", "=", orderId).executeTakeFirst();
+  if (hasShipment) {
+    return c.json(
+      {
+        error: "ORDER_ALREADY_SHIPPED",
+        message: "Cannot delete: this order already has a shipping label/tracking record.",
+      },
+      409,
+    );
+  }
+
+  const affectedBatches = await db
+    .selectFrom("shipping_batch_orders")
+    .select("shipping_batch_id")
+    .where("order_id", "=", orderId)
+    .execute();
+
+  const deleteQueries = [
+    db.deleteFrom("shipping_batch_orders").where("order_id", "=", orderId).compile(),
+    db.updateTable("import_issues").set({ existing_order_id: null }).where("existing_order_id", "=", orderId).compile(),
+    db.deleteFrom("orders").where("id", "=", orderId).compile(),
+  ];
+
+  try {
+    await runAtomicBatch(c.env.DB, deleteQueries);
+  } catch (err) {
+    return c.json(
+      { error: "DELETE_FAILED", message: err instanceof Error ? err.message : "Could not delete this order." },
+      500,
+    );
+  }
+
+  for (const { shipping_batch_id } of affectedBatches) {
+    const { count } = await db
+      .selectFrom("shipping_batch_orders")
+      .select(({ fn }) => fn.countAll<number>().as("count"))
+      .where("shipping_batch_id", "=", shipping_batch_id)
+      .executeTakeFirstOrThrow();
+    await db.updateTable("shipping_batches").set({ order_count: count }).where("id", "=", shipping_batch_id).execute();
+  }
+
+  const user = c.get("user");
+  await recordAudit(db, {
+    userId: user.id,
+    action: "ORDER_DELETED",
+    entityType: "ORDER",
+    entityId: orderId,
+    previousValues: order,
+    correlationId: c.get("correlationId"),
+  });
+
+  return c.json({ deleted: true });
 });

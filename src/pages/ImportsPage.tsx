@@ -42,6 +42,9 @@ export default function ImportsPage() {
   const [duplicateNotice, setDuplicateNotice] = useState<string | null>(null);
 
   const [openIssues, setOpenIssues] = useState<{ batchId: string; issues: ImportIssue[] } | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<ImportBatch | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   function loadBatches() {
     setLoadError(false);
@@ -97,6 +100,21 @@ export default function ImportsPage() {
       setOpenIssues({ batchId, issues });
     } catch {
       setOpenIssues({ batchId, issues: [] });
+    }
+  }
+
+  async function confirmDelete() {
+    if (!pendingDelete) return;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await api.delete(`/imports/${pendingDelete.id}`);
+      setPendingDelete(null);
+      loadBatches();
+    } catch (err) {
+      setDeleteError(err instanceof ApiError ? err.message : "Could not delete this upload.");
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -216,10 +234,22 @@ export default function ImportsPage() {
                     <td>{b.duplicate_rows}</td>
                     <td>{b.error_rows}</td>
                     <td>{new Date(b.uploaded_at).toLocaleString()}</td>
-                    <td>
+                    <td className="row" style={{ gap: "0.5rem" }}>
                       <button type="button" className="btn" onClick={() => viewIssues(b.id)}>
                         Issues
                       </button>
+                      {user?.role === "ADMIN" && (
+                        <button
+                          type="button"
+                          className="btn btn-danger"
+                          onClick={() => {
+                            setDeleteError(null);
+                            setPendingDelete(b);
+                          }}
+                        >
+                          Delete
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -228,6 +258,25 @@ export default function ImportsPage() {
           </div>
         )}
       </div>
+
+      {pendingDelete && (
+        <div className="card stack">
+          <h3>Delete "{pendingDelete.original_filename}"?</h3>
+          <p className="ui-label">
+            This permanently deletes this upload and every order it produced (import history, issues, and the original file).
+            Blocked automatically if any of those orders already has a shipping label. This cannot be undone.
+          </p>
+          {deleteError && <div className="banner banner-error">{deleteError}</div>}
+          <div className="row">
+            <button type="button" className="btn" onClick={() => setPendingDelete(null)} disabled={deleting}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-danger" onClick={confirmDelete} disabled={deleting}>
+              {deleting ? "Deleting…" : "Delete permanently"}
+            </button>
+          </div>
+        </div>
+      )}
 
       {openIssues && (
         <div className="card">

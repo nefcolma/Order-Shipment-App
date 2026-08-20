@@ -267,6 +267,27 @@ milestones land.
       and records a `SHIPPING_BATCH_ORDERS_SKIPPED_UNCATEGORIZED` audit
       entry rather than guessing. Tests: `shipmentGrouping.test.ts` (6),
       `bulkShippingReport.test.ts` (4).
+- [x] Admin data-deletion tools (not a milestone in the original numbering,
+      but explicitly requested): `DELETE /api/v1/imports/:importId`
+      (cascading — the batch plus every order it produced) and
+      `DELETE /api/v1/orders/:orderId` (single order), both ADMIN-only, both
+      wired into the Imports/Orders pages behind a confirmation card. Both
+      share one safety rule: **blocked (409) if a real shipment/label
+      already exists** (`shipments` row present) — this is the same
+      before-a-label-is-created line the user independently defined for the
+      customer portal's own cancel-shipment rule (see "Customer-facing
+      tracking portal" below), reused here for consistency. Cascading delete
+      handles `shipping_batch_orders` links (recomputing the parent
+      `shipping_batches.order_count` afterward), nulls dangling
+      `import_issues.existing_order_id`/`prior_batch_id` references, deletes
+      the original R2 upload, and records a full pre-delete snapshot to
+      `audit_log` (the only remaining record once a row is gone). The 50
+      pre-existing NULL-category orders were explicitly left alone per user
+      instruction — not touched by this feature. Verified end-to-end against
+      local D1 (bootstrap admin, real CET upload, real shipping-batch
+      generation, a locally-inserted fake `shipments` row to prove the block
+      path, then the unblocked delete path) — confirmed both the DB
+      cascade and the R2 object removal, not just the API response.
 - [ ] Milestone 7 — invoices + Odoo reconciliation
 - [ ] Milestone 8 — hardening (security/E2E/load tests, acceptance checklist)
 

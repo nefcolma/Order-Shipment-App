@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
+import { useAuth } from "../context/AuthContext";
 import StatusBadge from "../components/StatusBadge";
 
 interface Order {
@@ -36,12 +37,16 @@ const ORDER_STATUSES = [
 ];
 
 export default function OrdersPage() {
+  const { user } = useAuth();
   const [data, setData] = useState<OrdersResponse | null>(null);
   const [error, setError] = useState(false);
   const [contractNumber, setContractNumber] = useState("");
   const [name, setName] = useState("");
   const [state, setState] = useState("");
   const [status, setStatus] = useState("");
+  const [pendingDelete, setPendingDelete] = useState<Order | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   function load() {
     setError(false);
@@ -60,6 +65,21 @@ export default function OrdersPage() {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  async function confirmDelete() {
+    if (!pendingDelete) return;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await api.delete(`/orders/${pendingDelete.id}`);
+      setPendingDelete(null);
+      load();
+    } catch (err) {
+      setDeleteError(err instanceof ApiError ? err.message : "Could not delete this order.");
+    } finally {
+      setDeleting(false);
+    }
+  }
 
   return (
     <div className="stack">
@@ -138,6 +158,7 @@ export default function OrdersPage() {
                     <th>Hold Days</th>
                     <th>Eligible Ship</th>
                     <th>Status</th>
+                    {user?.role === "ADMIN" && <th></th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -153,6 +174,20 @@ export default function OrdersPage() {
                       <td>
                         <StatusBadge status={o.order_status} />
                       </td>
+                      {user?.role === "ADMIN" && (
+                        <td>
+                          <button
+                            type="button"
+                            className="btn btn-danger"
+                            onClick={() => {
+                              setDeleteError(null);
+                              setPendingDelete(o);
+                            }}
+                          >
+                            Delete
+                          </button>
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>
@@ -161,6 +196,25 @@ export default function OrdersPage() {
           </>
         )}
       </div>
+
+      {pendingDelete && (
+        <div className="card stack">
+          <h3>Delete order {pendingDelete.contract_number}?</h3>
+          <p className="ui-label">
+            This permanently deletes this order ({pendingDelete.shipping_recipient_name}). Blocked automatically if it already
+            has a shipping label. This cannot be undone.
+          </p>
+          {deleteError && <div className="banner banner-error">{deleteError}</div>}
+          <div className="row">
+            <button type="button" className="btn" onClick={() => setPendingDelete(null)} disabled={deleting}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-danger" onClick={confirmDelete} disabled={deleting}>
+              {deleting ? "Deleting…" : "Delete permanently"}
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

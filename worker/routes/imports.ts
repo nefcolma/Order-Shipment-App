@@ -1,14 +1,14 @@
 import { Hono } from "hono";
 import { getDb } from "../db/client";
 import { runAtomicBatch, chunk } from "../db/batch";
-import { uploadFile, sha256Hex, buildStorageKey } from "../lib/storage";
+import { uploadFile, deleteFile, sha256Hex, buildStorageKey } from "../lib/storage";
 import { recordAudit } from "../lib/audit";
 import { parseCetWorkbook, CetFileError } from "../lib/cetParser";
 import { validateCetRow, type ValidatedOrderInput } from "../lib/cetValidation";
 import { dedupeInFile } from "../lib/dedupe";
 import { pickEffectiveHoldRule, eligibleShipAtInstant } from "../lib/holdEngine";
 import { currentCentralDateKey } from "../lib/centralTime";
-import { requireAuth, type AppEnv } from "../middleware/auth";
+import { requireAuth, requireRole, type AppEnv } from "../middleware/auth";
 import type { NewOrder, NewImportIssue, ImportMode, OrderCategory, OrderStatus } from "../db/types";
 
 export const importsRoutes = new Hono<AppEnv>();
@@ -457,4 +457,108 @@ importsRoutes.get("/:importId/issues", async (c) => {
     .orderBy("row_number")
     .execute();
   return c.json(issues);
+});
+
+/**
+ * Cascading delete of an entire import batch and every order it produced.
+ * Blocked outright (409) if ANY of those orders already has a real
+ * shipment/label — the same "before a label is created" line the customer
+ * portal uses for its own cancel-shipment rule (CLAUDE.md). Once a label
+ * exists, that order has real-world fulfillment history and can't be
+ * silently erased; void the shipping batch or handle it manually instead.
+ */
+importsRoutes.delete("/:importId", requireRole("ADMIN"), async (c) => {
+  const db = getDb(c.env.DB);
+  const importId = c.req.param("importId");
+  if (!importId) return c.json({ error: "INVALID_INPUT" }, 400);
+
+  const batch = await db.selectFrom("import_batches").selectAll().where("id", "=", importId).executeTakeFirst();
+  if (!batch) return c.json({ error: "NOT_FOUND" }, 404);
+
+  const orders = await db
+    .selectFrom("orders")
+    .select(["id", "contract_number"])
+    .where("source_import_batch_id", "=", importId)
+    .execute();
+  const orderIds = orders.map((o) => o.id);
+
+  if (orderIds.length > 0) {
+    const blocking: { contract_number: string }[] = [];
+    for (const group of chunk(orderIds, 200)) {
+      const rows = await db
+        .selectFrom("shipments")
+        .innerJoin("orders", "orders.id", "shipments.order_id")
+        .select("orders.contract_number")
+        .where("shipments.order_id", "in", group)
+        .execute();
+      blocking.push(...rows);
+    }
+    if (blocking.length > 0) {
+      return c.json(
+        {
+          error: "ORDERS_ALREADY_SHIPPED",
+          message: `Cannot delete: ${blocking.length} order(s) in this batch already have a shipping label/tracking record. Void the shipping batch or resolve those orders individually first.`,
+          contractNumbers: blocking.map((b) => b.contract_number),
+        },
+        409,
+      );
+    }
+  }
+
+  const affectedShippingBatchIds = new Set<string>();
+  if (orderIds.length > 0) {
+    for (const group of chunk(orderIds, 200)) {
+      const rows = await db
+        .selectFrom("shipping_batch_orders")
+        .select("shipping_batch_id")
+        .where("order_id", "in", group)
+        .execute();
+      for (const r of rows) affectedShippingBatchIds.add(r.shipping_batch_id);
+    }
+  }
+
+  const deleteQueries = [
+    ...chunk(orderIds, 200).map((group) =>
+      db.deleteFrom("shipping_batch_orders").where("order_id", "in", group).compile(),
+    ),
+    ...chunk(orderIds, 200).map((group) =>
+      db.updateTable("import_issues").set({ existing_order_id: null }).where("existing_order_id", "in", group).compile(),
+    ),
+    db.updateTable("import_batches").set({ prior_batch_id: null }).where("prior_batch_id", "=", importId).compile(),
+    db.deleteFrom("import_issues").where("import_batch_id", "=", importId).compile(),
+    db.deleteFrom("orders").where("source_import_batch_id", "=", importId).compile(),
+    db.deleteFrom("import_batches").where("id", "=", importId).compile(),
+  ];
+
+  try {
+    await runAtomicBatch(c.env.DB, deleteQueries);
+  } catch (err) {
+    return c.json(
+      { error: "DELETE_FAILED", message: err instanceof Error ? err.message : "Could not delete this import batch." },
+      500,
+    );
+  }
+
+  for (const shippingBatchId of affectedShippingBatchIds) {
+    const { count } = await db
+      .selectFrom("shipping_batch_orders")
+      .select(({ fn }) => fn.countAll<number>().as("count"))
+      .where("shipping_batch_id", "=", shippingBatchId)
+      .executeTakeFirstOrThrow();
+    await db.updateTable("shipping_batches").set({ order_count: count }).where("id", "=", shippingBatchId).execute();
+  }
+
+  await deleteFile(c.env.FILES, batch.storage_location).catch(() => {});
+
+  const user = c.get("user");
+  await recordAudit(db, {
+    userId: user.id,
+    action: "IMPORT_BATCH_DELETED",
+    entityType: "IMPORT_BATCH",
+    entityId: importId,
+    previousValues: { batch, deletedOrders: orders },
+    correlationId: c.get("correlationId"),
+  });
+
+  return c.json({ deleted: true, deletedOrderCount: orderIds.length });
 });
