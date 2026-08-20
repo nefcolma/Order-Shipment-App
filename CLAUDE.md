@@ -251,6 +251,99 @@ milestones land.
       prioritization) and STATE_NO_SHIPMENTS_TODAY (needs a historical
       shipping-pattern baseline per state, deferred) — flagged separately,
       not silently dropped.
-- [ ] Milestone 7 — invoices + Odoo reconciliation
+- [x] Milestone 4.5 — real 4-report format replaces the Milestone 4
+      placeholders: the spec's "4 reports" turned out to mean something
+      concrete once real bulk label-purchase upload files were provided —
+      see "Real bulk-shipping report format" below. `reportTemplates.ts`
+      (the old REPORT_1-4 placeholders) is deleted; `report_files.
+      template_key` is now one of `SMART_INDIVIDUAL` / `SMART_COMBINED` /
+      `LEGACY_INDIVIDUAL` / `LEGACY_COMBINED`, validated at the app layer
+      (migration 0004 dropped the DB-level CHECK — this categorization has
+      already changed once). CET import now requires a `category` field
+      (`SMART` or `LEGACY`, migration 0003) selected at upload time — see
+      below for why it can't be inferred from row data. Orders imported
+      before migration 0003 have `category = NULL`; `POST /shipping-batches`
+      excludes them from every bucket (left in the ship queue, untouched)
+      and records a `SHIPPING_BATCH_ORDERS_SKIPPED_UNCATEGORIZED` audit
+      entry rather than guessing. Tests: `shipmentGrouping.test.ts` (6),
+      `bulkShippingReport.test.ts` (4).
 - [ ] Milestone 7 — invoices + Odoo reconciliation
 - [ ] Milestone 8 — hardening (security/E2E/load tests, acceptance checklist)
+
+## Real bulk-shipping report format (supersedes the Milestone 4 placeholders)
+
+The spec's "4 report templates" are not 4 different column layouts — they're
+one fixed layout (a bulk label-purchase upload format: master row per order +
+item rows for each product line) split into 4 files by two independent
+booleans, confirmed against 4 real user-provided sample files
+(`legacy-combined`, `legacy-individual`, `smart-combined`,
+`smart-individual-aug-19-2026.xls` — inspected via `scripts/inspect-xlsx.mjs`
+/ `check-precision.mjs`, never committed, same real-PII policy as the CET
+samples above):
+
+- **Smart vs Legacy**: determined by *which CET file an order was imported
+  from* (plain "SMART FILE" vs "Legacy Link - SMART FILE"), not derivable
+  from row data — both file formats have identical columns. This is why
+  `POST /imports/cet` now requires an explicit `category` field from the
+  uploader (confirmed with the user) rather than trying to infer it.
+- **Combined vs Individual**: two orders ship together ("Combined") only
+  when they share **both** the same last name **and** the same normalized
+  delivery address — address alone is not enough (user explicitly corrected
+  an initial address-only hypothesis, which would wrongly combine unrelated
+  people who happen to share an address, e.g. different families at the
+  same funeral home). Implemented in `worker/lib/shipmentGrouping.ts` +
+  `worker/lib/nameParsing.ts` (last-name extraction prefers
+  `beneficiary_last_name` when the recipient source is BENEFICIARY, else
+  parses purchaser_name's "Last, First Middle" format, else falls back to
+  the last token of shipping_recipient_name).
+- **Legacy-specific formatting**: Delivery Address/Name gets a `Legacy_`
+  prefix, Delivery Address/Street2 gets a literal `"Legacy Link"`, and
+  Legacy orders get one extra product line (a $3 "Legacy Link QR CODE" SKU
+  75469) that Smart orders don't — Smart is 2 fixed product lines totaling
+  $51.41, Legacy is those same 2 plus the QR line totaling $54.41. All of
+  this — the company/invoice-address constants, the fixed product SKUs/
+  prices, the Legacy_ /Legacy Link conventions — is hardcoded in
+  `worker/lib/bulkShippingReport.ts` as named constants with comments,
+  since none of it is derivable from CET data; it's the business's own
+  fixed sender info and product catalog.
+- Order Number is written as a **string** cell (not a formatted number),
+  matching the existing Contract Number convention — avoids Excel's
+  `8.476E+12` scientific-notation *display* artifact that the real sample
+  files exhibit when opened (confirmed via raw `.v`/`.w` cell inspection
+  that the underlying value is never actually corrupted — display-only,
+  and only ever affects files opened elsewhere, never this app's own
+  exports).
+
+## EasyPost shipment-visibility investigation (2026-08-19)
+
+User reported labels "created yesterday" not appearing anywhere in the app.
+Root-caused as **not a bug**: those specific EasyPost shipments (destination
+states outside the 7 this app supports, no `shipments` row, no order/name
+match against any of the 41 real orders at the time, a different warehouse-
+origin/reference-numbering scheme) belong to Updurns' separate general
+retail-shipping operation, not the CET-based cremation-order system this app
+manages — the webhook handler is correctly ignoring them by original design
+(it only tracks shipments created through this app's own association flow).
+Separately confirmed: `"Legacy_[Name]"`-prefixed tracking numbers (e.g. a
+real UPS tracking code the user provided) come from a bare EasyPost Tracker
+registration (no Shipment object) — a different, apparently manual creation
+path than this app's own "UPD-"-branded shipments, consistent with "Legacy"
+meaning historical/manually-handled cremation orders.
+
+## Deferred pending user's promised screenshot (not started)
+
+The user described a much larger scope for where the 4 reports should live
+and how customers interact with orders, but asked to send a screenshot
+before finalizing details — **do not design/build any of this until that
+screenshot arrives and is reviewed**:
+
+- Live-updating dashboard view of the 4 report buckets as new data comes in
+  (not just downloadable files after the fact), with an archived section
+  once an order is marked delivered, available for 30 days.
+- A customer-facing portal (name/last-name or tracking-number lookup,
+  similar to a carrier tracking page, combined with a Mercado-Libre-style
+  "my purchases" view) — **flagged a privacy concern**: name-alone lookup
+  would let anyone browse other customers' shipment data; real carriers
+  require the full tracking number specifically to prevent this. Needs the
+  user's confirmation once the screenshot clarifies intent before building
+  either lookup mode.

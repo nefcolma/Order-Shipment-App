@@ -9,7 +9,7 @@ import { dedupeInFile } from "../lib/dedupe";
 import { pickEffectiveHoldRule, eligibleShipAtInstant } from "../lib/holdEngine";
 import { currentCentralDateKey } from "../lib/centralTime";
 import { requireAuth, type AppEnv } from "../middleware/auth";
-import type { NewOrder, NewImportIssue, ImportMode, OrderStatus } from "../db/types";
+import type { NewOrder, NewImportIssue, ImportMode, OrderCategory, OrderStatus } from "../db/types";
 
 export const importsRoutes = new Hono<AppEnv>();
 importsRoutes.use("*", requireAuth);
@@ -35,6 +35,16 @@ importsRoutes.post("/cet", async (c) => {
 
   if (importMode === "HISTORICAL_BACKFILL" && user.role !== "ADMIN") {
     return c.json({ error: "FORBIDDEN", message: "Only an admin can use historical backfill mode." }, 403);
+  }
+
+  // Required: which CET file this is (plain "SMART FILE" vs "Legacy Link -
+  // SMART FILE") determines the category every order from it inherits —
+  // not something derivable from the row data itself (both file formats
+  // have identical columns).
+  const category: OrderCategory | null =
+    body?.["category"] === "SMART" ? "SMART" : body?.["category"] === "LEGACY" ? "LEGACY" : null;
+  if (!category) {
+    return c.json({ error: "INVALID_INPUT", message: "category ('SMART' or 'LEGACY') is required." }, 400);
   }
 
   const filename = file.name || "upload";
@@ -88,6 +98,7 @@ importsRoutes.post("/cet", async (c) => {
       .values({
         id: importBatchId,
         import_mode: importMode,
+        category,
         original_filename: filename,
         file_hash: fileHash,
         storage_location: storageKey,
@@ -157,6 +168,7 @@ importsRoutes.post("/cet", async (c) => {
       .values({
         id: importBatchId,
         import_mode: importMode,
+        category,
         original_filename: filename,
         file_hash: fileHash,
         storage_location: storageKey,
@@ -272,6 +284,7 @@ importsRoutes.post("/cet", async (c) => {
       queue_entered_at: queueEnteredAt,
       order_status: orderStatus,
       import_mode: importMode,
+      category,
       source_import_batch_id: importBatchId,
       source_row_number: r.rowNumber,
       raw_source_row: JSON.stringify(sourceRow?.rawSourceRow ?? {}),
@@ -324,6 +337,7 @@ importsRoutes.post("/cet", async (c) => {
     .values({
       id: importBatchId,
       import_mode: importMode,
+      category,
       original_filename: filename,
       file_hash: fileHash,
       storage_location: storageKey,
@@ -364,6 +378,7 @@ importsRoutes.post("/cet", async (c) => {
       .values({
         id: importBatchId,
         import_mode: importMode,
+        category,
         original_filename: filename,
         file_hash: fileHash,
         storage_location: storageKey,

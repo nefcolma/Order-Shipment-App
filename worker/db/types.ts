@@ -49,6 +49,7 @@ export interface HoldRulesTable {
 }
 
 export type ImportMode = "OPERATIONAL" | "HISTORICAL_BACKFILL";
+export type OrderCategory = "SMART" | "LEGACY";
 export type ImportBatchStatus =
   | "UPLOADED"
   | "VALIDATING"
@@ -74,6 +75,7 @@ export interface ImportBatchesTable {
   held_rows: Generated<number>;
   prior_batch_id: string | null;
   completed_at: string | null;
+  category: OrderCategory | null;
 }
 
 export type OrderStatus =
@@ -139,6 +141,7 @@ export interface OrdersTable {
   source_import_batch_id: string;
   source_row_number: number;
   raw_source_row: string;
+  category: OrderCategory | null;
 
   active_shipping_batch_id: string | null;
 
@@ -197,10 +200,14 @@ export interface ShippingBatchOrdersTable {
   added_at: Generated<ISODate>;
 }
 
+export type ReportTemplateKey = "SMART_INDIVIDUAL" | "SMART_COMBINED" | "LEGACY_INDIVIDUAL" | "LEGACY_COMBINED";
+
 export interface ReportFilesTable {
   id: string;
   shipping_batch_id: string;
-  template_key: "REPORT_1" | "REPORT_2" | "REPORT_3" | "REPORT_4";
+  // Free TEXT column at the DB layer (see migration 0004) — validated here
+  // instead, since this categorization has already changed once.
+  template_key: ReportTemplateKey | (string & {});
   version: Generated<number>;
   format: "XLSX" | "CSV";
   storage_location: string;

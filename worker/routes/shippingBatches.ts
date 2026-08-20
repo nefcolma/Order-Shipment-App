@@ -4,18 +4,46 @@ import { runAtomicBatch } from "../db/batch";
 import { uploadFile, downloadFile, sha256Hex, buildStorageKey } from "../lib/storage";
 import { recordAudit } from "../lib/audit";
 import { currentCentralDateKey } from "../lib/centralTime";
-import { buildWorkbookBuffer } from "../lib/reportEngine";
-import { REPORT_TEMPLATES } from "../lib/reportTemplates";
+import { buildBulkShippingWorkbookBuffer } from "../lib/bulkShippingReport";
+import { groupOrdersForShipping } from "../lib/shipmentGrouping";
+import type { Order, OrderCategory, ReportTemplateKey } from "../db/types";
 import { requireAuth, requireRole, type AppEnv } from "../middleware/auth";
 
 export const shippingBatchesRoutes = new Hono<AppEnv>();
 shippingBatchesRoutes.use("*", requireAuth);
 
 const XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+const CATEGORIES: OrderCategory[] = ["SMART", "LEGACY"];
 
 function generateBatchNumber(businessDateKey: string): string {
   const rand = crypto.randomUUID().slice(0, 6).toUpperCase();
   return `SB-${businessDateKey.replaceAll("-", "")}-${rand}`;
+}
+
+function bucketKey(category: OrderCategory, isCombined: boolean): ReportTemplateKey {
+  return `${category}_${isCombined ? "COMBINED" : "INDIVIDUAL"}` as ReportTemplateKey;
+}
+
+/**
+ * Splits eligible orders into up to 4 real report buckets (spec: Smart vs
+ * Legacy × Combined vs Individual — see CLAUDE.md). Orders with no category
+ * predate the SMART/LEGACY tagging added at import time and can't be placed
+ * in any bucket, so they're excluded here and reported back to the caller
+ * rather than guessed at.
+ */
+function buildShippingBuckets(orders: (Order & { category: OrderCategory })[]): Map<ReportTemplateKey, { category: OrderCategory; orders: Order[] }> {
+  const buckets = new Map<ReportTemplateKey, { category: OrderCategory; orders: Order[] }>();
+  for (const category of CATEGORIES) {
+    const categoryOrders = orders.filter((o) => o.category === category);
+    if (categoryOrders.length === 0) continue;
+    for (const grouped of groupOrdersForShipping(categoryOrders)) {
+      const key = bucketKey(category, grouped.isCombined);
+      const bucket = buckets.get(key) ?? { category, orders: [] };
+      bucket.orders.push(grouped.order);
+      buckets.set(key, bucket);
+    }
+  }
+  return buckets;
 }
 
 shippingBatchesRoutes.post("/", async (c) => {
@@ -34,7 +62,7 @@ shippingBatchesRoutes.post("/", async (c) => {
     if (existing) return c.json(existing);
   }
 
-  const eligibleOrders = await db
+  const allEligibleOrders = await db
     .selectFrom("orders")
     .selectAll()
     .where("order_status", "=", "READY_TO_SHIP")
@@ -43,8 +71,20 @@ shippingBatchesRoutes.post("/", async (c) => {
     .orderBy("shipping_recipient_name")
     .execute();
 
+  const uncategorized = allEligibleOrders.filter((o) => o.category === null);
+  const eligibleOrders = allEligibleOrders.filter((o): o is Order & { category: OrderCategory } => o.category !== null);
+
   if (eligibleOrders.length === 0) {
-    return c.json({ error: "NO_ELIGIBLE_ORDERS", message: "There are no unbatched READY_TO_SHIP orders right now." }, 422);
+    return c.json(
+      {
+        error: "NO_ELIGIBLE_ORDERS",
+        message:
+          uncategorized.length > 0
+            ? `There are no categorized READY_TO_SHIP orders right now (${uncategorized.length} order(s) are missing a Smart/Legacy category and were skipped).`
+            : "There are no unbatched READY_TO_SHIP orders right now.",
+      },
+      422,
+    );
   }
 
   const businessDate = currentCentralDateKey();
@@ -52,12 +92,14 @@ shippingBatchesRoutes.post("/", async (c) => {
   const batchNumber = generateBatchNumber(businessDate);
   const nowIso = new Date().toISOString();
 
-  // Generate + store all 4 reports BEFORE touching any order/batch state
-  // (spec §16.4): if any report fails, nothing about the orders or the
+  const buckets = buildShippingBuckets(eligibleOrders);
+
+  // Generate + store all non-empty reports BEFORE touching any order/batch
+  // state (spec §16.4): if any report fails, nothing about the orders or the
   // batch changes — no partially-batched, ambiguous state.
   const reportFileRows: Array<{
     id: string;
-    template_key: (typeof REPORT_TEMPLATES)[number]["key"];
+    template_key: ReportTemplateKey;
     format: "XLSX";
     storage_location: string;
     checksum: string;
@@ -65,18 +107,18 @@ shippingBatchesRoutes.post("/", async (c) => {
   }> = [];
 
   try {
-    for (const template of REPORT_TEMPLATES) {
-      const buffer = buildWorkbookBuffer(template.columns, eligibleOrders, template.title);
+    for (const [key, bucket] of buckets) {
+      const buffer = buildBulkShippingWorkbookBuffer(bucket.orders, businessDate, bucket.category, key);
       const checksum = await sha256Hex(buffer);
-      const storageKey = buildStorageKey("shipping-batches", batchId, `${template.key}.xlsx`);
+      const storageKey = buildStorageKey("shipping-batches", batchId, `${key}.xlsx`);
       await uploadFile(c.env.FILES, storageKey, buffer, XLSX_CONTENT_TYPE);
       reportFileRows.push({
         id: crypto.randomUUID(),
-        template_key: template.key,
+        template_key: key,
         format: "XLSX",
         storage_location: storageKey,
         checksum,
-        row_count: eligibleOrders.length,
+        row_count: bucket.orders.length,
       });
     }
   } catch (err) {
@@ -173,12 +215,30 @@ shippingBatchesRoutes.post("/", async (c) => {
     action: "SHIPPING_BATCH_GENERATED",
     entityType: "SHIPPING_BATCH",
     entityId: batchId,
-    newValues: { batchNumber, orderCount: eligibleOrders.length, businessDate },
+    newValues: {
+      batchNumber,
+      orderCount: eligibleOrders.length,
+      businessDate,
+      buckets: Object.fromEntries([...buckets].map(([key, b]) => [key, b.orders.length])),
+      skippedUncategorizedCount: uncategorized.length,
+    },
     correlationId,
   });
 
+  if (uncategorized.length > 0) {
+    await recordAudit(db, {
+      userId: user.id,
+      action: "SHIPPING_BATCH_ORDERS_SKIPPED_UNCATEGORIZED",
+      entityType: "SHIPPING_BATCH",
+      entityId: batchId,
+      reason: "Orders predate SMART/LEGACY categorization and were left in the ship queue.",
+      newValues: { orderIds: uncategorized.map((o) => o.id) },
+      correlationId,
+    });
+  }
+
   const created = await db.selectFrom("shipping_batches").selectAll().where("id", "=", batchId).executeTakeFirstOrThrow();
-  return c.json(created, 201);
+  return c.json({ ...created, skippedUncategorizedCount: uncategorized.length }, 201);
 });
 
 shippingBatchesRoutes.get("/", async (c) => {

@@ -37,3 +37,15 @@ export function buildCsvBuffer<T>(columns: ReportColumn<T>[], rows: T[]): ArrayB
   const csv = XLSX.utils.sheet_to_csv(sheet);
   return new TextEncoder().encode(csv).buffer as ArrayBuffer;
 }
+
+/**
+ * For reports that don't fit the one-row-per-record column-mapper shape
+ * above (e.g. a master row followed by variable-length item rows) — the
+ * caller is responsible for header + sanitization; this just serializes.
+ */
+export function buildWorkbookBufferFromAoa(rows: unknown[][], sheetName: string): ArrayBuffer {
+  const sheet = XLSX.utils.aoa_to_sheet(rows);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, sheet, sheetName.slice(0, 31));
+  return XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
+}

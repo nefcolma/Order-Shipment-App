@@ -33,6 +33,7 @@ export default function ImportsPage() {
 
   const [file, setFile] = useState<File | null>(null);
   const [importMode, setImportMode] = useState<"OPERATIONAL" | "HISTORICAL_BACKFILL">("OPERATIONAL");
+  const [category, setCategory] = useState<"SMART" | "LEGACY">("SMART");
   const [confirmDuplicate, setConfirmDuplicate] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<Record<string, unknown> | null>(null);
@@ -66,6 +67,7 @@ export default function ImportsPage() {
     const form = new FormData();
     form.append("file", file);
     form.append("import_mode", importMode);
+    form.append("category", category);
     if (confirmDuplicate) form.append("confirm_duplicate_file", "true");
 
     try {
@@ -119,6 +121,13 @@ export default function ImportsPage() {
                 required
                 onChange={(e) => setFile(e.target.files?.[0] ?? null)}
               />
+            </div>
+            <div className="field" style={{ marginBottom: 0 }}>
+              <label htmlFor="import-category">File type</label>
+              <select id="import-category" value={category} onChange={(e) => setCategory(e.target.value as "SMART" | "LEGACY")}>
+                <option value="SMART">Smart file</option>
+                <option value="LEGACY">Legacy Link - Smart file</option>
+              </select>
             </div>
             <div className="field" style={{ marginBottom: 0 }}>
               <label htmlFor="import-mode">Import mode</label>
