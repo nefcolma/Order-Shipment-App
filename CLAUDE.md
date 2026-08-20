@@ -351,20 +351,83 @@ registration (no Shipment object) — a different, apparently manual creation
 path than this app's own "UPD-"-branded shipments, consistent with "Legacy"
 meaning historical/manually-handled cremation orders.
 
+## Customer-facing tracking portal (2026-08-20)
+
+The screenshot promised in the deferred section below arrived (a Mercado
+Libre order-detail page) and resolved both open questions from that note,
+via `AskUserQuestion`:
+
+- **Lookup key**: Contract Number ("Order Number" on the bulk shipping
+  report — same field) is the single public lookup key across all 3 stages
+  of an order's life, not a strict EasyPost tracking number — a real
+  tracking number doesn't exist until a label is created, so it can't be
+  the *only* key if pre-shipment status/cancel needs to work at all.
+- **Order-ownership proof when linking to an account**: none beyond
+  knowing the Contract Number, for now — explicit user decision ("sin
+  verificar contacto, dejando todo listo para una futura migración").
+  `customer_order_links.verification_method` is always `'NONE'` today,
+  existing specifically so a future migration can record something
+  stronger without a schema change.
+
+Fully separate identity realm from staff (own tables `customers`/
+`customer_sessions`/`customer_login_attempts`, own session cookie
+`osa_customer_session`, own middleware `requireCustomerAuth`) — mirrors the
+proven staff-auth pattern (`worker/lib/passwords.ts` reused unchanged,
+`worker/lib/sessions.ts` mirrored as `worker/lib/customerSessions.ts` with
+a 30-day TTL instead of staff's 12-hour one) but can never satisfy staff
+`requireAuth` or vice versa. Migration `0005_customer_portal.sql`.
+
+The one piece of real logic — what stage a customer sees and whether they
+can still self-cancel — lives in exactly one place,
+`worker/lib/customerOrderView.ts` (`buildCustomerOrderView`, unit-tested),
+reused by the anonymous `/api/v1/track/:contractNumber` endpoint, the
+authenticated order-detail endpoint, and the cancel endpoint's own guard so
+the three can never drift apart:
+- **BEFORE** (cancel allowed): no `shipments` row exists yet at all. This
+  is deliberately the *same* boundary already used for admin order/import
+  deletion (see below) — "no shipment row yet" is this app's one shared
+  definition of "nothing irreversible has happened yet," not three
+  separately-invented rules.
+- **DURING**: a `shipments` row exists and isn't `DELIVERED` — carrier +
+  tracking number shown, no cancel.
+- **AFTER**: `DELIVERED` (or `HISTORICAL_UNRECONCILED`) — per explicit user
+  instruction, *only* "Detalle de la compra" is shown, no actions at all.
+- `CANCELED` short-circuits to its own message regardless of shipment data.
+
+Deliberate, stated scope omission: **no payment/price/product-line data**
+anywhere in the portal — the screenshot's card/amount line has no backing
+data in this schema (Milestone 7 isn't built), and the SMART/LEGACY
+product-line constants in `bulkShippingReport.ts` are internal
+shipping-label catalog data, not a customer-facing purchase record.
+"Detalle de la compra" is order number, recipient, address, and sale date
+only.
+
+New public routes: `/track` (anonymous lookup), `/portal/login`,
+`/portal/register` (carries a `contract_number` query param over from
+`/track` to auto-link on signup), `/portal` ("mis compras" + add-by-number),
+`/portal/orders/:id` (the actual before/during/after view with the
+dropdown/cancel flow the user asked for) — all outside the staff
+`RequireAuth`/`Layout` tree entirely, in `src/pages/portal/` +
+`src/components/PortalLayout.tsx` + `src/context/CustomerAuthContext.tsx`.
+
+Verified end-to-end against local D1 (not just unit tests): real CET
+upload → anonymous `/track` lookup (confirmed no full address leaks) →
+register-with-auto-link → link a second order → generate a shipping batch
+→ cancel via the actual browser UI (dropdown → confirm → order flips to
+CANCELED and drops out of the ship queue) → confirmed a different customer
+account gets 404 (not a different error) trying to view or cancel someone
+else's linked order → local-only fake `shipments` rows (no real EasyPost
+calls) to prove the DURING block-cancel path and the AFTER
+details-only view.
+
 ## Deferred pending user's promised screenshot (not started)
 
 The user described a much larger scope for where the 4 reports should live
-and how customers interact with orders, but asked to send a screenshot
-before finalizing details — **do not design/build any of this until that
-screenshot arrives and is reviewed**:
+than just the customer portal above — asked to send a screenshot before
+finalizing, and that screenshot turned out to be about the customer portal
+specifically (now built, see above). **Still not designed or built** —
+this part of the original ask was not what the screenshot addressed:
 
 - Live-updating dashboard view of the 4 report buckets as new data comes in
   (not just downloadable files after the fact), with an archived section
   once an order is marked delivered, available for 30 days.
-- A customer-facing portal (name/last-name or tracking-number lookup,
-  similar to a carrier tracking page, combined with a Mercado-Libre-style
-  "my purchases" view) — **flagged a privacy concern**: name-alone lookup
-  would let anyone browse other customers' shipment data; real carriers
-  require the full tracking number specifically to prevent this. Needs the
-  user's confirmation once the screenshot clarifies intent before building
-  either lookup mode.

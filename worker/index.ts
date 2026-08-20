@@ -12,6 +12,9 @@ import { shipmentsRoutes } from "./routes/shipments";
 import { webhooksEasypostRoutes } from "./routes/webhooksEasypost";
 import { anomaliesRoutes } from "./routes/anomalies";
 import { dashboardRoutes } from "./routes/dashboard";
+import { trackRoutes } from "./routes/track";
+import { customerAuthRoutes } from "./routes/customerAuth";
+import { customerOrdersRoutes } from "./routes/customerOrders";
 import { getDb } from "./db/client";
 import { runHoldReleaseJob } from "./jobs/holdRelease";
 import { runEasyPostReconciliationJob } from "./jobs/easypostReconciliation";
@@ -38,6 +41,13 @@ app.route("/api/v1/shipments", shipmentsRoutes);
 app.route("/api/v1/webhooks/easypost", webhooksEasypostRoutes);
 app.route("/api/v1/anomalies", anomaliesRoutes);
 app.route("/api/v1/dashboard", dashboardRoutes);
+
+// Customer-facing tracking portal: fully public routes, mounted at their
+// own dedicated prefixes (never under a shared auth-gated root — see the
+// Hono sub-app routing bug documented in CLAUDE.md's Milestone 5 notes).
+app.route("/api/v1/track", trackRoutes);
+app.route("/api/v1/customer-auth", customerAuthRoutes);
+app.route("/api/v1/customer/orders", customerOrdersRoutes);
 
 app.onError((err, c) => {
   console.error(err);

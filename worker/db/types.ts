@@ -348,6 +348,49 @@ export interface AuditLogTable {
   request_correlation_id: string | null;
 }
 
+export interface CustomersTable {
+  id: string;
+  email: string;
+  password_hash: string;
+  name: string | null;
+  active: Generated<Bool>;
+  last_login_at: string | null;
+  created_at: Generated<ISODate>;
+  updated_at: Generated<ISODate>;
+}
+
+export interface CustomerSessionsTable {
+  id: string;
+  customer_id: string;
+  created_at: Generated<ISODate>;
+  expires_at: ISODate;
+  ip_address: string | null;
+  user_agent: string | null;
+}
+
+export interface CustomerLoginAttemptsTable {
+  id: string;
+  email: string;
+  success: Bool;
+  ip_address: string | null;
+  attempted_at: Generated<ISODate>;
+}
+
+export interface CustomerOrderLinksTable {
+  customer_id: string;
+  order_id: string;
+  verification_method: Generated<string>;
+  linked_at: Generated<ISODate>;
+}
+
+export interface TrackLookupAttemptsTable {
+  id: string;
+  contract_number: string;
+  success: Bool;
+  ip_address: string | null;
+  attempted_at: Generated<ISODate>;
+}
+
 export interface JobRunsTable {
   job_name: string;
   last_run_at: string | null;
@@ -376,6 +419,11 @@ export interface Database {
   anomalies: AnomaliesTable;
   audit_log: AuditLogTable;
   job_runs: JobRunsTable;
+  customers: CustomersTable;
+  customer_sessions: CustomerSessionsTable;
+  customer_login_attempts: CustomerLoginAttemptsTable;
+  customer_order_links: CustomerOrderLinksTable;
+  track_lookup_attempts: TrackLookupAttemptsTable;
 }
 
 export type User = Selectable<UsersTable>;
@@ -398,3 +446,6 @@ export type NewImportIssue = Insertable<ImportIssuesTable>;
 export type ShippingBatch = Selectable<ShippingBatchesTable>;
 export type Shipment = Selectable<ShipmentsTable>;
 export type Anomaly = Selectable<AnomaliesTable>;
+
+export type Customer = Selectable<CustomersTable>;
+export type NewCustomer = Insertable<CustomersTable>;
