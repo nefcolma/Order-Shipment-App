@@ -5,13 +5,11 @@ import { CustomerAuthProvider, useCustomerAuth } from "./context/CustomerAuthCon
 import Layout from "./components/Layout";
 import PortalLayout from "./components/PortalLayout";
 import LoginPage from "./pages/LoginPage";
-import DashboardPage from "./pages/DashboardPage";
+import HomePage from "./pages/HomePage";
 import ShipmentsDashboardPage from "./pages/ShipmentsDashboardPage";
 import AnomaliesPage from "./pages/AnomaliesPage";
 import ImportsPage from "./pages/ImportsPage";
 import OrdersPage from "./pages/OrdersPage";
-import ShipQueuePage from "./pages/ShipQueuePage";
-import ShippingBatchesPage from "./pages/ShippingBatchesPage";
 import AccountSettingsPage from "./pages/AccountSettingsPage";
 import HoldRulesPage from "./pages/admin/HoldRulesPage";
 import UsersPage from "./pages/admin/UsersPage";
@@ -88,14 +86,12 @@ export default function App() {
               </RequireAuth>
             }
           >
-            <Route path="/" element={<Navigate to="/dashboard" replace />} />
-            <Route path="/dashboard" element={<DashboardPage />} />
+            <Route path="/" element={<Navigate to="/home" replace />} />
+            <Route path="/home" element={<HomePage />} />
             <Route path="/shipments-dashboard" element={<ShipmentsDashboardPage />} />
             <Route path="/anomalies" element={<AnomaliesPage />} />
             <Route path="/imports" element={<ImportsPage />} />
             <Route path="/orders" element={<OrdersPage />} />
-            <Route path="/ship-queue" element={<ShipQueuePage />} />
-            <Route path="/shipping-batches" element={<ShippingBatchesPage />} />
             <Route path="/account" element={<AccountSettingsPage />} />
             <Route
               path="/admin/hold-rules"

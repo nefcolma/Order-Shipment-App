@@ -428,6 +428,65 @@ else's linked order → local-only fake `shipments` rows (no real EasyPost
 calls) to prove the DURING block-cancel path and the AFTER
 details-only view.
 
+## Home + Shipments Dashboard merge, manual shipment tracking (2026-08-20)
+
+Follow-up to the Shipments Dashboard below, same day: the user asked to
+merge Ship Queue, the standalone Shipping Batches page, *and* Shipments
+Dashboard into one page — after an initial back-and-forth, confirmed the
+survivor is **Shipments Dashboard** (not "Shipping Batches" as an earlier
+misreading of the request assumed), now sitting directly below the
+renamed **Home** (was "Dashboard") in the sidebar. `ShippingBatchesPage.tsx`
+and `ShipQueuePage.tsx` are deleted; their content lives on as tabs inside
+`ShipmentsDashboardPage.tsx` (now 6: For Shipping | **Batches** | Shipped |
+Tracking | Removed/Cancelled | Smart Charges). The `?tab=` query param
+picks the active tab, so Home's own cards can deep-link into a specific
+one. The backend `/api/v1/shipping-batches` routes are untouched — only
+the frontend consolidated.
+
+Also added **manual shipment tracking**, because the user's real EasyPost
+account isn't sending webhook events for the real orders now in the
+system — confirmed as the same root cause already documented in the
+EasyPost investigation above: a shipment only receives webhook callbacks
+if it was created through *this app's own* association flow, and these
+labels were purchased through some other channel. Two new pieces, reusing
+the "no shipments row yet" boundary already established for admin
+deletion and the customer portal's cancel rule:
+- `POST /api/v1/orders/mark-shipped` (bulk, `worker/routes/orders.ts`) —
+  a checkbox in the For Shipping tab lets staff mark orders as already
+  labeled *before* a tracking number is known. Creates a `shipments` row
+  with `provider: 'MANUAL'` and a null tracking number (no CHECK
+  constraint on `shipments.provider`, so this needed no migration) and
+  flips `order_status` to `LABEL_CREATED` — the order then simply
+  reappears in the Shipped tab, since that tab's query is just "has a
+  shipments row".
+- `PATCH /api/v1/shipments/:id/tracking-number` (`worker/routes/
+  shipments.ts`) — fills in a blank tracking number from the Shipped tab.
+  Always saves the number first, then tries to register a real EasyPost
+  tracker for it (reusing `createTracker` + `applyTrackerSnapshot`, the
+  exact same helpers the normal creation flow already uses) so the order
+  can start getting live updates again. Verified both branches live
+  against the real (production, not sandbox) EasyPost API: an invalid
+  carrier code correctly gets rejected by EasyPost while the tracking
+  number still saves locally (`easypostRegistered: false` — a soft
+  warning, not a request failure), and a real carrier code
+  (USPS + a well-formed tracking number) correctly creates a real tracker
+  (`trk_...`) and upgrades the shipment to `provider: 'EASYPOST'`.
+
+Caught and fixed a real bug during E2E testing: the Shipped tab's
+"add tracking number" button was wired to submit the *order* id instead
+of the *shipment* id to the PATCH endpoint (a 404 every time) — the
+`/shipments-dashboard/shipped` backend query wasn't even selecting
+`shipments.id` yet. Fixed by adding that column to the select list and
+threading `shipmentId` through the row type instead of reusing `orderId`.
+
+Home's two "more value" additions (deliberately narrow — the user didn't
+specify further when asked): the existing "Received, not yet shipped"
+card now links into `/shipments-dashboard?tab=for-shipping` instead of the
+generic Orders page, and a new "Awaiting tracking number" card (count of
+`shipments` where `tracking_number IS NULL`, added to the existing
+`GET /api/v1/dashboard` response) links into `?tab=shipped` — both tied
+directly to the new manual-tracking workflow rather than invented metrics.
+
 ## Shipments Dashboard (2026-08-20)
 
 The other half of the original "live dashboard" ask (the piece the customer

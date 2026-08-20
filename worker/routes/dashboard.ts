@@ -84,6 +84,14 @@ dashboardRoutes.get("/", async (c) => {
     db.selectFrom("job_runs").selectAll().execute(),
   ]);
 
+  // Supports the manual tracking-number-entry workflow (Shipments
+  // Dashboard's Shipped tab) — surfaces how many shipments still need one.
+  const awaitingTrackingNumber = await db
+    .selectFrom("shipments")
+    .select(({ fn }) => fn.countAll<number>().as("count"))
+    .where("tracking_number", "is", null)
+    .executeTakeFirst();
+
   return c.json({
     receivedNotShipped: {
       total: notShippedRows.length,
@@ -96,6 +104,7 @@ dashboardRoutes.get("/", async (c) => {
     },
     stateBreakdown: byState,
     topAnomalies,
+    awaitingTrackingNumber: awaitingTrackingNumber?.count ?? 0,
     dataFreshness: {
       lastCetUpload: lastCetUpload?.uploaded_at ?? null,
       jobs: jobRuns,

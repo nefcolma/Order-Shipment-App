@@ -17,6 +17,7 @@ interface DashboardData {
     last_detected_at: string;
     recommended_action: string;
   }>;
+  awaitingTrackingNumber: number;
   dataFreshness: {
     lastCetUpload: string | null;
     jobs: Array<{ job_name: string; last_run_at: string | null; last_success_at: string | null; last_status: string | null }>;
@@ -40,7 +41,7 @@ const JOB_LABELS: Record<string, string> = {
   anomaly_scan: "Anomaly engine",
 };
 
-export default function DashboardPage() {
+export default function HomePage() {
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState(false);
 
@@ -80,7 +81,7 @@ export default function DashboardPage() {
     <div className="stack">
       <div className="page-header">
         <div>
-          <h1>Dashboard</h1>
+          <h1>Home</h1>
           <p className="ui-label">Operational overview.</p>
         </div>
       </div>
@@ -99,8 +100,17 @@ export default function DashboardPage() {
               </span>
             ))}
           </div>
-          <Link to="/orders" className="micro-copy">
-            View orders →
+          <Link to="/shipments-dashboard?tab=for-shipping" className="micro-copy">
+            View in Shipments Dashboard →
+          </Link>
+        </div>
+
+        <div className="card">
+          <div className="ui-label">Awaiting tracking number</div>
+          <div style={{ fontSize: "2rem", fontWeight: 700 }}>{data.awaitingTrackingNumber}</div>
+          <div className="micro-copy">Shipments marked as sent but still missing a tracking number.</div>
+          <Link to="/shipments-dashboard?tab=shipped" className="micro-copy">
+            View in Shipments Dashboard →
           </Link>
         </div>
 

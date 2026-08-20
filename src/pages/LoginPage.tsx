@@ -19,7 +19,7 @@ export default function LoginPage() {
     setLoading(true);
     try {
       await login(email, password);
-      navigate("/dashboard");
+      navigate("/home");
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Something went wrong. Please try again.");
     } finally {
@@ -34,7 +34,7 @@ export default function LoginPage() {
     try {
       await api.post("/auth/bootstrap", { name, email, password });
       await login(email, password);
-      navigate("/dashboard");
+      navigate("/home");
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Something went wrong. Please try again.");
     } finally {

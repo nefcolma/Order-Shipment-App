@@ -40,6 +40,7 @@ shipmentsDashboardRoutes.get("/shipped", async (c) => {
     .innerJoin("orders", "orders.id", "shipments.order_id")
     .select([
       "orders.id as orderId",
+      "shipments.id as shipmentId",
       "orders.contract_number",
       "orders.shipping_recipient_name",
       "orders.category",

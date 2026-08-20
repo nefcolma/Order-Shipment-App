@@ -315,3 +315,70 @@ ordersRoutes.delete("/:orderId", requireRole("ADMIN"), async (c) => {
 
   return c.json({ deleted: true });
 });
+
+/**
+ * Bulk "mark as shipped" for orders whose label was purchased through some
+ * channel other than this app's own POST /:orderId/shipments — e.g. a real
+ * bulk EasyPost label purchase using the reports this app generates, which
+ * never calls back to this app's webhook because it wasn't created via our
+ * own association flow (see the EasyPost investigation notes in CLAUDE.md).
+ * Creates a shipment row with no tracking number yet (added later via
+ * PATCH /api/v1/shipments/:id/tracking-number) rather than blocking on one.
+ */
+ordersRoutes.post("/mark-shipped", async (c) => {
+  const db = getDb(c.env.DB);
+  const body = await c.req.json().catch(() => null);
+  const orderIds = Array.isArray(body?.orderIds) ? body.orderIds.filter((id: unknown) => typeof id === "string") : [];
+  if (orderIds.length === 0) return c.json({ error: "INVALID_INPUT", message: "orderIds is required." }, 400);
+
+  const user = c.get("user");
+  const nowIso = new Date().toISOString();
+  const skippedOrderIds: string[] = [];
+  let markedCount = 0;
+
+  for (const orderId of orderIds) {
+    const order = await db.selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirst();
+    if (!order) {
+      skippedOrderIds.push(orderId);
+      continue;
+    }
+
+    const existingShipment = await db.selectFrom("shipments").select("id").where("order_id", "=", orderId).executeTakeFirst();
+    if (existingShipment) {
+      skippedOrderIds.push(orderId);
+      continue;
+    }
+
+    const shipmentId = crypto.randomUUID();
+    await db
+      .insertInto("shipments")
+      .values({
+        id: shipmentId,
+        order_id: orderId,
+        shipping_batch_id: order.active_shipping_batch_id,
+        provider: "MANUAL",
+        tracking_number: null,
+        carrier: null,
+        normalized_status: "UNKNOWN",
+        label_created_at: nowIso,
+      })
+      .execute();
+
+    if (order.order_status === "BATCHED" || order.order_status === "READY_TO_SHIP") {
+      await db.updateTable("orders").set({ order_status: "LABEL_CREATED", updated_at: nowIso }).where("id", "=", orderId).execute();
+    }
+
+    await recordAudit(db, {
+      userId: user.id,
+      action: "ORDER_MARKED_SHIPPED_MANUALLY",
+      entityType: "ORDER",
+      entityId: orderId,
+      newValues: { shipmentId },
+      correlationId: c.get("correlationId"),
+    });
+
+    markedCount += 1;
+  }
+
+  return c.json({ markedCount, skippedOrderIds });
+});

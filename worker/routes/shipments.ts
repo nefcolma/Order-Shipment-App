@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { getDb } from "../db/client";
 import { recordAudit } from "../lib/audit";
-import { getTracker, EasyPostError } from "../lib/easypost";
+import { getTracker, createTracker, EasyPostError } from "../lib/easypost";
 import { applyTrackerSnapshot } from "../lib/shipmentSync";
 import { requireAuth, type AppEnv } from "../middleware/auth";
 
@@ -111,4 +111,69 @@ shipmentsRoutes.post("/:shipmentId/resync", async (c) => {
 
   const updated = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirstOrThrow();
   return c.json(updated);
+});
+
+/**
+ * Fills in a tracking number for a shipment that doesn't have one yet
+ * (e.g. one created via the bulk "mark as shipped" flow in
+ * worker/routes/orders.ts). Always saves the number first, then — only if
+ * EasyPost is configured — tries to register a real tracker for it so this
+ * order starts receiving live status updates going forward, exactly like
+ * one created the normal way. A rejected/unreachable EasyPost call doesn't
+ * fail the request: the number is already saved, so this only returns a
+ * soft `easypostRegistered: false` instead of an error.
+ */
+shipmentsRoutes.patch("/:shipmentId/tracking-number", async (c) => {
+  const db = getDb(c.env.DB);
+  const shipmentId = c.req.param("shipmentId");
+  if (!shipmentId) return c.json({ error: "INVALID_INPUT" }, 400);
+
+  const shipment = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirst();
+  if (!shipment) return c.json({ error: "NOT_FOUND" }, 404);
+  if (shipment.tracking_number) {
+    return c.json({ error: "ALREADY_HAS_TRACKING_NUMBER", message: "This shipment already has a tracking number." }, 409);
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const trackingNumber = typeof body?.tracking_number === "string" ? body.tracking_number.trim() : "";
+  const carrier = typeof body?.carrier === "string" ? body.carrier.trim() : "";
+  if (!trackingNumber) return c.json({ error: "INVALID_INPUT", message: "tracking_number is required." }, 400);
+
+  await db
+    .updateTable("shipments")
+    .set({ tracking_number: trackingNumber, carrier: carrier || null, updated_at: new Date().toISOString() })
+    .where("id", "=", shipmentId)
+    .execute();
+
+  const user = c.get("user");
+  let easypostRegistered = false;
+  let easypostError: string | null = null;
+
+  if (c.env.EASYPOST_API_KEY) {
+    try {
+      const tracker = await createTracker(c.env.EASYPOST_API_KEY, trackingNumber, carrier || undefined);
+      await db
+        .updateTable("shipments")
+        .set({ provider: "EASYPOST", provider_tracker_id: tracker.id, carrier: tracker.carrier })
+        .where("id", "=", shipmentId)
+        .execute();
+      const reloaded = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirstOrThrow();
+      await applyTrackerSnapshot(db, reloaded, tracker);
+      easypostRegistered = true;
+    } catch (err) {
+      easypostError = err instanceof EasyPostError ? JSON.stringify(err.body) : "Could not reach EasyPost.";
+    }
+  }
+
+  await recordAudit(db, {
+    userId: user.id,
+    action: "SHIPMENT_TRACKING_NUMBER_ADDED_MANUALLY",
+    entityType: "SHIPMENT",
+    entityId: shipmentId,
+    newValues: { trackingNumber, carrier: carrier || null, easypostRegistered },
+    correlationId: c.get("correlationId"),
+  });
+
+  const updated = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirstOrThrow();
+  return c.json({ ...updated, easypostRegistered, easypostError });
 });

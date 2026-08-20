@@ -2,12 +2,10 @@ import { NavLink, Outlet } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 
 const NAV_ITEMS = [
-  { to: "/dashboard", label: "Dashboard" },
+  { to: "/home", label: "Home" },
+  { to: "/shipments-dashboard", label: "Shipments Dashboard" },
   { to: "/imports", label: "CET Uploads" },
   { to: "/orders", label: "Orders" },
-  { to: "/ship-queue", label: "Ship Queue" },
-  { to: "/shipping-batches", label: "Shipping Batches" },
-  { to: "/shipments-dashboard", label: "Shipments Dashboard" },
   { to: "/anomalies", label: "Anomalies" },
 ];
 
