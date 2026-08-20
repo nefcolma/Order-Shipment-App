@@ -368,6 +368,53 @@ a {
   gap: var(--space-4);
 }
 
+/* Spreadsheet-style tabbed sheet view */
+.sheet {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  overflow: hidden;
+}
+
+.sheet-body {
+  overflow: auto;
+  max-height: 32rem;
+}
+
+.sheet-tabs {
+  display: flex;
+  gap: 0.15rem;
+  padding: 0.4rem 0.4rem 0;
+  background: var(--color-bg);
+  border-top: 1px solid var(--color-border);
+  overflow-x: auto;
+}
+
+.sheet-tab {
+  padding: 0.5rem 1rem;
+  border: 1px solid var(--color-border);
+  border-bottom: none;
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+  background: var(--color-surface);
+  color: var(--color-text-muted);
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.sheet-tab:hover {
+  color: var(--color-text);
+}
+
+.sheet-tab.active {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  border-color: var(--color-accent);
+  position: relative;
+  top: 1px;
+}
+
 .row {
   display: flex;
   align-items: center;

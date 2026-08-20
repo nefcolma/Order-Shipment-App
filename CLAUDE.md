@@ -428,14 +428,39 @@ else's linked order → local-only fake `shipments` rows (no real EasyPost
 calls) to prove the DURING block-cancel path and the AFTER
 details-only view.
 
-## Deferred pending user's promised screenshot (not started)
+## Shipments Dashboard (2026-08-20)
 
-The user described a much larger scope for where the 4 reports should live
-than just the customer portal above — asked to send a screenshot before
-finalizing, and that screenshot turned out to be about the customer portal
-specifically (now built, see above). **Still not designed or built** —
-this part of the original ask was not what the screenshot addressed:
+The other half of the original "live dashboard" ask (the piece the customer
+portal's screenshot didn't address) — a new page, `/shipments-dashboard`,
+separate from Ship Queue and Shipping Batches per explicit user choice (not
+a replacement). UI shape came from a screenshot of the user's own internal
+Excel tracking workbook (For_Shipping/Shipped/Tracking/RemovedCancelled/
+Smart Charges tabs) — confirmed via `AskUserQuestion` that this was their
+own separate file used purely as UI inspiration, not a new data source (the
+same 4 real smart/legacy-combined/individual files referenced elsewhere in
+this doc were re-checked and still only have one `Sheet1` each, in the bulk
+label-purchase format already implemented — nothing there changed).
 
-- Live-updating dashboard view of the 4 report buckets as new data comes in
-  (not just downloadable files after the fact), with an archived section
-  once an order is marked delivered, available for 30 days.
+Renders as one page with a spreadsheet-style tab strip at the *bottom*
+(`.sheet`/`.sheet-tabs` in `styles.css`), matching the reference screenshot
+rather than the app's usual top-nav pattern:
+- **For Shipping**: `READY_TO_SHIP` + `BATCHED` orders (no `shipments` row
+  yet) — excludes `ON_HOLD`, which isn't actionable yet.
+- **Shipped**: any order with a `shipments` row, columns matching the
+  screenshot exactly (Bill To - Name — with the same `Legacy_` prefix
+  convention as `bulkShippingReport.ts` — Order Date, Processed Date
+  (Shipping), Order Number) plus carrier/tracking/status.
+- **Tracking**: carrier + tracking number + normalized/provider status per
+  shipment.
+- **Removed/Cancelled**: orders with `order_status = CANCELED`.
+- **Smart Charges**: explicit placeholder, no fake data — per user's own
+  choice, since this app has no billing/invoice data anywhere (Milestone 7
+  isn't built). Don't wire this up to anything until that data exists.
+
+"Generate & download reports" on the dashboard doesn't duplicate any report
+logic — it just calls the existing `POST /shipping-batches` (unchanged)
+and downloads whatever report files come back, exactly like the Shipping
+Batches page already does. New backend: `worker/routes/shipmentsDashboard.ts`
+(4 read-only GET endpoints, no new tables/migrations — pure views over
+`orders`/`shipments`). Verified end-to-end against local D1 including the
+generate-and-download action actually creating a real shipping batch.

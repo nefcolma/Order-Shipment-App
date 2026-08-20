@@ -7,6 +7,7 @@ const NAV_ITEMS = [
   { to: "/orders", label: "Orders" },
   { to: "/ship-queue", label: "Ship Queue" },
   { to: "/shipping-batches", label: "Shipping Batches" },
+  { to: "/shipments-dashboard", label: "Shipments Dashboard" },
   { to: "/anomalies", label: "Anomalies" },
 ];
 

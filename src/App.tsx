@@ -6,6 +6,7 @@ import Layout from "./components/Layout";
 import PortalLayout from "./components/PortalLayout";
 import LoginPage from "./pages/LoginPage";
 import DashboardPage from "./pages/DashboardPage";
+import ShipmentsDashboardPage from "./pages/ShipmentsDashboardPage";
 import AnomaliesPage from "./pages/AnomaliesPage";
 import ImportsPage from "./pages/ImportsPage";
 import OrdersPage from "./pages/OrdersPage";
@@ -89,6 +90,7 @@ export default function App() {
           >
             <Route path="/" element={<Navigate to="/dashboard" replace />} />
             <Route path="/dashboard" element={<DashboardPage />} />
+            <Route path="/shipments-dashboard" element={<ShipmentsDashboardPage />} />
             <Route path="/anomalies" element={<AnomaliesPage />} />
             <Route path="/imports" element={<ImportsPage />} />
             <Route path="/orders" element={<OrdersPage />} />
