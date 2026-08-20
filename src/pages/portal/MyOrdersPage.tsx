@@ -48,7 +48,7 @@ export default function MyOrdersPage() {
       setContractNumber("");
       load();
     } catch (err) {
-      setLinkError(err instanceof ApiError && err.status === 404 ? "No encontramos ningún pedido con ese número." : "Ocurrió un error. Intenta de nuevo.");
+      setLinkError(err instanceof ApiError && err.status === 404 ? "We couldn't find an order with that number." : "Something went wrong. Please try again.");
     } finally {
       setLinking(false);
     }
@@ -57,18 +57,18 @@ export default function MyOrdersPage() {
   return (
     <div className="stack">
       <div>
-        <h1>Mis compras</h1>
-        <p className="ui-label">Todos los pedidos vinculados a tu cuenta.</p>
+        <h1>My Orders</h1>
+        <p className="ui-label">All orders linked to your account.</p>
       </div>
 
       <div className="card">
         <form onSubmit={handleLink} className="row">
           <div className="field" style={{ flex: 1, minWidth: "14rem", marginBottom: 0 }}>
-            <label htmlFor="link-contract-number">Agregar pedido por número de orden</label>
-            <input id="link-contract-number" value={contractNumber} onChange={(e) => setContractNumber(e.target.value)} placeholder="Ej. 8476000152840" />
+            <label htmlFor="link-contract-number">Add an order by Order Number</label>
+            <input id="link-contract-number" value={contractNumber} onChange={(e) => setContractNumber(e.target.value)} placeholder="e.g. 8476000152840" />
           </div>
           <button type="submit" className="btn btn-primary" disabled={linking} style={{ alignSelf: "flex-end" }}>
-            {linking ? "Agregando…" : "Agregar"}
+            {linking ? "Adding…" : "Add"}
           </button>
         </form>
         {linkError && <div className="banner banner-error" style={{ marginTop: "1rem" }}>{linkError}</div>}
@@ -77,7 +77,7 @@ export default function MyOrdersPage() {
       <div className="card">
         {error && (
           <div className="error-state">
-            No pudimos cargar tus pedidos. <button className="btn" onClick={load}>Reintentar</button>
+            We couldn't load your orders. <button className="btn" onClick={load}>Retry</button>
           </div>
         )}
         {!orders && !error && (
@@ -86,7 +86,7 @@ export default function MyOrdersPage() {
             <div className="skeleton" style={{ height: "2rem" }} />
           </div>
         )}
-        {orders && orders.length === 0 && <div className="empty-state">Todavía no tienes pedidos vinculados.</div>}
+        {orders && orders.length === 0 && <div className="empty-state">You don't have any linked orders yet.</div>}
         {orders && orders.length > 0 && (
           <div className="stack">
             {orders.map((o) => (
@@ -104,7 +104,7 @@ export default function MyOrdersPage() {
                 }}
               >
                 <div>
-                  <div style={{ fontWeight: 500 }}>Orden {o.contractNumber}</div>
+                  <div style={{ fontWeight: 500 }}>Order {o.contractNumber}</div>
                   <div className="ui-label">{o.shippingRecipientName}{o.city ? ` · ${o.city}, ${o.state}` : ""}</div>
                 </div>
                 <span className={`badge ${STAGE_BADGE_CLASS[o.stage]}`}>{o.friendlyStatus}</span>

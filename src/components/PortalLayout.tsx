@@ -16,26 +16,26 @@ export default function PortalLayout() {
         }}
       >
         <Link to="/track" style={{ fontWeight: 700, textDecoration: "none", color: "var(--color-text)" }}>
-          Smart Cremation — Mis pedidos
+          Smart Cremation Tracking
         </Link>
         <div className="row">
           {customer ? (
             <>
               <Link to="/portal" className="btn">
-                Mis compras
+                My Orders
               </Link>
               <span className="ui-label">{customer.email}</span>
               <button type="button" className="btn" onClick={() => logout()}>
-                Cerrar sesión
+                Log out
               </button>
             </>
           ) : (
             <>
               <Link to="/portal/login" className="btn">
-                Iniciar sesión
+                Sign in
               </Link>
               <Link to="/portal/register" className="btn btn-primary">
-                Registrarme
+                Register
               </Link>
             </>
           )}

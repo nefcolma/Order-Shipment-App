@@ -6,6 +6,14 @@ surface operational anomalies. Full spec lives in `docs/spec/` (SPEC, BLUEPRINT,
 TODO, and the original 35-page PDF). Build toward all 8 milestones; UI is
 functional-first, polish comes later (explicit user instruction).
 
+**Language: all UI text and user-facing copy is English, always** — the user's
+own prompts are in Spanish and will keep being in Spanish, but that's the
+prompt language, not the product's. Confirmed explicitly after the customer
+portal first shipped with Spanish copy (a reasonable guess since the portal is
+customer-facing and the user writes in Spanish, but wrong) and had to be
+translated. Applies to every surface: staff app, customer portal, error
+messages returned by the API, audit-log reasons — everything a person reads.
+
 ## Architecture decisions
 
 - **Cloudflare-native, single Worker** (not classic Pages Functions): Workers with

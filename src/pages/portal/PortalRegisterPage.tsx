@@ -22,7 +22,7 @@ export default function PortalRegisterPage() {
       await register(email, password, name, contractNumber.trim() || undefined);
       navigate("/portal");
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Algo salió mal. Intenta de nuevo.");
+      setError(err instanceof ApiError ? err.message : "Something went wrong. Please try again.");
     } finally {
       setLoading(false);
     }
@@ -30,40 +30,40 @@ export default function PortalRegisterPage() {
 
   return (
     <div className="card" style={{ maxWidth: "24rem", margin: "2rem auto" }}>
-      <h1 style={{ fontSize: "1.5rem", marginBottom: "0.25rem" }}>Crear cuenta</h1>
-      <p className="ui-label" style={{ marginBottom: "1.5rem" }}>Regístrate para ver el detalle de tus pedidos.</p>
+      <h1 style={{ fontSize: "1.5rem", marginBottom: "0.25rem" }}>Create account</h1>
+      <p className="ui-label" style={{ marginBottom: "1.5rem" }}>Register to see the details of your orders.</p>
 
       {error && <div className="banner banner-error">{error}</div>}
 
       <form onSubmit={handleSubmit}>
         <div className="field">
-          <label htmlFor="name">Nombre</label>
+          <label htmlFor="name">Name</label>
           <input id="name" autoFocus value={name} onChange={(e) => setName(e.target.value)} />
         </div>
         <div className="field">
-          <label htmlFor="email">Correo electrónico</label>
+          <label htmlFor="email">Email</label>
           <input id="email" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
         </div>
         <div className="field">
-          <label htmlFor="password">Contraseña (mínimo 12 caracteres)</label>
+          <label htmlFor="password">Password (minimum 12 characters)</label>
           <input id="password" type="password" required minLength={12} value={password} onChange={(e) => setPassword(e.target.value)} />
         </div>
         <div className="field">
-          <label htmlFor="contract-number">Número de orden (opcional)</label>
+          <label htmlFor="contract-number">Order Number (optional)</label>
           <input
             id="contract-number"
             value={contractNumber}
             onChange={(e) => setContractNumber(e.target.value)}
-            placeholder="Vincula un pedido a tu cuenta"
+            placeholder="Link an order to your account"
           />
         </div>
         <button type="submit" className="btn btn-primary" style={{ width: "100%" }} disabled={loading}>
-          {loading ? "Creando…" : "Crear cuenta"}
+          {loading ? "Creating…" : "Create account"}
         </button>
       </form>
 
       <p className="micro-copy" style={{ marginTop: "1rem" }}>
-        ¿Ya tienes cuenta? <Link to="/portal/login">Inicia sesión</Link>
+        Already have an account? <Link to="/portal/login">Sign in</Link>
       </p>
     </div>
   );

@@ -11,15 +11,15 @@ export interface CustomerOrderView {
 }
 
 const DURING_STATUS_COPY: Partial<Record<NormalizedShipmentStatus, string>> = {
-  LABEL_CREATED: "Etiqueta de envío creada",
-  PRE_TRANSIT: "Etiqueta creada, en espera del transportista",
-  IN_TRANSIT: "En camino",
-  OUT_FOR_DELIVERY: "En reparto",
-  DELIVERY_EXCEPTION: "Incidencia con la entrega",
-  ADDRESS_CHANGE_REQUIRED: "Se requiere confirmar la dirección de entrega",
-  RETURN_TO_SENDER: "El envío está siendo devuelto al remitente",
-  CANCELED: "Envío cancelado",
-  UNKNOWN: "En proceso de envío",
+  LABEL_CREATED: "Shipping label created",
+  PRE_TRANSIT: "Label created, awaiting carrier pickup",
+  IN_TRANSIT: "In transit",
+  OUT_FOR_DELIVERY: "Out for delivery",
+  DELIVERY_EXCEPTION: "Delivery exception",
+  ADDRESS_CHANGE_REQUIRED: "Delivery address needs to be confirmed",
+  RETURN_TO_SENDER: "Shipment is being returned to sender",
+  CANCELED: "Shipment canceled",
+  UNKNOWN: "Shipment in progress",
 };
 
 /** Most-recently-created shipment wins when more than one exists for an order (e.g. a RETURN_TO_SENDER re-ship). */
@@ -42,11 +42,11 @@ function mostRecentShipment(shipments: Shipment[]): Shipment | null {
  */
 export function buildCustomerOrderView(order: Pick<Order, "order_status">, shipments: Shipment[]): CustomerOrderView {
   if (order.order_status === "CANCELED") {
-    return { stage: "BEFORE", friendlyStatus: "Pedido cancelado", canCancel: false, carrier: null, trackingNumber: null };
+    return { stage: "BEFORE", friendlyStatus: "Order canceled", canCancel: false, carrier: null, trackingNumber: null };
   }
 
   if (order.order_status === "HISTORICAL_UNRECONCILED") {
-    return { stage: "AFTER", friendlyStatus: "Pedido histórico", canCancel: false, carrier: null, trackingNumber: null };
+    return { stage: "AFTER", friendlyStatus: "Historical order", canCancel: false, carrier: null, trackingNumber: null };
   }
 
   const shipment = mostRecentShipment(shipments);
@@ -54,7 +54,7 @@ export function buildCustomerOrderView(order: Pick<Order, "order_status">, shipm
   if (!shipment) {
     return {
       stage: "BEFORE",
-      friendlyStatus: "Tu pedido está en preparación",
+      friendlyStatus: "Your order is being prepared",
       canCancel: true,
       carrier: null,
       trackingNumber: null,
@@ -64,7 +64,7 @@ export function buildCustomerOrderView(order: Pick<Order, "order_status">, shipm
   if (shipment.normalized_status === "DELIVERED") {
     return {
       stage: "AFTER",
-      friendlyStatus: "Entregado",
+      friendlyStatus: "Delivered",
       canCancel: false,
       carrier: shipment.carrier,
       trackingNumber: shipment.tracking_number,
@@ -73,7 +73,7 @@ export function buildCustomerOrderView(order: Pick<Order, "order_status">, shipm
 
   return {
     stage: "DURING",
-    friendlyStatus: DURING_STATUS_COPY[shipment.normalized_status] ?? "En proceso de envío",
+    friendlyStatus: DURING_STATUS_COPY[shipment.normalized_status] ?? "Shipment in progress",
     canCancel: false,
     carrier: shipment.carrier,
     trackingNumber: shipment.tracking_number,

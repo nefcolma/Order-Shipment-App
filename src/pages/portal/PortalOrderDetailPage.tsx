@@ -36,7 +36,7 @@ export default function PortalOrderDetailPage() {
     api
       .get<CustomerOrderDetail>(`/customer/orders/${orderId}`)
       .then(setOrder)
-      .catch(() => setError("No pudimos cargar este pedido."));
+      .catch(() => setError("We couldn't load this order."));
   }
 
   useEffect(() => {
@@ -54,7 +54,7 @@ export default function PortalOrderDetailPage() {
       setMenuOpen(false);
       load();
     } catch (err) {
-      setCancelError(err instanceof ApiError ? err.message : "No pudimos cancelar el envío.");
+      setCancelError(err instanceof ApiError ? err.message : "We couldn't cancel this shipment.");
     } finally {
       setCanceling(false);
     }
@@ -65,7 +65,7 @@ export default function PortalOrderDetailPage() {
       <div className="stack">
         <div className="error-state">{error}</div>
         <button type="button" className="btn" onClick={() => navigate("/portal")}>
-          Volver a mis compras
+          Back to My Orders
         </button>
       </div>
     );
@@ -88,14 +88,14 @@ export default function PortalOrderDetailPage() {
     <div className="stack">
       <div className="row" style={{ justifyContent: "space-between" }}>
         <div>
-          <p className="ui-label">Orden {order.contractNumber}</p>
+          <p className="ui-label">Order {order.contractNumber}</p>
           <h1 style={{ fontSize: "1.5rem" }}>{order.friendlyStatus}</h1>
         </div>
 
         {order.stage === "BEFORE" && order.canCancel && (
           <div style={{ position: "relative" }}>
             <button type="button" className="btn" onClick={() => setMenuOpen((v) => !v)}>
-              Más opciones ▾
+              More options ▾
             </button>
             {menuOpen && (
               <div
@@ -111,7 +111,7 @@ export default function PortalOrderDetailPage() {
                     setConfirming(true);
                   }}
                 >
-                  Cancelar el envío
+                  Cancel shipment
                 </button>
               </div>
             )}
@@ -123,49 +123,49 @@ export default function PortalOrderDetailPage() {
         <div className="card stack">
           {order.trackingNumber && (
             <p className="ui-label">
-              {order.carrier ?? "Transportista"} · Guía: {order.trackingNumber}
+              {order.carrier ?? "Carrier"} · Tracking: {order.trackingNumber}
             </p>
           )}
           <div className="banner">
-            ¿Necesitas ayuda? Escríbenos a <a href={`mailto:${SUPPORT_EMAIL}`}>{SUPPORT_EMAIL}</a>
+            Need help? Reach us at <a href={`mailto:${SUPPORT_EMAIL}`}>{SUPPORT_EMAIL}</a>
           </div>
         </div>
       )}
 
       {confirming && (
         <div className="card stack">
-          <p>¿Seguro que deseas cancelar el envío de este pedido? Esta acción no se puede deshacer.</p>
+          <p>Are you sure you want to cancel the shipment for this order? This action cannot be undone.</p>
           {cancelError && <div className="banner banner-error">{cancelError}</div>}
           <div className="row">
             <button type="button" className="btn" onClick={() => setConfirming(false)} disabled={canceling}>
-              Volver
+              Back
             </button>
             <button type="button" className="btn btn-danger" onClick={handleCancel} disabled={canceling}>
-              {canceling ? "Cancelando…" : "Sí, cancelar el envío"}
+              {canceling ? "Canceling…" : "Yes, cancel shipment"}
             </button>
           </div>
         </div>
       )}
 
       <div className="card stack">
-        <h3>Detalle de la compra</h3>
+        <h3>Order details</h3>
         <div>
-          <p className="ui-label">Número de orden</p>
+          <p className="ui-label">Order number</p>
           <p>{order.contractNumber}</p>
         </div>
         <div>
-          <p className="ui-label">Destinatario</p>
+          <p className="ui-label">Recipient</p>
           <p>{order.shippingRecipientName}</p>
         </div>
         {address && (
           <div>
-            <p className="ui-label">Dirección de envío</p>
+            <p className="ui-label">Shipping address</p>
             <p>{address}</p>
           </div>
         )}
         {order.saleDate && (
           <div>
-            <p className="ui-label">Fecha de compra</p>
+            <p className="ui-label">Purchase date</p>
             <p>{order.saleDate}</p>
           </div>
         )}

@@ -19,7 +19,7 @@ export default function PortalLoginPage() {
       await login(email, password);
       navigate("/portal");
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Algo salió mal. Intenta de nuevo.");
+      setError(err instanceof ApiError ? err.message : "Something went wrong. Please try again.");
     } finally {
       setLoading(false);
     }
@@ -27,27 +27,27 @@ export default function PortalLoginPage() {
 
   return (
     <div className="card" style={{ maxWidth: "24rem", margin: "2rem auto" }}>
-      <h1 style={{ fontSize: "1.5rem", marginBottom: "0.25rem" }}>Iniciar sesión</h1>
-      <p className="ui-label" style={{ marginBottom: "1.5rem" }}>Accede a tu cuenta para ver tus pedidos.</p>
+      <h1 style={{ fontSize: "1.5rem", marginBottom: "0.25rem" }}>Sign in</h1>
+      <p className="ui-label" style={{ marginBottom: "1.5rem" }}>Access your account to see your orders.</p>
 
       {error && <div className="banner banner-error">{error}</div>}
 
       <form onSubmit={handleSubmit}>
         <div className="field">
-          <label htmlFor="email">Correo electrónico</label>
+          <label htmlFor="email">Email</label>
           <input id="email" type="email" required autoFocus value={email} onChange={(e) => setEmail(e.target.value)} />
         </div>
         <div className="field">
-          <label htmlFor="password">Contraseña</label>
+          <label htmlFor="password">Password</label>
           <input id="password" type="password" required value={password} onChange={(e) => setPassword(e.target.value)} />
         </div>
         <button type="submit" className="btn btn-primary" style={{ width: "100%" }} disabled={loading}>
-          {loading ? "Ingresando…" : "Ingresar"}
+          {loading ? "Signing in…" : "Sign in"}
         </button>
       </form>
 
       <p className="micro-copy" style={{ marginTop: "1rem" }}>
-        ¿No tienes cuenta? <Link to="/portal/register">Regístrate</Link>
+        Don't have an account? <Link to="/portal/register">Register</Link>
       </p>
     </div>
   );

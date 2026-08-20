@@ -51,13 +51,13 @@ describe("buildCustomerOrderView", () => {
   it("is AFTER once the shipment is DELIVERED, with cancel blocked", () => {
     const view = buildCustomerOrderView({ order_status: "DELIVERED" }, [makeShipment({ normalized_status: "DELIVERED" })]);
     expect(view.stage).toBe("AFTER");
-    expect(view.friendlyStatus).toBe("Entregado");
+    expect(view.friendlyStatus).toBe("Delivered");
     expect(view.canCancel).toBe(false);
   });
 
   it("short-circuits to a canceled message regardless of any shipment data", () => {
     const view = buildCustomerOrderView({ order_status: "CANCELED" }, []);
-    expect(view.friendlyStatus).toBe("Pedido cancelado");
+    expect(view.friendlyStatus).toBe("Order canceled");
     expect(view.canCancel).toBe(false);
   });
 

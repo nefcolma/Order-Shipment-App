@@ -32,7 +32,7 @@ export default function TrackPage() {
       const res = await api.get<TrackResult>(`/track/${encodeURIComponent(trimmed)}`);
       setResult(res);
     } catch (err) {
-      setError(err instanceof ApiError && err.status === 404 ? "No encontramos ningún pedido con ese número." : "Ocurrió un error. Intenta de nuevo.");
+      setError(err instanceof ApiError && err.status === 404 ? "We couldn't find an order with that number." : "Something went wrong. Please try again.");
     } finally {
       setLoading(false);
     }
@@ -41,25 +41,25 @@ export default function TrackPage() {
   return (
     <div className="stack">
       <div>
-        <h1>Rastrea tu pedido</h1>
-        <p className="ui-label">Ingresa tu número de orden (Order Number) para ver el estatus.</p>
+        <h1>Track your order</h1>
+        <p className="ui-label">Enter your Order Number to see its status.</p>
       </div>
 
       <div className="card">
         <form onSubmit={handleSubmit} className="row">
           <div className="field" style={{ flex: 1, minWidth: "14rem", marginBottom: 0 }}>
-            <label htmlFor="contract-number">Número de orden</label>
+            <label htmlFor="contract-number">Order Number</label>
             <input
               id="contract-number"
               required
               autoFocus
               value={contractNumber}
               onChange={(e) => setContractNumber(e.target.value)}
-              placeholder="Ej. 8476000152840"
+              placeholder="e.g. 8476000152840"
             />
           </div>
           <button type="submit" className="btn btn-primary" disabled={loading} style={{ alignSelf: "flex-end" }}>
-            {loading ? "Buscando…" : "Buscar"}
+            {loading ? "Searching…" : "Search"}
           </button>
         </form>
         {error && <div className="banner banner-error" style={{ marginTop: "1rem" }}>{error}</div>}
@@ -68,30 +68,30 @@ export default function TrackPage() {
       {result && (
         <div className="card stack">
           <div>
-            <p className="ui-label">Orden {result.contractNumber}</p>
+            <p className="ui-label">Order {result.contractNumber}</p>
             <h2>{result.friendlyStatus}</h2>
             {(result.city || result.state) && (
               <p className="ui-label">
-                Destino: {[result.city, result.state].filter(Boolean).join(", ")}
+                Destination: {[result.city, result.state].filter(Boolean).join(", ")}
               </p>
             )}
           </div>
 
           {result.trackingNumber && (
             <p className="ui-label">
-              {result.carrier ?? "Transportista"} · Guía: {result.trackingNumber}
+              {result.carrier ?? "Carrier"} · Tracking: {result.trackingNumber}
             </p>
           )}
 
           {!customer && (
             <div className="banner banner-warning">
-              Inicia sesión o regístrate para ver más opciones de tu pedido.
+              Sign in or register to see more options for your order.
               <div className="row" style={{ marginTop: "0.75rem" }}>
                 <Link to="/portal/login" className="btn">
-                  Iniciar sesión
+                  Sign in
                 </Link>
                 <Link to={`/portal/register?contract_number=${encodeURIComponent(result.contractNumber)}`} className="btn btn-primary">
-                  Registrarme
+                  Register
                 </Link>
               </div>
             </div>
@@ -99,7 +99,7 @@ export default function TrackPage() {
 
           {customer && (
             <Link to="/portal" className="btn btn-primary">
-              Ver en mis compras
+              View in My Orders
             </Link>
           )}
         </div>
