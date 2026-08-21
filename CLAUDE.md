@@ -487,6 +487,62 @@ generic Orders page, and a new "Awaiting tracking number" card (count of
 `GET /api/v1/dashboard` response) links into `?tab=shipped` — both tied
 directly to the new manual-tracking workflow rather than invented metrics.
 
+## Smart Charges wired into the 4 reports; CET column-mapping (2026-08-21)
+
+Two independent follow-ups, both surfaced via `AskUserQuestion` because a
+wrong guess on either risked real damage (corrupting the verified bulk-
+upload format, or silently importing orders with a null state/zip/address):
+
+- **Smart Charges → report wiring**: the report's real 2-3 product lines
+  (SKU 10001 "PREPAID(SMARTS)" $6.26, SKU 18570 "Scheme of Smart USA URN"
+  $45.15, Legacy's SKU 75469 QR line $3) don't overlap at all with the 19
+  fee-schedule rows already in `smart_charges` (SKU-77635, Shipping,
+  PO Box fee, etc. — a different real business concept, unrelated to the
+  shipping-label catalog). Per the user's explicit choice, migration
+  `0007_smart_charges_product_lines.sql` adds these 3 as *new* rows rather
+  than reinterpreting the existing 19, tagged with a stable `code` column
+  (`SMART_LINE_1`/`SMART_LINE_2`/`LEGACY_LINE_3`) the generator looks up by
+  — `label`/`amount` stay editable (so a price change shows up in the next
+  report) but `smartChargesRoutes` now blocks deleting a `code`-tagged row
+  (409) since that would silently drop a line from every future report.
+  `worker/lib/bulkShippingReport.ts`'s `getProductLinesForCategory(db,
+  category)` replaces the old hardcoded `SMART_PRODUCT_LINES`/
+  `LEGACY_PRODUCT_LINES` constants; `buildBulkShippingRows`/
+  `buildBulkShippingWorkbookBuffer` now take `productLines` as a parameter
+  instead of computing it internally, keeping them pure/sync for testing
+  (`bulkShippingReport.test.ts` passes fixture `ProductLine[]` matching the
+  real seeded values rather than hitting the DB). Verified live: changed a
+  price via the API, generated a real batch, downloaded the actual XLSX,
+  confirmed the new price printed on the report; confirmed deleting a
+  linked row 409s.
+- **CET column-mapping**: the reported "Missing required column(s):
+  contractNumber, saleEntry, state, zip, primaryStreetAddress" error was
+  the uploader trying a file shaped like their own "Smart Shipment
+  Masterlist" (Order Number / Order Date / Ship To Address 1 / etc.) —
+  different header names than the real CET format this app was built
+  against, not a validation bug. Rather than weakening the (deliberate,
+  spec-mandated) required-field check — which wouldn't have actually
+  fixed anything, since the columns aren't recognized under any known
+  name — added a general column-mapping step: `worker/lib/cetParser.ts`
+  gained `previewCetColumns()` (dry-run header detection, never throws)
+  and `parseCetWorkbook(buffer, manualMapping?)` (applies user-supplied
+  raw-header overrides on top of auto-detection before the required-column
+  check). New `POST /api/v1/imports/cet/detect-columns` (no DB/R2 writes)
+  lets the frontend check a file before committing to it; `POST /imports/
+  cet` gained an optional `column_mapping` form field. `ImportsPage.tsx`
+  calls detect-columns first — a normal file skips straight to upload with
+  zero extra friction, only a mismatched one shows a mapping card (one
+  `<select>` per unresolved required field, populated from that file's
+  actual headers). Also fixed a real (independent) bug found along the
+  way: the error message was showing internal camelCase field identifiers
+  (`primaryStreetAddress`) instead of human-readable names (`Primary
+  Street Address`) — added `DISPLAY_NAME_BY_CANONICAL_HEADER` for this.
+  Verified live end-to-end: a Masterlist-shaped file correctly shows 5
+  unresolved fields with zero auto-matches, resolving them via
+  `column_mapping` imports successfully with every mapped field landing
+  in the right column; a normal real-format file still auto-matches with
+  no mapping step at all.
+
 ## Editable Remarks + real Smart Charges table (2026-08-20/21)
 
 Two follow-ups to the column-parity work above, same evening:

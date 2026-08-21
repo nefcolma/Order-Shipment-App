@@ -1,4 +1,5 @@
-import type { Order, OrderCategory } from "../db/types";
+import type { Kysely } from "kysely";
+import type { Database, Order, OrderCategory } from "../db/types";
 import { sanitizeCell, buildWorkbookBufferFromAoa } from "./reportEngine";
 
 /**
@@ -32,25 +33,40 @@ const COMPANY = {
   country: "United States",
 };
 
-interface ProductLine {
+export interface ProductLine {
   sku: string;
   name: string;
   quantity: number;
   unitPrice: number;
 }
 
-// Fixed per-shipment product/fee lines observed in every real sample —
-// not derived from CET data (the CET contract doesn't carry a product
-// selection field). Legacy orders get one extra line (the QR code) that
-// Smart orders don't.
-const SMART_PRODUCT_LINES: ProductLine[] = [
-  { sku: "10001", name: "PREPAID(SMARTS)", quantity: 1, unitPrice: 6.26 },
-  { sku: "18570", name: "Scheme of Smart USA URN", quantity: 1, unitPrice: 45.15 },
-];
-const LEGACY_PRODUCT_LINES: ProductLine[] = [
-  ...SMART_PRODUCT_LINES,
-  { sku: "75469", name: "Smarts Legacy Link QR CODE", quantity: 1, unitPrice: 3 },
-];
+// Per-shipment product/fee lines, read from the editable `smart_charges`
+// table (Shipments Dashboard's "Smart Charges" tab) rather than hardcoded
+// here — per explicit user instruction, so a price change there is
+// reflected in these reports without a code change. Looked up by `code`
+// (a stable internal key) rather than `label`, so renaming the
+// human-facing label never breaks the lookup. Legacy orders get one extra
+// line (the QR code) that Smart orders don't; quantity is always 1 for
+// these lines (not something the user asked to make editable).
+const SMART_LINE_CODES = ["SMART_LINE_1", "SMART_LINE_2"] as const;
+const LEGACY_LINE_CODES = [...SMART_LINE_CODES, "LEGACY_LINE_3"] as const;
+
+export async function getProductLinesForCategory(db: Kysely<Database>, category: OrderCategory): Promise<ProductLine[]> {
+  const codes = category === "LEGACY" ? LEGACY_LINE_CODES : SMART_LINE_CODES;
+  const rows = await db
+    .selectFrom("smart_charges")
+    .select(["sku", "label", "amount", "code"])
+    .where("code", "in", [...codes])
+    .execute();
+
+  // Preserve the fixed SMART_LINE_1 -> SMART_LINE_2 -> LEGACY_LINE_3 order
+  // regardless of the rows' sort_order in the editable table.
+  const byCode = new Map(rows.map((r) => [r.code, r]));
+  return codes
+    .map((code) => byCode.get(code))
+    .filter((r): r is NonNullable<typeof r> => r !== undefined)
+    .map((r) => ({ sku: r.sku ?? "", name: r.label, quantity: 1, unitPrice: r.amount ?? 0 }));
+}
 
 export const BULK_SHIPPING_HEADERS = [
   "Order Number",
@@ -94,8 +110,12 @@ function customerName(contractNumber: string): string {
   return `Smart Cremation ${contractNumber.slice(0, 4)}`;
 }
 
-export function buildBulkShippingRows(orders: Order[], businessDateKey: string, category: OrderCategory): unknown[][] {
-  const productLines = category === "LEGACY" ? LEGACY_PRODUCT_LINES : SMART_PRODUCT_LINES;
+export function buildBulkShippingRows(
+  orders: Order[],
+  businessDateKey: string,
+  category: OrderCategory,
+  productLines: ProductLine[],
+): unknown[][] {
   const deliveryDate = formatUsDate(businessDateKey);
   const rows: unknown[][] = [BULK_SHIPPING_HEADERS];
 
@@ -152,7 +172,13 @@ export function buildBulkShippingRows(orders: Order[], businessDateKey: string, 
   return rows;
 }
 
-export function buildBulkShippingWorkbookBuffer(orders: Order[], businessDateKey: string, category: OrderCategory, sheetName: string): ArrayBuffer {
-  const rows = buildBulkShippingRows(orders, businessDateKey, category);
+export function buildBulkShippingWorkbookBuffer(
+  orders: Order[],
+  businessDateKey: string,
+  category: OrderCategory,
+  sheetName: string,
+  productLines: ProductLine[],
+): ArrayBuffer {
+  const rows = buildBulkShippingRows(orders, businessDateKey, category, productLines);
   return buildWorkbookBufferFromAoa(rows, sheetName);
 }

@@ -36,6 +36,32 @@ const FIELD_BY_CANONICAL_HEADER: Record<string, string> = {
   specialcomments: "specialComments",
 };
 
+// Human-facing names for error messages / the column-mapping UI — distinct
+// from the camelCase keys above, which are internal field identifiers, not
+// something a person uploading a file should ever see.
+const DISPLAY_NAME_BY_CANONICAL_HEADER: Record<string, string> = {
+  contractno: "Contract No.",
+  saledate: "Sale Date",
+  purchasername: "Purchaser Name",
+  primarystreetaddress: "Primary Street Address",
+  secondaryaddress: "Secondary Address",
+  city: "City",
+  state: "State",
+  zip: "Zip",
+  primaryphoneno: "Primary Phone No.",
+  emailaddress: "E-Mail Address",
+  beneficiaryname: "Beneficiary Name",
+  beneficiarylastname: "Beneficiary Last Name",
+  beneficiaryfirstname: "Beneficiary First Name",
+  beneficiarymiddlename: "Beneficiary Middle Name",
+  beneficiaryprefix: "Beneficiary Prefix",
+  saleentry: "Sale Entry",
+  salestypecd: "Sales Type Cd",
+  salesstatuscd: "Sales Status Cd",
+  salesneedtypecd: "Sales Need Type Cd",
+  specialcomments: "Special Comments",
+};
+
 // secondaryaddress is intentionally excluded — real operational CET exports
 // omit it entirely (verified against actual sample files), and the spec
 // marks it optional anyway.
@@ -148,7 +174,17 @@ export function parseCetDate(value: string): string | null {
   return null;
 }
 
-export function parseCetWorkbook(buffer: ArrayBuffer): CetParseResult {
+/** A raw header string the user picked in the column-mapping UI, for one canonical field key (e.g. "primarystreetaddress" -> "Ship To Address 1"). */
+export type ManualColumnMapping = Record<string, string>;
+
+interface DetectedHeaders {
+  headerRow: string[];
+  grid: unknown[][];
+  columnIndexByKey: Map<string, number>;
+  duplicateKeys: Set<string>;
+}
+
+function readWorkbookGrid(buffer: ArrayBuffer): { headerRow: string[]; grid: unknown[][] } {
   let workbook: XLSX.WorkBook;
   try {
     workbook = XLSX.read(buffer, { type: "array", cellDates: false, raw: false });
@@ -168,6 +204,17 @@ export function parseCetWorkbook(buffer: ArrayBuffer): CetParseResult {
   if (grid.length === 0) throw new CetFileError("FILE_SCHEMA_MISMATCH", "The file has no rows.");
 
   const headerRow = (grid[0] ?? []).map((h) => String(h ?? "").trim());
+  return { headerRow, grid };
+}
+
+/**
+ * Header detection only — used both by parseCetWorkbook (which then
+ * enforces required/duplicate checks) and by the column-mapping preview
+ * endpoint (which needs to see what auto-matched even when required
+ * columns are still missing, rather than immediately throwing).
+ */
+function detectHeaders(buffer: ArrayBuffer): DetectedHeaders {
+  const { headerRow, grid } = readWorkbookGrid(buffer);
   const columnIndexByKey = new Map<string, number>();
   const duplicateKeys = new Set<string>();
 
@@ -182,6 +229,46 @@ export function parseCetWorkbook(buffer: ArrayBuffer): CetParseResult {
     }
   });
 
+  return { headerRow, grid, columnIndexByKey, duplicateKeys };
+}
+
+export interface CetColumnPreview {
+  rawHeaders: string[];
+  autoMatched: Record<string, string>; // canonical key -> display name of the field it matched (informational)
+  missingRequired: { key: string; displayName: string }[];
+}
+
+/**
+ * Dry-run header detection for the frontend's column-mapping step — never
+ * throws on missing/ambiguous columns, just reports what it found so the
+ * UI can ask the user to resolve anything automatic matching couldn't.
+ */
+export function previewCetColumns(buffer: ArrayBuffer): CetColumnPreview {
+  const { headerRow, columnIndexByKey } = detectHeaders(buffer);
+  const autoMatched: Record<string, string> = {};
+  for (const key of columnIndexByKey.keys()) {
+    autoMatched[key] = DISPLAY_NAME_BY_CANONICAL_HEADER[key] ?? key;
+  }
+  const missingRequired = REQUIRED_HEADER_KEYS.filter((key) => !columnIndexByKey.has(key)).map((key) => ({
+    key,
+    displayName: DISPLAY_NAME_BY_CANONICAL_HEADER[key] ?? key,
+  }));
+  return { rawHeaders: headerRow.filter(Boolean), autoMatched, missingRequired };
+}
+
+export function parseCetWorkbook(buffer: ArrayBuffer, manualMapping?: ManualColumnMapping): CetParseResult {
+  const { headerRow, grid, columnIndexByKey, duplicateKeys } = detectHeaders(buffer);
+
+  // Manual overrides from the column-mapping UI: find the index of the raw
+  // header text the user picked and use it for that canonical key, even if
+  // auto-detection didn't recognize it (or recognized something else).
+  if (manualMapping) {
+    for (const [key, rawHeader] of Object.entries(manualMapping)) {
+      const idx = headerRow.findIndex((h) => h === rawHeader);
+      if (idx !== -1) columnIndexByKey.set(key, idx);
+    }
+  }
+
   if (duplicateKeys.size > 0) {
     throw new CetFileError(
       "FILE_SCHEMA_MISMATCH",
@@ -193,7 +280,7 @@ export function parseCetWorkbook(buffer: ArrayBuffer): CetParseResult {
   if (missingRequired.length > 0) {
     throw new CetFileError(
       "FILE_SCHEMA_MISMATCH",
-      `Missing required column(s): ${missingRequired.map((k) => FIELD_BY_CANONICAL_HEADER[k]).join(", ")}`,
+      `Missing required column(s): ${missingRequired.map((k) => DISPLAY_NAME_BY_CANONICAL_HEADER[k] ?? k).join(", ")}`,
     );
   }
 

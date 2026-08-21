@@ -354,6 +354,12 @@ export interface SmartChargesTable {
   label: string;
   amount: number | null;
   is_header: Generated<Bool>;
+  // Non-null only for the rows the bulk shipping report reads by code
+  // (worker/lib/bulkShippingReport.ts) — sku is the fixed catalog SKU
+  // printed on the report; code is the stable lookup key so renaming
+  // `label` never breaks that lookup. Both null for ordinary fee rows.
+  sku: string | null;
+  code: string | null;
   updated_at: Generated<ISODate>;
   updated_by: string | null;
 }

@@ -597,16 +597,19 @@ interface SmartChargeRow {
   label: string;
   amount: number | null;
   is_header: number;
+  code: string | null;
 }
 
-// Editable reference table of fixed fees — not wired into the actual
-// report generator yet (its own hardcoded product constants already
-// export correctly); this is the source of truth for a future pass, per
-// explicit user instruction to leave that wiring for later.
+// Editable reference table of fixed fees. Rows with a non-null `code` are
+// the real product lines read by the bulk shipping report generator
+// (worker/lib/bulkShippingReport.ts) — label/amount stay editable so a
+// price change here shows up in the next generated report, but the row
+// itself can't be deleted (blocked server-side, disabled here too).
 function SmartChargesTab() {
   const [rows, setRows] = useState<SmartChargeRow[] | null>(null);
   const [error, setError] = useState(false);
   const [adding, setAdding] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   function load() {
     setError(false);
@@ -636,8 +639,13 @@ function SmartChargesTab() {
   }
 
   async function deleteRow(id: string) {
-    setRows((prev) => (prev ? prev.filter((r) => r.id !== id) : prev));
-    await api.delete(`/smart-charges/${id}`).catch(() => load());
+    setDeleteError(null);
+    try {
+      await api.delete(`/smart-charges/${id}`);
+      setRows((prev) => (prev ? prev.filter((r) => r.id !== id) : prev));
+    } catch (err) {
+      setDeleteError(err instanceof ApiError ? err.message : "Could not delete this row.");
+    }
   }
 
   if (error) {
@@ -652,8 +660,10 @@ function SmartChargesTab() {
   return (
     <div className="stack" style={{ padding: "0.75rem" }}>
       <p className="ui-label">
-        Fixed fee reference list. Editable here for when prices change — not yet wired into the generated reports.
+        Fixed fee reference list. Rows marked "Report line" are read directly by the 4 generated reports — label and
+        amount stay editable, but they can't be deleted.
       </p>
+      {deleteError && <div className="banner banner-error">{deleteError}</div>}
       <table className="data-table">
         <thead>
           <tr>
@@ -693,9 +703,13 @@ function SmartChargesTab() {
                 )}
               </td>
               <td>
-                <button type="button" className="btn btn-danger" onClick={() => deleteRow(r.id)}>
-                  Delete
-                </button>
+                {r.code ? (
+                  <span className="micro-copy">Report line</span>
+                ) : (
+                  <button type="button" className="btn btn-danger" onClick={() => deleteRow(r.id)}>
+                    Delete
+                  </button>
+                )}
               </td>
             </tr>
           ))}

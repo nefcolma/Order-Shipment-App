@@ -3,7 +3,7 @@ import { getDb } from "../db/client";
 import { runAtomicBatch, chunk } from "../db/batch";
 import { uploadFile, deleteFile, sha256Hex, buildStorageKey } from "../lib/storage";
 import { recordAudit } from "../lib/audit";
-import { parseCetWorkbook, CetFileError } from "../lib/cetParser";
+import { parseCetWorkbook, previewCetColumns, CetFileError, type ManualColumnMapping } from "../lib/cetParser";
 import { validateCetRow, type ValidatedOrderInput } from "../lib/cetValidation";
 import { dedupeInFile } from "../lib/dedupe";
 import { pickEffectiveHoldRule, eligibleShipAtInstant } from "../lib/holdEngine";
@@ -18,6 +18,44 @@ const ALLOWED_EXTENSIONS = [".xlsx", ".csv"];
 const MAX_FILE_BYTES = 25 * 1024 * 1024; // sanity guard, not a spec-mandated number
 
 type NewImportIssueFields = Omit<NewImportIssue, "id" | "created_at">;
+
+/**
+ * Dry-run column detection, called before the real upload so the frontend
+ * can show a mapping step only when needed — never touches the DB or R2.
+ * Lets a file whose columns are named differently than the real CET
+ * samples (e.g. "Order Number" instead of "Contract No.") still be
+ * imported, once the user confirms which of their own columns is which,
+ * rather than hard-rejecting it outright.
+ */
+importsRoutes.post("/cet/detect-columns", async (c) => {
+  const body = await c.req.parseBody().catch(() => null);
+  const file = body?.["file"];
+  if (!(file instanceof File)) {
+    return c.json({ error: "INVALID_INPUT", message: "A file upload named 'file' is required." }, 400);
+  }
+
+  const filename = file.name || "upload";
+  const ext = filename.slice(filename.lastIndexOf(".")).toLowerCase();
+  if (!ALLOWED_EXTENSIONS.includes(ext)) {
+    return c.json(
+      { error: "UNSAFE_FILE", message: `File type "${ext}" is not supported. Only .xlsx and .csv are accepted.` },
+      400,
+    );
+  }
+  if (file.size > MAX_FILE_BYTES) {
+    return c.json({ error: "FILE_TOO_LARGE", message: "File exceeds the maximum allowed size." }, 400);
+  }
+
+  try {
+    const buffer = await file.arrayBuffer();
+    const preview = previewCetColumns(buffer);
+    return c.json(preview);
+  } catch (err) {
+    const code = err instanceof CetFileError ? err.code : "UNSAFE_FILE";
+    const message = err instanceof Error ? err.message : "Failed to read file.";
+    return c.json({ error: code, message }, 400);
+  }
+});
 
 importsRoutes.post("/cet", async (c) => {
   const user = c.get("user");
@@ -86,9 +124,20 @@ importsRoutes.post("/cet", async (c) => {
   const storageKey = buildStorageKey("cet-uploads", importBatchId, filename);
   await uploadFile(c.env.FILES, storageKey, buffer);
 
+  let columnMapping: ManualColumnMapping | undefined;
+  const rawMapping = body?.["column_mapping"];
+  if (typeof rawMapping === "string" && rawMapping) {
+    try {
+      const parsed = JSON.parse(rawMapping);
+      if (parsed && typeof parsed === "object") columnMapping = parsed as ManualColumnMapping;
+    } catch {
+      return c.json({ error: "INVALID_INPUT", message: "column_mapping must be valid JSON." }, 400);
+    }
+  }
+
   let parseResult;
   try {
-    parseResult = parseCetWorkbook(buffer);
+    parseResult = parseCetWorkbook(buffer, columnMapping);
   } catch (err) {
     const code = err instanceof CetFileError ? err.code : "UNSAFE_FILE";
     const message = err instanceof Error ? err.message : "Failed to parse file.";

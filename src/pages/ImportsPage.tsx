@@ -26,6 +26,12 @@ interface ImportIssue {
   message: string;
 }
 
+interface ColumnPreview {
+  rawHeaders: string[];
+  autoMatched: Record<string, string>;
+  missingRequired: { key: string; displayName: string }[];
+}
+
 export default function ImportsPage() {
   const { user } = useAuth();
   const [batches, setBatches] = useState<ImportBatch[] | null>(null);
@@ -46,6 +52,10 @@ export default function ImportsPage() {
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
 
+  const [checkingColumns, setCheckingColumns] = useState(false);
+  const [columnPreview, setColumnPreview] = useState<ColumnPreview | null>(null);
+  const [mappingSelections, setMappingSelections] = useState<Record<string, string>>({});
+
   function loadBatches() {
     setLoadError(false);
     api
@@ -61,6 +71,39 @@ export default function ImportsPage() {
   async function handleUpload(e: FormEvent) {
     e.preventDefault();
     if (!file) return;
+    setSubmitError(null);
+    setDuplicateNotice(null);
+    setResult(null);
+    setResultIssues(null);
+    setColumnPreview(null);
+
+    // Dry-run column detection first — most files (matching the real CET
+    // header names) skip straight to the real upload with no extra step;
+    // only a file with differently-named columns needs the mapping below.
+    setCheckingColumns(true);
+    let preview: ColumnPreview;
+    try {
+      const detectForm = new FormData();
+      detectForm.append("file", file);
+      preview = await api.postForm<ColumnPreview>("/imports/cet/detect-columns", detectForm);
+    } catch (err) {
+      setSubmitError(err instanceof ApiError ? err.message : "Could not read this file.");
+      setCheckingColumns(false);
+      return;
+    }
+    setCheckingColumns(false);
+
+    if (preview.missingRequired.length > 0) {
+      setColumnPreview(preview);
+      setMappingSelections({});
+      return;
+    }
+
+    await submitImport();
+  }
+
+  async function submitImport(columnMapping?: Record<string, string>) {
+    if (!file) return;
     setSubmitting(true);
     setSubmitError(null);
     setDuplicateNotice(null);
@@ -72,12 +115,14 @@ export default function ImportsPage() {
     form.append("import_mode", importMode);
     form.append("category", category);
     if (confirmDuplicate) form.append("confirm_duplicate_file", "true");
+    if (columnMapping) form.append("column_mapping", JSON.stringify(columnMapping));
 
     try {
       const res = await api.postForm<Record<string, unknown>>("/imports/cet", form);
       setResult(res);
       if (Array.isArray(res.issues)) setResultIssues(res.issues as ImportIssue[]);
       setConfirmDuplicate(false);
+      setColumnPreview(null);
       loadBatches();
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
@@ -86,12 +131,17 @@ export default function ImportsPage() {
         const body = err.body as { issues?: ImportIssue[] } | null;
         setResult(err.body as Record<string, unknown>);
         setResultIssues(body?.issues ?? null);
+        setColumnPreview(null);
       } else {
         setSubmitError(err instanceof ApiError ? err.message : "Upload failed.");
       }
     } finally {
       setSubmitting(false);
     }
+  }
+
+  async function confirmMapping() {
+    await submitImport(mappingSelections);
   }
 
   async function viewIssues(batchId: string) {
@@ -159,8 +209,8 @@ export default function ImportsPage() {
                 {user?.role === "ADMIN" && <option value="HISTORICAL_BACKFILL">Historical backfill (admin only)</option>}
               </select>
             </div>
-            <button type="submit" className="btn btn-primary" disabled={!file || submitting} style={{ alignSelf: "flex-end" }}>
-              {submitting ? "Uploading…" : "Upload"}
+            <button type="submit" className="btn btn-primary" disabled={!file || submitting || checkingColumns} style={{ alignSelf: "flex-end" }}>
+              {checkingColumns ? "Checking columns…" : submitting ? "Uploading…" : "Upload"}
             </button>
           </div>
 
@@ -181,6 +231,46 @@ export default function ImportsPage() {
           )}
           {submitError && <div className="banner banner-error">{submitError}</div>}
         </form>
+
+        {columnPreview && (
+          <div className="card stack" style={{ marginTop: "1rem", background: "var(--color-bg)" }}>
+            <h3>Match your columns</h3>
+            <p className="ui-label">
+              This file's columns don't match the usual CET headers. Tell us which of your columns is which — everything
+              else is left as-is.
+            </p>
+            {columnPreview.missingRequired.map((field) => (
+              <div key={field.key} className="row" style={{ justifyContent: "space-between" }}>
+                <label style={{ fontWeight: 500 }}>{field.displayName}</label>
+                <select
+                  value={mappingSelections[field.key] ?? ""}
+                  onChange={(e) => setMappingSelections((prev) => ({ ...prev, [field.key]: e.target.value }))}
+                  style={{ minWidth: "16rem" }}
+                >
+                  <option value="">Select a column…</option>
+                  {columnPreview.rawHeaders.map((h) => (
+                    <option key={h} value={h}>
+                      {h}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ))}
+            <div className="row">
+              <button type="button" className="btn" onClick={() => setColumnPreview(null)} disabled={submitting}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={submitting || columnPreview.missingRequired.some((f) => !mappingSelections[f.key])}
+                onClick={confirmMapping}
+              >
+                {submitting ? "Uploading…" : "Confirm mapping and import"}
+              </button>
+            </div>
+          </div>
+        )}
 
         {result && (
           <div className={`banner ${result.status === "REJECTED" ? "banner-error" : "banner-success"}`} style={{ marginTop: "1rem" }}>

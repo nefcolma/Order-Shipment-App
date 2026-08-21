@@ -4,9 +4,11 @@ import { recordAudit } from "../lib/audit";
 import { requireAuth, type AppEnv } from "../middleware/auth";
 
 // Editable reference table behind the Shipments Dashboard's "Smart Charges"
-// tab. Not read by the report generator yet (worker/lib/bulkShippingReport.ts
-// has its own hardcoded, already-correct product constants) — this is the
-// source of truth for a future wiring pass, per explicit user instruction.
+// tab. Rows with a non-null `code` are read directly by the bulk shipping
+// report generator (worker/lib/bulkShippingReport.ts) by that code — label
+// and amount stay editable, but the row itself can't be deleted (see the
+// DELETE handler below), since that would silently drop a product line
+// from every future report.
 export const smartChargesRoutes = new Hono<AppEnv>();
 smartChargesRoutes.use("*", requireAuth);
 
@@ -94,6 +96,12 @@ smartChargesRoutes.delete("/:id", async (c) => {
   const id = c.req.param("id");
   const existing = await db.selectFrom("smart_charges").selectAll().where("id", "=", id).executeTakeFirst();
   if (!existing) return c.json({ error: "NOT_FOUND" }, 404);
+  if (existing.code) {
+    return c.json(
+      { error: "LINKED_TO_REPORTS", message: "This row is a product line used on the generated reports and can't be deleted." },
+      409,
+    );
+  }
 
   await db.deleteFrom("smart_charges").where("id", "=", id).execute();
 

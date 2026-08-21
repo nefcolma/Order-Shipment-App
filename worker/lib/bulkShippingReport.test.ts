@@ -1,6 +1,15 @@
 import { describe, it, expect } from "vitest";
-import { buildBulkShippingRows, BULK_SHIPPING_HEADERS } from "./bulkShippingReport";
+import { buildBulkShippingRows, BULK_SHIPPING_HEADERS, type ProductLine } from "./bulkShippingReport";
 import type { Order } from "../db/types";
+
+// Mirrors the real smart_charges seed rows (migration 0007) that the
+// generator now reads at runtime — kept as fixtures here so these tests
+// stay pure/fast (no DB) while still verifying the same real values.
+const SMART_LINES: ProductLine[] = [
+  { sku: "10001", name: "PREPAID(SMARTS)", quantity: 1, unitPrice: 6.26 },
+  { sku: "18570", name: "Scheme of Smart USA URN", quantity: 1, unitPrice: 45.15 },
+];
+const LEGACY_LINES: ProductLine[] = [...SMART_LINES, { sku: "75469", name: "Smarts Legacy Link QR CODE", quantity: 1, unitPrice: 3 }];
 
 function makeOrder(overrides: Partial<Order> = {}): Order {
   return {
@@ -83,7 +92,7 @@ describe("buildBulkShippingRows", () => {
   });
 
   it("produces a Legacy row matching the real sample exactly, plus its 3 product lines", () => {
-    const rows = buildBulkShippingRows([makeOrder()], "2026-08-19", "LEGACY");
+    const rows = buildBulkShippingRows([makeOrder()], "2026-08-19", "LEGACY", LEGACY_LINES);
     // header + 1 master row + 2 extra item rows (3 product lines total for Legacy)
     expect(rows).toHaveLength(1 + 1 + 2);
 
@@ -115,7 +124,7 @@ describe("buildBulkShippingRows", () => {
   });
 
   it("produces a Smart row with no Legacy_ prefix, no Legacy Link, and only 2 product lines", () => {
-    const rows = buildBulkShippingRows([makeOrder({ category: "SMART" })], "2026-08-19", "SMART");
+    const rows = buildBulkShippingRows([makeOrder({ category: "SMART" })], "2026-08-19", "SMART", SMART_LINES);
     expect(rows).toHaveLength(1 + 1 + 1); // header + master + 1 extra item row (2 lines total)
 
     const master = rows[1] as unknown[];
@@ -128,6 +137,7 @@ describe("buildBulkShippingRows", () => {
       [makeOrder({ category: "SMART", shipping_recipient_name: "=cmd|'/c calc'!A1", primary_street_address: "+1 Evil St" })],
       "2026-08-19",
       "SMART",
+      SMART_LINES,
     );
     const master = rows[1] as unknown[];
     expect(master[13]).toBe("'=cmd|'/c calc'!A1");

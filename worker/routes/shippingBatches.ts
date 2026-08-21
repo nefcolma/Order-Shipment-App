@@ -4,7 +4,7 @@ import { runAtomicBatch } from "../db/batch";
 import { uploadFile, downloadFile, sha256Hex, buildStorageKey } from "../lib/storage";
 import { recordAudit } from "../lib/audit";
 import { currentCentralDateKey } from "../lib/centralTime";
-import { buildBulkShippingWorkbookBuffer } from "../lib/bulkShippingReport";
+import { buildBulkShippingWorkbookBuffer, getProductLinesForCategory } from "../lib/bulkShippingReport";
 import { groupOrdersForShipping } from "../lib/shipmentGrouping";
 import type { Order, OrderCategory, ReportTemplateKey } from "../db/types";
 import { requireAuth, requireRole, type AppEnv } from "../middleware/auth";
@@ -108,7 +108,8 @@ shippingBatchesRoutes.post("/", async (c) => {
 
   try {
     for (const [key, bucket] of buckets) {
-      const buffer = buildBulkShippingWorkbookBuffer(bucket.orders, businessDate, bucket.category, key);
+      const productLines = await getProductLinesForCategory(db, bucket.category);
+      const buffer = buildBulkShippingWorkbookBuffer(bucket.orders, businessDate, bucket.category, key, productLines);
       const checksum = await sha256Hex(buffer);
       const storageKey = buildStorageKey("shipping-batches", batchId, `${key}.xlsx`);
       await uploadFile(c.env.FILES, storageKey, buffer, XLSX_CONTENT_TYPE);
