@@ -237,6 +237,7 @@ export default function ShipmentsDashboardPage() {
                 onShipSelected={handleShipSelected}
                 marking={marking}
                 markError={markError}
+                onStatusChanged={load}
               />
             )}
             {activeTab === "shipped" && <ShippedTable rows={shipped} onTrackingNumberAdded={load} />}
@@ -302,6 +303,108 @@ function EditableRemarks({ orderId, value }: { orderId: string; value: string | 
   );
 }
 
+// "Hold" / "Awaiting Shipment" — the terminology the user's own reference
+// spreadsheet uses; the app's internal ON_HOLD/READY_TO_SHIP/BATCHED enum
+// names never appear in this tab. BATCHED collapses into "Awaiting
+// Shipment" for display, but its dropdown stays disabled since it's
+// already reserved in a shipping batch.
+//
+// Manual status control, only in For Shipping per explicit instruction —
+// every other tab's status is read-only, changing only as a side effect of
+// actions taken here or of an EasyPost update. Releasing from Hold just
+// needs a reason (backend sets eligible_ship_at to now and flips the
+// status immediately); re-applying Hold additionally needs a new release
+// date, since otherwise the midnight job would just release it again on
+// its next tick.
+function ForShippingStatusCell({ order, onChanged }: { order: ForShippingRow; onChanged: () => void }) {
+  const [pendingStatus, setPendingStatus] = useState<"ON_HOLD" | "READY_TO_SHIP" | null>(null);
+  const [reason, setReason] = useState("");
+  const [releaseDate, setReleaseDate] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const isBatched = order.order_status === "BATCHED";
+  const currentValue: "ON_HOLD" | "READY_TO_SHIP" = order.order_status === "ON_HOLD" ? "ON_HOLD" : "READY_TO_SHIP";
+
+  function startChange(next: "ON_HOLD" | "READY_TO_SHIP") {
+    if (next === currentValue) return;
+    setPendingStatus(next);
+    setReason("");
+    setReleaseDate("");
+    setError(null);
+  }
+
+  async function confirm() {
+    if (!pendingStatus || !reason.trim() || (pendingStatus === "ON_HOLD" && !releaseDate)) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await api.patch(`/orders/${order.id}/status`, {
+        status: pendingStatus,
+        reason: reason.trim(),
+        ...(pendingStatus === "ON_HOLD" ? { release_date: releaseDate } : {}),
+      });
+      setPendingStatus(null);
+      onChanged();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not update the status.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="stack" style={{ gap: "0.35rem" }}>
+      <select
+        value={currentValue}
+        disabled={isBatched}
+        title={isBatched ? "Already reserved in a shipping batch — void the batch first to change its status." : undefined}
+        onChange={(e) => startChange(e.target.value as "ON_HOLD" | "READY_TO_SHIP")}
+        style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+      >
+        <option value="ON_HOLD">Hold</option>
+        <option value="READY_TO_SHIP">Awaiting Shipment</option>
+      </select>
+      {pendingStatus && (
+        <div
+          className="stack"
+          style={{ gap: "0.25rem", padding: "0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)", minWidth: "14rem" }}
+        >
+          <input
+            autoFocus
+            placeholder="Reason (required)"
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+          />
+          {pendingStatus === "ON_HOLD" && (
+            <input
+              type="date"
+              value={releaseDate}
+              onChange={(e) => setReleaseDate(e.target.value)}
+              style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+            />
+          )}
+          {error && <div style={{ color: "var(--color-danger)", fontSize: "0.8rem" }}>{error}</div>}
+          <div className="row" style={{ gap: "0.35rem" }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={saving || !reason.trim() || (pendingStatus === "ON_HOLD" && !releaseDate)}
+              onClick={confirm}
+            >
+              {saving ? "Saving…" : "Confirm"}
+            </button>
+            <button type="button" className="btn" onClick={() => setPendingStatus(null)} disabled={saving}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ForShippingTable({
   rows,
   selectedIds,
@@ -310,6 +413,7 @@ function ForShippingTable({
   onShipSelected,
   marking,
   markError,
+  onStatusChanged,
 }: {
   rows: ForShippingRow[] | null;
   selectedIds: Set<string>;
@@ -318,6 +422,7 @@ function ForShippingTable({
   onShipSelected: () => void;
   marking: boolean;
   markError: string | null;
+  onStatusChanged: () => void;
 }) {
   if (!rows) return <Loading />;
   if (rows.length === 0) return <div className="empty-state">No orders waiting to ship.</div>;
@@ -378,7 +483,7 @@ function ForShippingTable({
                 <td>{r.eligible_ship_at.slice(0, 10)}</td>
                 <td>{r.daysBeforeShipping}</td>
                 <td>{r.forShippingToday}</td>
-                <td><StatusBadge status={r.order_status} /></td>
+                <td><ForShippingStatusCell order={r} onChanged={onStatusChanged} /></td>
                 <td>{r.contract_number}</td>
                 <td>{r.primary_street_address ?? "—"}</td>
                 <td>{r.city ?? "—"}</td>

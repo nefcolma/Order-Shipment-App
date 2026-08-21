@@ -814,3 +814,80 @@ Dashboard's tab strip is now For Shipping/Shipped/Tracking/Removed-
 Cancelled/Smart Charges (Batches gone); selecting a row on For Shipping
 shows exactly one button ("Ship Today's Orders"); unchanged at zero rows
 selected, no button renders at all.
+
+## For Shipping: real status terminology + manual Hold/Awaiting-Shipment dropdown (2026-08-21)
+
+Same-day follow-up, triggered by a screenshot of the user's real Masterlist
+showing "Hold" / "Awaiting Shipment" in its Order Status column — the
+app's internal enum names (`ON_HOLD`/`READY_TO_SHIP`/`BATCHED`) never
+appear in that document, so showing raw `BATCHED` in For Shipping read as
+a bug ("el status 'Batched' no existe"). This directly touches the hold-
+period enforcement that's the app's core compliance mechanic, so before
+building anything, three questions went through `AskUserQuestion`:
+
+1. **What "release from Hold" via the dropdown should actually do**: the
+   existing admin hold-override (`POST /orders/:id/hold-override`,
+   Milestone 3) only nudges the calculated release date by ±1 business
+   day relative to the *nominal* date — it can't jump a long hold straight
+   to "ship now." Confirmed: build a new, more permissive "release now"
+   action instead of trying to reuse the ±1-day-bounded endpoint.
+2. **Whether re-applying Hold needs a new release date**: flagged because
+   just flipping `order_status` back to `ON_HOLD` without also moving
+   `eligible_ship_at` into the future would have the midnight Cron job
+   silently release it again on its very next tick (it releases any
+   `ON_HOLD` order whose `eligible_ship_at <= now`). Confirmed: yes,
+   re-applying Hold always requires a new release date (plus a reason).
+3. **Who can use it**: confirmed any authenticated staff (OPERATIONS +
+   ADMIN), not ADMIN-only like the ±1-day override — For Shipping is an
+   everyday operations page (the checkbox/"Ship Today's Orders" flow
+   already isn't ADMIN-gated), so gating this to ADMIN would leave most
+   staff unable to use their own new tool.
+
+Implementation, both confirmed answers combined into one new endpoint,
+deliberately separate from the existing bounded override rather than
+extending it (different risk profile, different caller):
+
+- **`PATCH /api/v1/orders/:orderId/status`** (`worker/routes/orders.ts`,
+  under the router's blanket `requireAuth` — no additional role check).
+  Body `{ status: "ON_HOLD" | "READY_TO_SHIP", reason, release_date? }`.
+  - `READY_TO_SHIP` target: 409s unless current status is exactly
+    `ON_HOLD`; sets `eligible_ship_at` to now and `order_status` directly
+    to `READY_TO_SHIP` (no waiting for the Cron job).
+  - `ON_HOLD` target: 409s unless current status is exactly
+    `READY_TO_SHIP` (a distinct message when it's actually `BATCHED` —
+    "void the batch first" — since an order already reserved into an
+    active shipping batch shouldn't have its status silently changed out
+    from under that reservation); requires `release_date` (YYYY-MM-DD,
+    can't be in the past) alongside `reason`.
+  - Both directions clear `hold_override_days` (that field specifically
+    means "day delta from the nominal date," which stops being meaningful
+    once a full manual override has happened) but still populate
+    `hold_override_reason`/`by`/`at` and write an
+    `ORDER_STATUS_MANUALLY_CHANGED` audit entry — same audit shape as the
+    existing override, just a different action name.
+- **Frontend** (`ForShippingStatusCell` in
+  `src/pages/ShipmentsDashboardPage.tsx`, For Shipping tab only — every
+  other tab's status remains pure `StatusBadge`, unchanged, per explicit
+  instruction that status elsewhere should only ever move as a side
+  effect of For Shipping actions or an EasyPost update): the Order Status
+  cell is now a `<select>` with exactly two options, "Hold" and "Awaiting
+  Shipment" (both `BATCHED` and `READY_TO_SHIP` display as "Awaiting
+  Shipment" — the Masterlist has no third concept for "already in a
+  batch"). Picking a different value opens an inline reason field (plus a
+  date field only when the target is Hold) with Confirm/Cancel, mirroring
+  the existing inline-tracking-number-entry pattern already used in the
+  Shipped tab. The dropdown is `disabled` for `BATCHED` rows (same
+  disabled-with-tooltip convention as the existing ON_HOLD-checkbox
+  guard), since changing status while reserved in an active batch needs
+  the batch voided first, not a silent status flip.
+
+Verified end-to-end against local D1: re-applied Hold on a real
+`READY_TO_SHIP` order with a future release date (order flipped to
+`ON_HOLD`, Expected Ship Date updated to the chosen date) then released it
+back with just a reason (order flipped to `READY_TO_SHIP` immediately,
+Expected Ship Date reset to today, "For shipping today?" back to "Yes");
+confirmed both directions 409 correctly against a `BATCHED` order with the
+batch-specific message; confirmed missing-reason, missing-release-date,
+and past-release-date all reject with the right status codes; confirmed
+in-browser that both dropdown flows work end-to-end and that `BATCHED`
+rows render a disabled dropdown. All test mutations reverted afterward.

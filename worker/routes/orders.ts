@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { getDb } from "../db/client";
 import { recordAudit } from "../lib/audit";
 import { calculateReleaseDate, nextBusinessDay, previousBusinessDay } from "../lib/holdEngine";
-import { zonedMidnightToUtc, CENTRAL_TZ } from "../lib/centralTime";
+import { zonedMidnightToUtc, currentCentralDateKey, CENTRAL_TZ } from "../lib/centralTime";
 import { createTracker, EasyPostError } from "../lib/easypost";
 import { normalizeEasyPostStatus } from "../lib/shipmentStatus";
 import { applyTrackerSnapshot } from "../lib/shipmentSync";
@@ -170,6 +170,101 @@ ordersRoutes.post("/:orderId/hold-override", requireRole("ADMIN"), async (c) => 
 
   const updated = await db.selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirstOrThrow();
   return c.json(updated);
+});
+
+// Manual status toggle for the For Shipping tab's status dropdown
+// (Hold ⇄ Awaiting Shipment) — open to any authenticated staff, not
+// ADMIN-gated like hold-override above (confirmed with the user: For
+// Shipping is an everyday operations page). Deliberately a separate,
+// more permissive path from hold-override: that endpoint only nudges the
+// calculated release date by ±1 business day, whereas this one is a full
+// manual override in either direction, always reasoned and audited.
+// hold_override_days is cleared (not carried over) since it specifically
+// means "day delta from the nominal date," which no longer applies once a
+// full manual override has been made.
+ordersRoutes.patch("/:orderId/status", async (c) => {
+  const db = getDb(c.env.DB);
+  const orderId = c.req.param("orderId");
+  if (!orderId) return c.json({ error: "INVALID_INPUT" }, 400);
+  const order = await db.selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirst();
+  if (!order) return c.json({ error: "NOT_FOUND" }, 404);
+
+  const body = await c.req.json().catch(() => null);
+  const targetStatus = body?.status;
+  const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
+  if ((targetStatus !== "ON_HOLD" && targetStatus !== "READY_TO_SHIP") || !reason) {
+    return c.json({ error: "INVALID_INPUT", message: "status ('ON_HOLD' or 'READY_TO_SHIP') and reason are required." }, 400);
+  }
+
+  const user = c.get("user");
+  const nowIso = new Date().toISOString();
+  const previousValues = { order_status: order.order_status, eligible_ship_at: order.eligible_ship_at };
+
+  if (targetStatus === "READY_TO_SHIP") {
+    if (order.order_status !== "ON_HOLD") {
+      return c.json({ error: "INVALID_STATE", message: "Only an order currently on Hold can be released this way." }, 409);
+    }
+    await db
+      .updateTable("orders")
+      .set({
+        order_status: "READY_TO_SHIP",
+        eligible_ship_at: nowIso,
+        hold_override_days: null,
+        hold_override_reason: reason,
+        hold_override_by: user.id,
+        hold_override_at: nowIso,
+        updated_at: nowIso,
+      })
+      .where("id", "=", orderId)
+      .execute();
+  } else {
+    if (order.order_status !== "READY_TO_SHIP") {
+      return c.json(
+        {
+          error: "INVALID_STATE",
+          message:
+            order.order_status === "BATCHED"
+              ? "This order is already reserved in a shipping batch — void the batch first to change its status."
+              : "Only an order currently Awaiting Shipment can be put back on Hold.",
+        },
+        409,
+      );
+    }
+    const releaseDate = typeof body?.release_date === "string" ? body.release_date : "";
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(releaseDate)) {
+      return c.json({ error: "INVALID_INPUT", message: "release_date (YYYY-MM-DD) is required when re-applying Hold." }, 400);
+    }
+    if (releaseDate < currentCentralDateKey()) {
+      return c.json({ error: "INVALID_INPUT", message: "release_date can't be in the past." }, 422);
+    }
+    await db
+      .updateTable("orders")
+      .set({
+        order_status: "ON_HOLD",
+        eligible_ship_at: zonedMidnightToUtc(releaseDate, CENTRAL_TZ).toISOString(),
+        hold_override_days: null,
+        hold_override_reason: reason,
+        hold_override_by: user.id,
+        hold_override_at: nowIso,
+        updated_at: nowIso,
+      })
+      .where("id", "=", orderId)
+      .execute();
+  }
+
+  await recordAudit(db, {
+    userId: user.id,
+    action: "ORDER_STATUS_MANUALLY_CHANGED",
+    entityType: "ORDER",
+    entityId: orderId,
+    previousValues,
+    newValues: { status: targetStatus },
+    reason,
+    correlationId: c.get("correlationId"),
+  });
+
+  const updatedOrder = await db.selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirstOrThrow();
+  return c.json(updatedOrder);
 });
 
 ordersRoutes.post("/:orderId/shipments", async (c) => {
