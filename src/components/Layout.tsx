@@ -5,7 +5,6 @@ const NAV_ITEMS = [
   { to: "/home", label: "Home" },
   { to: "/shipments-dashboard", label: "Shipments Dashboard" },
   { to: "/imports", label: "CET Uploads" },
-  { to: "/orders", label: "Orders" },
   { to: "/anomalies", label: "Anomalies" },
 ];
 

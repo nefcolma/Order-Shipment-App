@@ -684,3 +684,90 @@ Batches page already does. New backend: `worker/routes/shipmentsDashboard.ts`
 (4 read-only GET endpoints, no new tables/migrations — pure views over
 `orders`/`shipments`). Verified end-to-end against local D1 including the
 generate-and-download action actually creating a real shipping batch.
+
+## Orders page merged in; Ship Today's Orders; Tracking simplified; return-to-sender routing; always-4-reports fix (2026-08-21)
+
+Follow-up to the column-parity work above, same week: the standalone Orders
+page (`/orders`, contract-number/name/state/status search + admin single-
+order delete) is deleted outright — "todas las ordenes deben de llegar" to
+Shipments Dashboard instead of living on their own page. `worker/routes/
+orders.ts`'s underlying `GET /api/v1/orders` and `DELETE /api/v1/orders/
+:orderId` endpoints are untouched (still real, still callable), only the
+frontend page/route/nav item (`src/pages/OrdersPage.tsx`, `/orders` in
+`App.tsx`, the sidebar entry in `Layout.tsx`) are gone; `RequireAdmin`'s
+non-admin fallback redirect moved from `/orders` to `/home` since the
+former no longer resolves to anything.
+
+**Deliberate, flagged capability gap**: the Orders page's own search
+(contract number / name / state / status) and its per-order admin-delete
+button have no replacement anywhere yet — Shipments Dashboard's tabs are
+scoped by lifecycle stage (For Shipping / Shipped / Tracking / Removed-
+Cancelled), not a free-text/status filter across every order regardless of
+stage. Not rebuilt speculatively per the standing "don't add unrequested
+features" rule — flagged to the user as an open question rather than
+silently dropped or silently rebuilt.
+
+Four other changes from the same request, all in `worker/routes/
+shipmentsDashboard.ts` + `src/pages/ShipmentsDashboardPage.tsx` unless
+noted:
+
+- **For Shipping now includes `ON_HOLD` orders** (previously only
+  `READY_TO_SHIP`/`BATCHED`) — the only reason a hold-period order was
+  ever visible before was the now-deleted Orders page, and "every order
+  should arrive" here per the merge above. Their row checkbox is
+  `disabled` (title: "Still within its state hold period — can't be
+  shipped yet.") and excluded from both select-all and the new Ship-Today
+  shortcut, since shipping something still on hold would violate the hold
+  period this app enforces elsewhere.
+- **"Ship Today's Orders" button**, in the For Shipping tab, independent of
+  the existing checkbox-based multi-select: one click bulk-marks every row
+  where `forShippingToday === "Yes"` (excluding `ON_HOLD`) as shipped via
+  the same `POST /orders/mark-shipped` the manual checkbox flow already
+  uses — so both paths land in the exact same place (a `shipments` row
+  with `provider: 'MANUAL'`, order flips to `LABEL_CREATED`, appears in
+  Shipped/Tracking). Reads "las ordenes que...están listas para enviarse
+  hoy" as this specific `forShippingToday` computation already on the row
+  (not a re-derivation), and as additive to the existing flow rather than
+  a replacement for it, since the request describes both in the same
+  breath without saying to remove either.
+- **Tracking simplified to exactly 3 columns** — Order Number, Tracking
+  Reference, Status — per explicit instruction. "Tracking Reference"
+  isn't a separate field that needs syncing from Shipped's "Tracking
+  Number": both read `shipments.tracking_number` directly, so filling one
+  in Shipped is *already* reflected in Tracking on next load, with no new
+  write path needed.
+- **Return-to-sender routing**: Shipped and Tracking now both exclude any
+  shipment with `normalized_status = 'RETURN_TO_SENDER'`; Removed/Cancelled
+  is now the union of `order_status = 'CANCELED'` orders and orders whose
+  shipment came back `RETURN_TO_SENDER` (merged by order id in application
+  code — two different join shapes, not one SQL UNION). Reads "en removed
+  and cancel deben de salir todas las ordenes de shipped" as: once a
+  shipment is returned, it exits Shipped/Tracking and surfaces in Removed/
+  Cancelled instead, rather than appearing in both.
+- **Always 4 reports**: `buildShippingBuckets()` in `worker/routes/
+  shippingBatches.ts` now pre-populates all 4 bucket keys (SMART/LEGACY ×
+  COMBINED/INDIVIDUAL) before placing any orders, so a category/grouping
+  with zero orders that day still gets an empty (headers-only) report file
+  instead of being silently omitted — fixes the reported "only 3 reports"
+  bug. The `NO_ELIGIBLE_ORDERS` 422 guard is unchanged (still requires at
+  least 1 eligible order overall to trigger generation at all).
+- **"Generate & download reports" relocated** to render only when
+  `activeTab === "shipped"` (pure UI move, page-header conditional) — no
+  change to what it calls (`POST /shipping-batches`, unchanged) or what
+  it operates on (`READY_TO_SHIP` + unbatched orders). "Mark N as Shipped"
+  was already scoped to the For Shipping tab only — confirmed, no code
+  change needed there.
+
+Verified end-to-end against local D1: a synthetic `ON_HOLD` test order
+showed up in For Shipping with its checkbox correctly disabled and excluded
+from "Ship Today's Orders"; clicking "Ship Today's Orders" moved the one
+eligible real order (`MAPTEST0002`) into Shipped/Tracking with a
+`provider: 'MANUAL'` shipment; flipping a real shipment to
+`RETURN_TO_SENDER` made it disappear from both Shipped and Tracking and
+appear in Removed/Cancelled in the same request cycle; generating a batch
+with only 1 eligible order still returned all 4 report files (3 empty, 1
+with a row); confirmed in the browser that "Generate & download reports"
+only renders under Shipped and "Ship Today's Orders"/"Mark N as Shipped"
+only render under For Shipping. All test mutations (the synthetic order,
+the flipped shipment status, the manual-ship and batch-generation side
+effects) were reverted afterward to restore local D1 to its prior baseline.

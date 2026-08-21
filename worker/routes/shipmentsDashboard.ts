@@ -84,15 +84,18 @@ function withCommonNames<T extends { purchaser_name: string | null; shipping_rec
  * an explicit placeholder instead of faking a response for it.
  */
 
-// Not yet given a label — READY_TO_SHIP or already reserved into a batch
-// (BATCHED) but no `shipments` row exists yet. Excludes ON_HOLD: those
-// aren't actionable yet and already have a home on the Orders page.
+// Every non-terminal order lives here now that the standalone Orders page
+// is gone (every order should "arrive" somewhere in this dashboard, per
+// explicit user instruction) — READY_TO_SHIP/BATCHED (nothing blocking
+// them) and ON_HOLD (still waiting out its state hold period) both show up;
+// the frontend disables ON_HOLD rows' checkboxes since shipping something
+// still legally on hold would violate the hold period this app enforces.
 shipmentsDashboardRoutes.get("/for-shipping", async (c) => {
   const db = getDb(c.env.DB);
   const orders = await db
     .selectFrom("orders")
     .selectAll()
-    .where("order_status", "in", ["READY_TO_SHIP", "BATCHED"])
+    .where("order_status", "in", ["ON_HOLD", "READY_TO_SHIP", "BATCHED"])
     .orderBy("eligible_ship_at", "asc")
     .limit(LIST_LIMIT)
     .execute();
@@ -125,6 +128,9 @@ shipmentsDashboardRoutes.get("/shipped", async (c) => {
       "shipments.normalized_status",
       ...COMMON_ORDER_COLUMNS,
     ])
+    // Return-to-sender shipments move to Removed/Cancelled instead — "deben
+    // de salir... de shipped" (they exit Shipped once returned).
+    .where("shipments.normalized_status", "!=", "RETURN_TO_SENDER")
     .orderBy("shipments.label_created_at", "desc")
     .limit(LIST_LIMIT)
     .execute();
@@ -156,39 +162,53 @@ shipmentsDashboardRoutes.get("/shipped", async (c) => {
   );
 });
 
+// Deliberately just 3 columns per explicit user instruction ("Tracking debe
+// ser más simplificado, solo deben aparecer 3 columnas: Order Number,
+// Tracking Reference y Status") — Tracking Reference is the same underlying
+// value as Shipped's "Tracking Number" (auto-fills the moment that field is
+// set, since both read from `shipments.tracking_number` directly; no
+// separate column or sync needed). Also excludes RETURN_TO_SENDER, same as
+// /shipped, so a returned shipment consistently disappears from both at once.
 shipmentsDashboardRoutes.get("/tracking", async (c) => {
   const db = getDb(c.env.DB);
   const rows = await db
     .selectFrom("shipments")
     .innerJoin("orders", "orders.id", "shipments.order_id")
-    .select([
-      "orders.id as orderId",
-      "orders.contract_number",
-      "shipments.carrier",
-      "shipments.tracking_number",
-      "shipments.normalized_status",
-      "shipments.provider_status",
-      "shipments.last_synced_at",
-      ...COMMON_ORDER_COLUMNS,
-    ])
+    .select(["orders.contract_number as orderNumber", "shipments.tracking_number as trackingReference", "shipments.normalized_status as status"])
+    .where("shipments.normalized_status", "!=", "RETURN_TO_SENDER")
     .orderBy("shipments.last_synced_at", "desc")
     .limit(LIST_LIMIT)
     .execute();
-  return c.json(rows.map(withCommonNames));
+  return c.json(rows);
 });
 
+// Union of explicitly CANCELED orders and shipments that came back
+// RETURN_TO_SENDER — "en removed and cancel deben de salir todas las ordenes
+// de shipped" (once a shipment is returned, it exits Shipped/Tracking and
+// surfaces here instead). Two different shapes (an order with no shipment at
+// all vs. an order+shipment pair), so they're queried separately and merged
+// by order id in application code rather than forced into one SQL UNION.
 shipmentsDashboardRoutes.get("/removed-cancelled", async (c) => {
   const db = getDb(c.env.DB);
-  const orders = await db
-    .selectFrom("orders")
-    .selectAll()
-    .where("order_status", "=", "CANCELED")
-    .orderBy("updated_at", "desc")
-    .limit(LIST_LIMIT)
-    .execute();
   const todayDateKey = currentCentralDateKey();
+
+  const [canceledOrders, returnedRows] = await Promise.all([
+    db.selectFrom("orders").selectAll().where("order_status", "=", "CANCELED").orderBy("updated_at", "desc").limit(LIST_LIMIT).execute(),
+    db
+      .selectFrom("shipments")
+      .innerJoin("orders", "orders.id", "shipments.order_id")
+      .selectAll("orders")
+      .where("shipments.normalized_status", "=", "RETURN_TO_SENDER")
+      .orderBy("shipments.last_synced_at", "desc")
+      .limit(LIST_LIMIT)
+      .execute(),
+  ]);
+
+  const byId = new Map<string, Order>();
+  for (const o of [...canceledOrders, ...returnedRows]) byId.set(o.id, o);
+
   return c.json(
-    orders.map((o) => ({
+    Array.from(byId.values()).map((o) => ({
       ...withCommonNames(o),
       ...withShippingCountdown(o.eligible_ship_at, todayDateKey),
     })),

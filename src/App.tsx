@@ -9,7 +9,6 @@ import HomePage from "./pages/HomePage";
 import ShipmentsDashboardPage from "./pages/ShipmentsDashboardPage";
 import AnomaliesPage from "./pages/AnomaliesPage";
 import ImportsPage from "./pages/ImportsPage";
-import OrdersPage from "./pages/OrdersPage";
 import AccountSettingsPage from "./pages/AccountSettingsPage";
 import HoldRulesPage from "./pages/admin/HoldRulesPage";
 import UsersPage from "./pages/admin/UsersPage";
@@ -35,7 +34,7 @@ function RequireAuth({ children }: { children: ReactNode }) {
 
 function RequireAdmin({ children }: { children: ReactNode }) {
   const { user } = useAuth();
-  if (user?.role !== "ADMIN") return <Navigate to="/orders" replace />;
+  if (user?.role !== "ADMIN") return <Navigate to="/home" replace />;
   return <>{children}</>;
 }
 
@@ -91,7 +90,6 @@ export default function App() {
             <Route path="/shipments-dashboard" element={<ShipmentsDashboardPage />} />
             <Route path="/anomalies" element={<AnomaliesPage />} />
             <Route path="/imports" element={<ImportsPage />} />
-            <Route path="/orders" element={<OrdersPage />} />
             <Route path="/account" element={<AccountSettingsPage />} />
             <Route
               path="/admin/hold-rules"

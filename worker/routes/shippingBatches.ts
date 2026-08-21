@@ -25,22 +25,26 @@ function bucketKey(category: OrderCategory, isCombined: boolean): ReportTemplate
 }
 
 /**
- * Splits eligible orders into up to 4 real report buckets (spec: Smart vs
- * Legacy × Combined vs Individual — see CLAUDE.md). Orders with no category
- * predate the SMART/LEGACY tagging added at import time and can't be placed
- * in any bucket, so they're excluded here and reported back to the caller
- * rather than guessed at.
+ * Splits eligible orders into the 4 real report buckets (spec: Smart vs
+ * Legacy × Combined vs Individual — see CLAUDE.md). Always returns all 4
+ * keys, even when a category/grouping has zero orders that day — an empty
+ * (headers-only) report is still generated for it, per explicit user
+ * instruction ("deben de ser siempre 4 reportes"), rather than silently
+ * omitting a bucket just because nothing landed in it today. Orders with no
+ * category predate the SMART/LEGACY tagging added at import time and can't
+ * be placed in any bucket, so they're excluded here and reported back to
+ * the caller rather than guessed at.
  */
 function buildShippingBuckets(orders: (Order & { category: OrderCategory })[]): Map<ReportTemplateKey, { category: OrderCategory; orders: Order[] }> {
   const buckets = new Map<ReportTemplateKey, { category: OrderCategory; orders: Order[] }>();
   for (const category of CATEGORIES) {
+    buckets.set(bucketKey(category, false), { category, orders: [] });
+    buckets.set(bucketKey(category, true), { category, orders: [] });
+
     const categoryOrders = orders.filter((o) => o.category === category);
-    if (categoryOrders.length === 0) continue;
     for (const grouped of groupOrdersForShipping(categoryOrders)) {
       const key = bucketKey(category, grouped.isCombined);
-      const bucket = buckets.get(key) ?? { category, orders: [] };
-      bucket.orders.push(grouped.order);
-      buckets.set(key, bucket);
+      buckets.get(key)!.orders.push(grouped.order);
     }
   }
   return buckets;

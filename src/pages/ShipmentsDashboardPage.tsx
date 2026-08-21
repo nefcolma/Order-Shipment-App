@@ -58,14 +58,12 @@ interface ShippedRow extends CommonOrderFields {
   invoice: string | null;
 }
 
-interface TrackingRow extends CommonOrderFields {
-  orderId: string;
-  contract_number: string;
-  carrier: string | null;
-  tracking_number: string | null;
-  normalized_status: string;
-  provider_status: string | null;
-  last_synced_at: string | null;
+// Deliberately just 3 fields — "Tracking" is the simplified view; the full
+// detail (address, carrier, remarks, etc.) lives in the Shipped tab.
+interface TrackingRow {
+  orderNumber: string;
+  trackingReference: string | null;
+  status: string;
 }
 
 interface RemovedCancelledRow extends CommonOrderFields {
@@ -97,6 +95,9 @@ export default function ShipmentsDashboardPage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [marking, setMarking] = useState(false);
   const [markError, setMarkError] = useState<string | null>(null);
+  const [shippingToday, setShippingToday] = useState(false);
+  const [shipTodayError, setShipTodayError] = useState<string | null>(null);
+  const [shipTodayNotice, setShipTodayNotice] = useState<string | null>(null);
 
   function setActiveTab(tab: TabKey) {
     setParams((prev) => {
@@ -170,12 +171,21 @@ export default function ShipmentsDashboardPage() {
     });
   }
 
+  // ON_HOLD rows are shown for visibility but can't be shipped — shipping
+  // something still legally on hold would violate the state hold period
+  // this app enforces — so select-all only ever picks up shippable rows.
   function toggleSelectAll() {
     setSelectedIds((prev) => {
-      if (!forShipping || forShipping.length === 0) return prev;
-      const allSelected = forShipping.every((r) => prev.has(r.id));
-      return allSelected ? new Set() : new Set(forShipping.map((r) => r.id));
+      const shippable = (forShipping ?? []).filter((r) => r.order_status !== "ON_HOLD");
+      if (shippable.length === 0) return prev;
+      const allSelected = shippable.every((r) => prev.has(r.id));
+      return allSelected ? new Set() : new Set(shippable.map((r) => r.id));
     });
+  }
+
+  async function markShipped(orderIds: string[]) {
+    await api.post("/orders/mark-shipped", { orderIds });
+    load();
   }
 
   async function handleMarkShipped() {
@@ -183,13 +193,34 @@ export default function ShipmentsDashboardPage() {
     setMarking(true);
     setMarkError(null);
     try {
-      await api.post("/orders/mark-shipped", { orderIds: [...selectedIds] });
+      await markShipped([...selectedIds]);
       setSelectedIds(new Set());
-      load();
     } catch (err) {
       setMarkError(err instanceof ApiError ? err.message : "Could not mark the selected orders as shipped.");
     } finally {
       setMarking(false);
+    }
+  }
+
+  // "Ship Today's Orders" — a one-click shortcut over the ones already due
+  // today (forShippingToday === "Yes"), independent of whatever the
+  // checkboxes currently have selected.
+  async function handleShipToday() {
+    const idsToday = (forShipping ?? []).filter((r) => r.order_status !== "ON_HOLD" && r.forShippingToday === "Yes").map((r) => r.id);
+    if (idsToday.length === 0) {
+      setShipTodayNotice("No orders are due to ship today.");
+      return;
+    }
+    setShippingToday(true);
+    setShipTodayError(null);
+    setShipTodayNotice(null);
+    try {
+      await markShipped(idsToday);
+      setShipTodayNotice(`Moved ${idsToday.length} order(s) to Shipped and Tracking.`);
+    } catch (err) {
+      setShipTodayError(err instanceof ApiError ? err.message : "Could not ship today's orders.");
+    } finally {
+      setShippingToday(false);
     }
   }
 
@@ -206,13 +237,15 @@ export default function ShipmentsDashboardPage() {
             </p>
           )}
         </div>
-        <button type="button" className="btn btn-primary" onClick={handleGenerateAndDownload} disabled={generating}>
-          {generating ? "Generating…" : "Generate & download reports"}
-        </button>
+        {activeTab === "shipped" && (
+          <button type="button" className="btn btn-primary" onClick={handleGenerateAndDownload} disabled={generating}>
+            {generating ? "Generating…" : "Generate & download reports"}
+          </button>
+        )}
       </div>
 
-      {generateError && <div className="banner banner-error">{generateError}</div>}
-      {generateNotice && <div className="banner banner-success">{generateNotice}</div>}
+      {activeTab === "shipped" && generateError && <div className="banner banner-error">{generateError}</div>}
+      {activeTab === "shipped" && generateNotice && <div className="banner banner-success">{generateNotice}</div>}
 
       {error && (
         <div className="error-state">
@@ -232,6 +265,10 @@ export default function ShipmentsDashboardPage() {
                 onMarkShipped={handleMarkShipped}
                 marking={marking}
                 markError={markError}
+                onShipToday={handleShipToday}
+                shippingToday={shippingToday}
+                shipTodayError={shipTodayError}
+                shipTodayNotice={shipTodayNotice}
               />
             )}
             {activeTab === "batches" && <BatchesTab />}
@@ -306,6 +343,10 @@ function ForShippingTable({
   onMarkShipped,
   marking,
   markError,
+  onShipToday,
+  shippingToday,
+  shipTodayError,
+  shipTodayNotice,
 }: {
   rows: ForShippingRow[] | null;
   selectedIds: Set<string>;
@@ -314,12 +355,26 @@ function ForShippingTable({
   onMarkShipped: () => void;
   marking: boolean;
   markError: string | null;
+  onShipToday: () => void;
+  shippingToday: boolean;
+  shipTodayError: string | null;
+  shipTodayNotice: string | null;
 }) {
   if (!rows) return <Loading />;
   if (rows.length === 0) return <div className="empty-state">No orders waiting to ship.</div>;
-  const allSelected = rows.every((r) => selectedIds.has(r.id));
+  const shippable = rows.filter((r) => r.order_status !== "ON_HOLD");
+  const allSelected = shippable.length > 0 && shippable.every((r) => selectedIds.has(r.id));
   return (
-    <div className="stack" style={{ padding: selectedIds.size > 0 ? "0.75rem 0 0" : 0 }}>
+    <div className="stack" style={{ padding: "0.75rem 0 0" }}>
+      <div className="row" style={{ justifyContent: "space-between", padding: "0 0.75rem" }}>
+        <div className="row">
+          {shipTodayError && <span style={{ color: "var(--color-danger)", fontSize: "0.85rem" }}>{shipTodayError}</span>}
+          {shipTodayNotice && <span className="ui-label">{shipTodayNotice}</span>}
+        </div>
+        <button type="button" className="btn" onClick={onShipToday} disabled={shippingToday}>
+          {shippingToday ? "Shipping…" : "Ship Today's Orders"}
+        </button>
+      </div>
       {selectedIds.size > 0 && (
         <div className="row" style={{ justifyContent: "space-between", padding: "0 0.75rem" }}>
           <span className="ui-label">{selectedIds.size} order(s) selected</span>
@@ -355,28 +410,37 @@ function ForShippingTable({
           </tr>
         </thead>
         <tbody>
-          {rows.map((r) => (
-            <tr key={r.id}>
-              <td>
-                <input type="checkbox" checked={selectedIds.has(r.id)} onChange={() => onToggle(r.id)} />
-              </td>
-              <td>{r.billToName}</td>
-              <td>{r.sale_date ?? "—"}</td>
-              <td>{r.eligible_ship_at.slice(0, 10)}</td>
-              <td>{r.daysBeforeShipping}</td>
-              <td>{r.forShippingToday}</td>
-              <td><StatusBadge status={r.order_status} /></td>
-              <td>{r.contract_number}</td>
-              <td>{r.primary_street_address ?? "—"}</td>
-              <td>{r.city ?? "—"}</td>
-              <td>{r.state}</td>
-              <td>{r.shipToCountry}</td>
-              <td>{r.shipToName}</td>
-              <td>{r.zip ?? "—"}</td>
-              <td>{r.primary_phone_raw ?? "—"}</td>
-              <td><EditableRemarks orderId={r.id} value={r.special_comments} /></td>
-            </tr>
-          ))}
+          {rows.map((r) => {
+            const onHold = r.order_status === "ON_HOLD";
+            return (
+              <tr key={r.id}>
+                <td>
+                  <input
+                    type="checkbox"
+                    checked={selectedIds.has(r.id)}
+                    disabled={onHold}
+                    title={onHold ? "Still within its state hold period — can't be shipped yet." : undefined}
+                    onChange={() => onToggle(r.id)}
+                  />
+                </td>
+                <td>{r.billToName}</td>
+                <td>{r.sale_date ?? "—"}</td>
+                <td>{r.eligible_ship_at.slice(0, 10)}</td>
+                <td>{r.daysBeforeShipping}</td>
+                <td>{r.forShippingToday}</td>
+                <td><StatusBadge status={r.order_status} /></td>
+                <td>{r.contract_number}</td>
+                <td>{r.primary_street_address ?? "—"}</td>
+                <td>{r.city ?? "—"}</td>
+                <td>{r.state}</td>
+                <td>{r.shipToCountry}</td>
+                <td>{r.shipToName}</td>
+                <td>{r.zip ?? "—"}</td>
+                <td>{r.primary_phone_raw ?? "—"}</td>
+                <td><EditableRemarks orderId={r.id} value={r.special_comments} /></td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </div>
@@ -519,41 +583,17 @@ function TrackingTable({ rows }: { rows: TrackingRow[] | null }) {
     <table className="data-table">
       <thead>
         <tr>
-          <th>Bill To - Name</th>
           <th>Order Number</th>
-          <th>Ship To Address 1</th>
-          <th>Ship To City</th>
-          <th>Ship To State</th>
-          <th>Ship To Country</th>
-          <th>Ship To - Name</th>
-          <th>ZIP Code</th>
-          <th>Phone Number</th>
-          <th>Remarks</th>
-          <th>Carrier</th>
-          <th>Tracking Number</th>
+          <th>Tracking Reference</th>
           <th>Status</th>
-          <th>Carrier Status</th>
-          <th>Last Synced</th>
         </tr>
       </thead>
       <tbody>
         {rows.map((r) => (
-          <tr key={r.orderId}>
-            <td>{r.billToName}</td>
-            <td>{r.contract_number}</td>
-            <td>{r.primary_street_address ?? "—"}</td>
-            <td>{r.city ?? "—"}</td>
-            <td>{r.state}</td>
-            <td>{r.shipToCountry}</td>
-            <td>{r.shipToName}</td>
-            <td>{r.zip ?? "—"}</td>
-            <td>{r.primary_phone_raw ?? "—"}</td>
-            <td><EditableRemarks orderId={r.orderId} value={r.special_comments} /></td>
-            <td>{r.carrier ?? "—"}</td>
-            <td>{r.tracking_number ?? "—"}</td>
-            <td><StatusBadge status={r.normalized_status} /></td>
-            <td>{r.provider_status ?? "—"}</td>
-            <td>{r.last_synced_at ? new Date(r.last_synced_at).toLocaleString() : "—"}</td>
+          <tr key={r.orderNumber}>
+            <td>{r.orderNumber}</td>
+            <td>{r.trackingReference ?? "—"}</td>
+            <td><StatusBadge status={r.status} /></td>
           </tr>
         ))}
       </tbody>
