@@ -68,6 +68,31 @@ export function getTracker(apiKey: string, trackerId: string): Promise<EasyPostT
   return request<EasyPostTracker>(apiKey, "GET", `/trackers/${trackerId}`);
 }
 
+export interface EasyPostAddress {
+  name: string | null;
+  street1: string | null;
+  street2: string | null;
+  city: string | null;
+  state: string | null;
+  zip: string | null;
+}
+
+export interface EasyPostShipment {
+  id: string;
+  to_address: EasyPostAddress | null;
+  tracking_code: string | null;
+}
+
+// Bare Trackers (registered directly from EasyPost's web panel when buying
+// a label) carry no recipient name/address themselves — only a Shipment
+// object does. When a Tracker has a shipment_id, this fetches the full
+// Shipment so its to_address can be used to auto-match an unrecognized
+// tracker event back to one of our own orders (see
+// worker/lib/shipmentAutoLink.ts).
+export function getShipment(apiKey: string, shipmentId: string): Promise<EasyPostShipment> {
+  return request<EasyPostShipment>(apiKey, "GET", `/shipments/${shipmentId}`);
+}
+
 export interface CreateWebhookResult {
   id: string;
   url: string;

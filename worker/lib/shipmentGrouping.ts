@@ -1,7 +1,7 @@
 import type { Order } from "../db/types";
 import { extractLastName } from "./nameParsing";
 
-function normalizeAddress(order: Pick<Order, "primary_street_address" | "city" | "state" | "zip">): string {
+export function normalizeAddress(order: Pick<Order, "primary_street_address" | "city" | "state" | "zip">): string {
   const street = (order.primary_street_address ?? "").trim().toUpperCase().replace(/\s+/g, " ");
   const city = (order.city ?? "").trim().toUpperCase();
   const zip5 = (order.zip ?? "").trim().slice(0, 5);

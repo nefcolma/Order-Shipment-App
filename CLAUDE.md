@@ -891,3 +891,84 @@ batch-specific message; confirmed missing-reason, missing-release-date,
 and past-release-date all reject with the right status codes; confirmed
 in-browser that both dropdown flows work end-to-end and that `BATCHED`
 rows render a disabled dropdown. All test mutations reverted afterward.
+
+## Real-time EasyPost auto-linking for labels bought outside this app (2026-08-21)
+
+User reported labels created directly from EasyPost's own web panel never
+appearing in Shipped/Tracking, and asked whether the *webhook* connection
+itself needed replacing. Diagnosed with the user's own EasyPost dashboard
+screenshots rather than guessing:
+
+- **Two stale, unrelated webhooks exist on the account**, both pointing at
+  old `*.lovable.app` project URLs (an earlier, pre-Cloudflare-Workers
+  prototype of this app, evidently built on Lovable before this rebuild) —
+  one explicitly disabled, the other still retrying `tracker.updated`
+  deliveries and 404ing. Recommended the user delete both from EasyPost's
+  Webhooks page; **not done by this app** — deleting a webhook is a
+  third-party account-settings change, left for the user to do themselves
+  from the dashboard they already had open.
+- **The real webhook (`hook_579211aa9c0c11f1b8466f83aad53f09`, pointing at
+  this app's actual production URL) was never the problem.** The actual
+  cause, confirmed by inspecting the real `tracker.updated` payload the
+  user pasted: a bare EasyPost **Tracker** object carries no recipient
+  name or address at all — only `tracking_code`, `carrier`, `status`, and
+  city/state-level `origin_location`/`destination_location` (confirmed
+  against EasyPost's own Tracker API docs, not assumed). Our webhook
+  handler was correctly receiving these events; it just had nothing to
+  match them against for a tracker this app didn't create, so it
+  discarded them by original design (see the EasyPost shipment-visibility
+  investigation above).
+- **The fix that makes real-time linking possible after all**: EasyPost's
+  Tracker object *does* carry an optional `shipment_id` when the label was
+  actually purchased (not just registered) — and a full **Shipment**
+  object (confirmed via EasyPost's Shipments API docs, then verified
+  directly with a read-only `GET /shipments` call against the real
+  account) has a real `to_address` with the recipient's full name and
+  street address. So on any unrecognized `tracker.*` event with a
+  `shipment_id`, the handler now fetches that Shipment and attempts the
+  same two-factor match already proven for Combined/Individual report
+  grouping — last name + normalized delivery address
+  (`matchOrderForRecipient`, `worker/lib/shipmentAutoLink.ts`, reusing
+  `extractLastName`/`normalizeAddress` from the existing grouping code,
+  now exported for this second use) — against every order currently in
+  the For Shipping set (`ON_HOLD`/`READY_TO_SHIP`/`BATCHED`). Zero or
+  multiple matches are never guessed at (returns `null`, event stays
+  unmatched) — misattaching a stranger's tracking to the wrong deceased
+  person's order is a real, serious mistake in this domain, not just a
+  UX annoyance, so only an exact unique match acts.
+- On a match: creates the `shipments` row (or fills in an existing blank
+  one from a prior manual "mark as shipped," rather than inserting a
+  duplicate — but leaves an existing row alone untouched if it already has
+  a *real* tracking number, since that's an unexplained conflict, not a
+  fill-in), applies the tracker snapshot through the same
+  `applyTrackerSnapshot` every other path already uses, flips
+  `order_status` to `LABEL_CREATED` (even from `ON_HOLD` — a label that
+  genuinely already exists is ground truth regardless of our own hold
+  bookkeeping), and records a `SHIPMENT_AUTO_LINKED_FROM_EASYPOST` audit
+  entry. `getShipment` added to `worker/lib/easypost.ts`.
+- Real "Legacy_" recipient names (confirmed directly in the live account's
+  Shipment data, e.g. `to_address.name: "LEGACY_JOAN KATHLEEN FREEMAN"` —
+  staff are evidently copy-pasting names straight from the generated
+  reports' own `Legacy_` convention when buying labels manually) need no
+  special handling: the prefix merges into the first name token when
+  split on whitespace, so the last-name extraction lands on the correct
+  surname either way.
+- `matchOrderForRecipient` unit-tested in isolation
+  (`shipmentAutoLink.test.ts`, 7 cases: exact match, case/whitespace
+  tolerance, no match, ambiguous match refuses to guess, wrong last name,
+  missing address fields, beneficiary-sourced last name). The
+  network+DB orchestration was verified against local D1 with **real,
+  read-only EasyPost data** — used the account's real (production)
+  `GET /shipments` list to find actual `to_address` records, inserted
+  matching synthetic local orders, then POSTed hand-signed synthetic
+  `tracker.updated` webhook events (real HMAC signature computed with the
+  real `EASYPOST_WEBHOOK_SECRET`) referencing those real `shipment_id`s —
+  zero writes ever made to the EasyPost account itself, only a read-only
+  list call. Confirmed: first event auto-links and creates the shipment +
+  flips order_status + writes the audit row; a redelivered duplicate event
+  dedupes; a follow-up event for the now-known tracker takes the normal
+  (non-auto-link) path with no duplicate row; a shipment with no matching
+  local order stays unmatched; an existing blank manual shipment gets
+  filled in rather than duplicated; an existing shipment with a real
+  tracking number already set is left untouched. All synthetic test data
+  removed afterward.
