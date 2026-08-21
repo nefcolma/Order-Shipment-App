@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { getDb } from "../db/client";
 import { currentCentralDateKey } from "../lib/centralTime";
+import { groupOrdersForShipping } from "../lib/shipmentGrouping";
 import { requireAuth, type AppEnv } from "../middleware/auth";
 import type { Order, OrderCategory } from "../db/types";
 
@@ -35,13 +36,23 @@ function daysBetweenDateKeys(a: string, b: string): number {
   return Math.round((toUtcMidnight(b) - toUtcMidnight(a)) / 86_400_000);
 }
 
+/** "Days Before Shipping" / "For Shipping Today?" — same computation used for both For Shipping and Removed/Cancelled, matching the user's own reference workbook. */
+function withShippingCountdown(eligibleShipAt: string, todayDateKey: string) {
+  const daysBeforeShipping = daysBetweenDateKeys(todayDateKey, eligibleShipAt.slice(0, 10));
+  return { daysBeforeShipping, forShippingToday: daysBeforeShipping <= 0 ? "Yes" : "Not Yet" };
+}
+
 // Common address/contact columns mirrored across every tab per the user's
 // explicit request to match their internal tracking workbook — "Ship To"
 // fields always carry the "Legacy_" name prefix (Delivery Address/Name
-// convention), "Bill To" (purchaser) never does.
+// convention), "Bill To" (purchaser) never does. shipping_recipient_source/
+// beneficiary_last_name are needed for groupOrdersForShipping (Shipped
+// tab's "Combined/Individual" column), not rendered directly themselves.
 const COMMON_ORDER_COLUMNS = [
   "orders.purchaser_name",
   "orders.shipping_recipient_name",
+  "orders.shipping_recipient_source",
+  "orders.beneficiary_last_name",
   "orders.category",
   "orders.primary_street_address",
   "orders.city",
@@ -91,15 +102,10 @@ shipmentsDashboardRoutes.get("/for-shipping", async (c) => {
   return c.json({
     todayDateKey,
     total: orders.length,
-    orders: orders.map((o) => {
-      const eligibleDateKey = o.eligible_ship_at.slice(0, 10);
-      const daysBeforeShipping = daysBetweenDateKeys(todayDateKey, eligibleDateKey);
-      return {
-        ...withCommonNames(o),
-        daysBeforeShipping,
-        forShippingToday: daysBeforeShipping <= 0 ? "Yes" : "Not Yet",
-      };
-    }),
+    orders: orders.map((o) => ({
+      ...withCommonNames(o),
+      ...withShippingCountdown(o.eligible_ship_at, todayDateKey),
+    })),
   });
 });
 
@@ -123,7 +129,31 @@ shipmentsDashboardRoutes.get("/shipped", async (c) => {
     .limit(LIST_LIMIT)
     .execute();
 
-  return c.json(rows.map(withCommonNames));
+  // Combined/Individual, computed the same way as the actual generated
+  // reports (worker/lib/shipmentGrouping.ts) — grouped per category, since
+  // that's how the real bucketing works (worker/routes/shippingBatches.ts).
+  // groupOrdersForShipping preserves input order, so results zip back up
+  // 1:1 with each category's filtered subset.
+  const combinedByRowIndex = new Map<number, boolean>();
+  for (const category of ["SMART", "LEGACY"] as const) {
+    const indexed = rows.map((r, i) => ({ r, i })).filter(({ r }) => r.category === category);
+    const grouped = groupOrdersForShipping(indexed.map(({ r }) => r));
+    grouped.forEach((g, gi) => {
+      const originalIndex = indexed[gi]?.i;
+      if (originalIndex !== undefined) combinedByRowIndex.set(originalIndex, g.isCombined);
+    });
+  }
+
+  return c.json(
+    rows.map((r, i) => ({
+      ...withCommonNames(r),
+      combinedIndividual: combinedByRowIndex.get(i) ? "Combined" : "Individual",
+      // No invoice/billing data anywhere in this app yet (Milestone 7 —
+      // invoices/Odoo reconciliation — isn't built), shown honestly as
+      // unavailable rather than faked.
+      invoice: null,
+    })),
+  );
 });
 
 shipmentsDashboardRoutes.get("/tracking", async (c) => {
@@ -156,5 +186,11 @@ shipmentsDashboardRoutes.get("/removed-cancelled", async (c) => {
     .orderBy("updated_at", "desc")
     .limit(LIST_LIMIT)
     .execute();
-  return c.json(orders.map(withCommonNames));
+  const todayDateKey = currentCentralDateKey();
+  return c.json(
+    orders.map((o) => ({
+      ...withCommonNames(o),
+      ...withShippingCountdown(o.eligible_ship_at, todayDateKey),
+    })),
+  );
 });

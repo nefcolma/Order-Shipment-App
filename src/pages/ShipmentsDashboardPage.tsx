@@ -54,6 +54,8 @@ interface ShippedRow extends CommonOrderFields {
   carrier: string | null;
   tracking_number: string | null;
   normalized_status: string;
+  combinedIndividual: "Combined" | "Individual";
+  invoice: string | null;
 }
 
 interface TrackingRow extends CommonOrderFields {
@@ -69,8 +71,12 @@ interface TrackingRow extends CommonOrderFields {
 interface RemovedCancelledRow extends CommonOrderFields {
   id: string;
   contract_number: string;
+  sale_date: string | null;
+  eligible_ship_at: string;
   order_status: string;
   updated_at: string;
+  daysBeforeShipping: number;
+  forShippingToday: "Yes" | "Not Yet";
 }
 
 export default function ShipmentsDashboardPage() {
@@ -80,6 +86,7 @@ export default function ShipmentsDashboardPage() {
 
   const [forShipping, setForShipping] = useState<ForShippingRow[] | null>(null);
   const [todayDateKey, setTodayDateKey] = useState<string | null>(null);
+  const [forShippingTotal, setForShippingTotal] = useState<number | null>(null);
   const [shipped, setShipped] = useState<ShippedRow[] | null>(null);
   const [tracking, setTracking] = useState<TrackingRow[] | null>(null);
   const [removedCancelled, setRemovedCancelled] = useState<RemovedCancelledRow[] | null>(null);
@@ -110,6 +117,7 @@ export default function ShipmentsDashboardPage() {
       .then(([fs, sh, tr, rc]) => {
         setForShipping(fs.orders);
         setTodayDateKey(fs.todayDateKey);
+        setForShippingTotal(fs.total);
         setShipped(sh);
         setTracking(tr);
         setRemovedCancelled(rc);
@@ -191,7 +199,12 @@ export default function ShipmentsDashboardPage() {
         <div>
           <h1>Shipments Dashboard</h1>
           <p className="ui-label">A live view of orders across the shipping lifecycle.</p>
-          {todayDateKey && <p className="ui-label">Date Today: {todayDateKey}</p>}
+          {todayDateKey && (
+            <p className="ui-label">
+              Date Today: {todayDateKey}
+              {forShippingTotal !== null && ` · Total: ${forShippingTotal}`}
+            </p>
+          )}
         </div>
         <button type="button" className="btn btn-primary" onClick={handleGenerateAndDownload} disabled={generating}>
           {generating ? "Generating…" : "Generate & download reports"}
@@ -327,8 +340,8 @@ function ForShippingTable({
             <th>Bill To - Name</th>
             <th>Order Date</th>
             <th>Expected Ship Date</th>
-            <th>Days Before Shipping</th>
-            <th>For Shipping Today?</th>
+            <th>Days before shipping</th>
+            <th>For shipping today?</th>
             <th>Order Status</th>
             <th>Order Number</th>
             <th>Ship To Address 1</th>
@@ -423,8 +436,8 @@ function ShippedTable({ rows, onTrackingNumberAdded }: { rows: ShippedRow[] | nu
             <th>Ship To State</th>
             <th>Ship To Country</th>
             <th>Ship To - Name</th>
-            <th>ZIP Code</th>
-            <th>Phone Number</th>
+            <th>Invoice</th>
+            <th>Combined/Individual</th>
             <th>Remarks</th>
             <th>Carrier</th>
             <th>Tracking Number</th>
@@ -443,8 +456,8 @@ function ShippedTable({ rows, onTrackingNumberAdded }: { rows: ShippedRow[] | nu
               <td>{r.state}</td>
               <td>{r.shipToCountry}</td>
               <td>{r.shipToName}</td>
-              <td>{r.zip ?? "—"}</td>
-              <td>{r.primary_phone_raw ?? "—"}</td>
+              <td>{r.invoice ?? "—"}</td>
+              <td>{r.combinedIndividual}</td>
               <td><EditableRemarks orderId={r.orderId} value={r.special_comments} /></td>
               <td>{r.carrier ?? "—"}</td>
               <td>
@@ -556,6 +569,11 @@ function RemovedCancelledTable({ rows }: { rows: RemovedCancelledRow[] | null })
       <thead>
         <tr>
           <th>Bill To - Name</th>
+          <th>Order Date</th>
+          <th>Expected Ship Date</th>
+          <th>Days before shipping</th>
+          <th>For shipping today?</th>
+          <th>Order Status</th>
           <th>Order Number</th>
           <th>Ship To Address 1</th>
           <th>Ship To City</th>
@@ -565,7 +583,6 @@ function RemovedCancelledTable({ rows }: { rows: RemovedCancelledRow[] | null })
           <th>ZIP Code</th>
           <th>Phone Number</th>
           <th>Remarks</th>
-          <th>Status</th>
           <th>Updated</th>
         </tr>
       </thead>
@@ -573,6 +590,11 @@ function RemovedCancelledTable({ rows }: { rows: RemovedCancelledRow[] | null })
         {rows.map((r) => (
           <tr key={r.id}>
             <td>{r.billToName}</td>
+            <td>{r.sale_date ?? "—"}</td>
+            <td>{r.eligible_ship_at.slice(0, 10)}</td>
+            <td>{r.daysBeforeShipping}</td>
+            <td>{r.forShippingToday}</td>
+            <td><StatusBadge status={r.order_status} /></td>
             <td>{r.contract_number}</td>
             <td>{r.primary_street_address ?? "—"}</td>
             <td>{r.city ?? "—"}</td>
@@ -582,7 +604,6 @@ function RemovedCancelledTable({ rows }: { rows: RemovedCancelledRow[] | null })
             <td>{r.zip ?? "—"}</td>
             <td>{r.primary_phone_raw ?? "—"}</td>
             <td><EditableRemarks orderId={r.id} value={r.special_comments} /></td>
-            <td><StatusBadge status={r.order_status} /></td>
             <td>{new Date(r.updated_at).toLocaleString()}</td>
           </tr>
         ))}

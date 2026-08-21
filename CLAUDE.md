@@ -487,6 +487,44 @@ generic Orders page, and a new "Awaiting tracking number" card (count of
 `GET /api/v1/dashboard` response) links into `?tab=shipped` — both tied
 directly to the new manual-tracking workflow rather than invented metrics.
 
+## Shipments Dashboard column spec, taken directly from the real Masterlist (2026-08-21)
+
+Follow-up to the column-parity work above: the user shared 4 screenshots of
+their actual "Smart Shipment Masterlist.xlsx" showing the exact column
+count/order/names for For_Shipping, Shipped, Tracking, and RemovedCancelled,
+explicitly asking to match them precisely rather than approximate.
+
+- **For Shipping**: already matched exactly from the prior pass; fixed the
+  header casing to match verbatim ("Days before shipping", "For shipping
+  today?" — lowercase, not title case) and added a "Total: N" count next to
+  "Date Today" in the page header, mirroring the reference file's own
+  top-left summary cell.
+- **Shipped**: reordered to the reference's exact column set and added two
+  it has that this app didn't yet: **Invoice** and **Combined/Individual**.
+  Invoice has no real backing data (no billing/invoice tracking anywhere in
+  this app — Milestone 7 isn't built) and is shown as an honest "—", not
+  faked. Combined/Individual reuses the *exact* grouping logic already
+  proven for the real generated reports (`groupOrdersForShipping`,
+  `worker/lib/shipmentGrouping.ts`) — run per-category (Smart vs Legacy
+  grouped separately, matching how `shippingBatches.ts` actually buckets
+  them) directly in `/shipments-dashboard/shipped`, so this column always
+  agrees with what the real reports would say. Deliberately kept the
+  existing **Carrier** column and did *not* drop ZIP Code/Phone Number from
+  the underlying data (only from this tab's visible columns, to match the
+  reference exactly) — removing Carrier would have regressed the manual
+  tracking-number-entry UX built two turns ago.
+- **Removed/Cancelled**: added the same Order Date / Expected Ship Date /
+  Days before shipping / For shipping today? columns as For Shipping
+  (reusing a new shared `withShippingCountdown()` helper) — the reference
+  file uses an identical template for this sheet, just with `order_status
+  = CANCELED` rows.
+- **Tracking**: left unchanged. The reference screenshot's own Tracking
+  sheet has a "Tracking Reference" column repeating the identical value
+  "3.83278E+11" down every row — almost certainly a stuck/un-filled formula
+  in their own spreadsheet, not real per-row data, so reproducing it
+  literally would just be copying a bug. Flagged to the user rather than
+  guessed at.
+
 ## Smart Charges wired into the 4 reports; CET column-mapping (2026-08-21)
 
 Two independent follow-ups, both surfaced via `AskUserQuestion` because a
