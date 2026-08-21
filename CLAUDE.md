@@ -487,6 +487,46 @@ generic Orders page, and a new "Awaiting tracking number" card (count of
 `GET /api/v1/dashboard` response) links into `?tab=shipped` — both tied
 directly to the new manual-tracking workflow rather than invented metrics.
 
+## Shipments Dashboard: full column parity + select-all + dated reports (2026-08-20)
+
+Follow-up to the merge above, same day: the user shared their real internal
+"Smart Shipment Masterlist.xlsx" tracking workbook and asked for column
+parity — every tab now shows the same base set of identifying/address
+columns their file does (Bill To - Name, Ship To - Name, Ship To Address 1/
+City/State/Country, ZIP Code, Phone Number, Remarks), plus a select-all
+checkbox in the For Shipping tab's header (bulk-selecting all rows for
+"Mark as Shipped" without clicking each one), plus the current date shown
+in-app and stamped onto the 4 generated report filenames.
+
+- **Bill To vs Ship To naming**: "Ship To - Name" = `shipping_recipient_name`
+  with the "Legacy_" prefix for Legacy orders (matches the verified real
+  bulk-shipping report's Delivery Address/Name convention,
+  `bulkShippingReport.ts`). "Bill To - Name" = `purchaser_name` (falling
+  back to the recipient if null) — also Legacy_-prefixed, even though the
+  real bulk report has no per-order equivalent to compare against (its own
+  "Bill To"/Invoice Address/Name is always the fixed company name, never
+  per-order) — prefixing both keeps every name field on a Legacy order
+  consistently flagged rather than leaving one arbitrarily unmarked. Both
+  computed once in `worker/routes/shipmentsDashboard.ts` (`billToName`/
+  `shipToName`) and reused across all 4 endpoints via `withCommonNames`.
+- **Days Before Shipping / For Shipping Today?**: computed server-side in
+  the `/for-shipping` endpoint from `eligible_ship_at` vs
+  `currentCentralDateKey()` (the same Central-time date helper the hold
+  engine already uses) — negative values mean overdue, matching the
+  negative/red-highlighted convention in the user's own reference file.
+  That endpoint's response shape changed from a bare array to
+  `{ todayDateKey, total, orders }` so the page can show "Date Today: …" in
+  its header, mirroring the reference file's own top-left cell.
+- **Dates on the 4 generated documents**: deliberately did **not** insert a
+  "Date Today" row into the actual XLSX files — that would corrupt the
+  real, externally-consumed bulk-label-purchase format already verified
+  against 4 real reference files (`bulkShippingReport.ts`). Instead, the
+  business date is appended to each downloaded file's *name*
+  (`SMART_INDIVIDUAL_2026-08-20.xlsx` etc.), both from the dashboard's
+  "Generate & download reports" action and from re-downloading an older
+  batch's reports in the Batches tab — satisfies "add the date to the 4
+  documents" without touching their verified internal structure.
+
 ## Shipments Dashboard (2026-08-20)
 
 The other half of the original "live dashboard" ask (the piece the customer

@@ -15,22 +15,40 @@ const TABS: { key: TabKey; label: string }[] = [
   { key: "smart-charges", label: "Smart Charges" },
 ];
 
-interface ForShippingRow {
-  id: string;
-  contract_number: string;
-  shipping_recipient_name: string;
-  state: string;
+// Common address/contact fields mirrored on every tab, matching the
+// user's own internal tracking workbook columns.
+interface CommonOrderFields {
+  billToName: string;
+  shipToName: string;
+  primary_street_address: string | null;
   city: string | null;
-  sale_entry_date: string;
-  eligible_ship_at: string;
-  order_status: string;
+  state: string;
+  shipToCountry: string;
+  zip: string | null;
+  primary_phone_raw: string | null;
+  special_comments: string | null;
 }
 
-interface ShippedRow {
+interface ForShippingRow extends CommonOrderFields {
+  id: string;
+  contract_number: string;
+  sale_date: string | null;
+  eligible_ship_at: string;
+  order_status: string;
+  daysBeforeShipping: number;
+  forShippingToday: "Yes" | "Not Yet";
+}
+
+interface ForShippingResponse {
+  todayDateKey: string;
+  total: number;
+  orders: ForShippingRow[];
+}
+
+interface ShippedRow extends CommonOrderFields {
   orderId: string;
   shipmentId: string;
   contract_number: string;
-  billToName: string;
   sale_date: string | null;
   label_created_at: string | null;
   carrier: string | null;
@@ -38,9 +56,8 @@ interface ShippedRow {
   normalized_status: string;
 }
 
-interface TrackingRow {
+interface TrackingRow extends CommonOrderFields {
   contract_number: string;
-  shipping_recipient_name: string;
   carrier: string | null;
   tracking_number: string | null;
   normalized_status: string;
@@ -48,11 +65,9 @@ interface TrackingRow {
   last_synced_at: string | null;
 }
 
-interface RemovedCancelledRow {
+interface RemovedCancelledRow extends CommonOrderFields {
   id: string;
   contract_number: string;
-  shipping_recipient_name: string;
-  state: string;
   order_status: string;
   updated_at: string;
 }
@@ -63,6 +78,7 @@ export default function ShipmentsDashboardPage() {
   const activeTab: TabKey = TABS.some((t) => t.key === requestedTab) ? (requestedTab as TabKey) : "for-shipping";
 
   const [forShipping, setForShipping] = useState<ForShippingRow[] | null>(null);
+  const [todayDateKey, setTodayDateKey] = useState<string | null>(null);
   const [shipped, setShipped] = useState<ShippedRow[] | null>(null);
   const [tracking, setTracking] = useState<TrackingRow[] | null>(null);
   const [removedCancelled, setRemovedCancelled] = useState<RemovedCancelledRow[] | null>(null);
@@ -85,13 +101,14 @@ export default function ShipmentsDashboardPage() {
   function load() {
     setError(false);
     Promise.all([
-      api.get<ForShippingRow[]>("/shipments-dashboard/for-shipping"),
+      api.get<ForShippingResponse>("/shipments-dashboard/for-shipping"),
       api.get<ShippedRow[]>("/shipments-dashboard/shipped"),
       api.get<TrackingRow[]>("/shipments-dashboard/tracking"),
       api.get<RemovedCancelledRow[]>("/shipments-dashboard/removed-cancelled"),
     ])
       .then(([fs, sh, tr, rc]) => {
-        setForShipping(fs);
+        setForShipping(fs.orders);
+        setTodayDateKey(fs.todayDateKey);
         setShipped(sh);
         setTracking(tr);
         setRemovedCancelled(rc);
@@ -103,10 +120,10 @@ export default function ShipmentsDashboardPage() {
     load();
   }, []);
 
-  function downloadReport(batchId: string, reportId: string, templateKey: string) {
+  function downloadReport(batchId: string, reportId: string, templateKey: string, businessDate: string) {
     const a = document.createElement("a");
     a.href = `/api/v1/shipping-batches/${batchId}/reports/${reportId}/download`;
-    a.download = `${templateKey}.xlsx`;
+    a.download = `${templateKey}_${businessDate}.xlsx`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -118,12 +135,14 @@ export default function ShipmentsDashboardPage() {
     setGenerateNotice(null);
     try {
       const batch = await api.post<{ id: string }>("/shipping-batches", {});
-      const detail = await api.get<{ reports: { id: string; template_key: string }[] }>(`/shipping-batches/${batch.id}`);
+      const detail = await api.get<{ business_date: string; reports: { id: string; template_key: string }[] }>(
+        `/shipping-batches/${batch.id}`,
+      );
       if (detail.reports.length === 0) {
         setGenerateNotice("No report files were generated — there may be nothing eligible to ship right now.");
       } else {
-        for (const r of detail.reports) downloadReport(batch.id, r.id, r.template_key);
-        setGenerateNotice(`Downloaded ${detail.reports.length} report file(s).`);
+        for (const r of detail.reports) downloadReport(batch.id, r.id, r.template_key, detail.business_date);
+        setGenerateNotice(`Downloaded ${detail.reports.length} report file(s), dated ${detail.business_date}.`);
       }
       load();
     } catch (err) {
@@ -139,6 +158,14 @@ export default function ShipmentsDashboardPage() {
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
+    });
+  }
+
+  function toggleSelectAll() {
+    setSelectedIds((prev) => {
+      if (!forShipping || forShipping.length === 0) return prev;
+      const allSelected = forShipping.every((r) => prev.has(r.id));
+      return allSelected ? new Set() : new Set(forShipping.map((r) => r.id));
     });
   }
 
@@ -163,6 +190,7 @@ export default function ShipmentsDashboardPage() {
         <div>
           <h1>Shipments Dashboard</h1>
           <p className="ui-label">A live view of orders across the shipping lifecycle.</p>
+          {todayDateKey && <p className="ui-label">Date Today: {todayDateKey}</p>}
         </div>
         <button type="button" className="btn btn-primary" onClick={handleGenerateAndDownload} disabled={generating}>
           {generating ? "Generating…" : "Generate & download reports"}
@@ -186,6 +214,7 @@ export default function ShipmentsDashboardPage() {
                 rows={forShipping}
                 selectedIds={selectedIds}
                 onToggle={toggleSelected}
+                onToggleAll={toggleSelectAll}
                 onMarkShipped={handleMarkShipped}
                 marking={marking}
                 markError={markError}
@@ -229,6 +258,7 @@ function ForShippingTable({
   rows,
   selectedIds,
   onToggle,
+  onToggleAll,
   onMarkShipped,
   marking,
   markError,
@@ -236,12 +266,14 @@ function ForShippingTable({
   rows: ForShippingRow[] | null;
   selectedIds: Set<string>;
   onToggle: (id: string) => void;
+  onToggleAll: () => void;
   onMarkShipped: () => void;
   marking: boolean;
   markError: string | null;
 }) {
   if (!rows) return <Loading />;
   if (rows.length === 0) return <div className="empty-state">No orders waiting to ship.</div>;
+  const allSelected = rows.every((r) => selectedIds.has(r.id));
   return (
     <div className="stack" style={{ padding: selectedIds.size > 0 ? "0.75rem 0 0" : 0 }}>
       {selectedIds.size > 0 && (
@@ -258,14 +290,24 @@ function ForShippingTable({
       <table className="data-table">
         <thead>
           <tr>
-            <th></th>
+            <th>
+              <input type="checkbox" checked={allSelected} onChange={onToggleAll} />
+            </th>
+            <th>Bill To - Name</th>
+            <th>Order Date</th>
+            <th>Expected Ship Date</th>
+            <th>Days Before Shipping</th>
+            <th>For Shipping Today?</th>
+            <th>Order Status</th>
             <th>Order Number</th>
-            <th>Recipient</th>
-            <th>State</th>
-            <th>City</th>
-            <th>Sale Entry</th>
-            <th>Eligible Ship</th>
-            <th>Status</th>
+            <th>Ship To Address 1</th>
+            <th>Ship To City</th>
+            <th>Ship To State</th>
+            <th>Ship To Country</th>
+            <th>Ship To - Name</th>
+            <th>ZIP Code</th>
+            <th>Phone Number</th>
+            <th>Remarks</th>
           </tr>
         </thead>
         <tbody>
@@ -274,13 +316,21 @@ function ForShippingTable({
               <td>
                 <input type="checkbox" checked={selectedIds.has(r.id)} onChange={() => onToggle(r.id)} />
               </td>
-              <td>{r.contract_number}</td>
-              <td>{r.shipping_recipient_name}</td>
-              <td>{r.state}</td>
-              <td>{r.city ?? "—"}</td>
-              <td>{r.sale_entry_date}</td>
+              <td>{r.billToName}</td>
+              <td>{r.sale_date ?? "—"}</td>
               <td>{r.eligible_ship_at.slice(0, 10)}</td>
+              <td>{r.daysBeforeShipping}</td>
+              <td>{r.forShippingToday}</td>
               <td><StatusBadge status={r.order_status} /></td>
+              <td>{r.contract_number}</td>
+              <td>{r.primary_street_address ?? "—"}</td>
+              <td>{r.city ?? "—"}</td>
+              <td>{r.state}</td>
+              <td>{r.shipToCountry}</td>
+              <td>{r.shipToName}</td>
+              <td>{r.zip ?? "—"}</td>
+              <td>{r.primary_phone_raw ?? "—"}</td>
+              <td>{r.special_comments ?? "—"}</td>
             </tr>
           ))}
         </tbody>
@@ -337,6 +387,14 @@ function ShippedTable({ rows, onTrackingNumberAdded }: { rows: ShippedRow[] | nu
             <th>Order Date</th>
             <th>Processed Date (Shipping)</th>
             <th>Order Number</th>
+            <th>Ship To Address 1</th>
+            <th>Ship To City</th>
+            <th>Ship To State</th>
+            <th>Ship To Country</th>
+            <th>Ship To - Name</th>
+            <th>ZIP Code</th>
+            <th>Phone Number</th>
+            <th>Remarks</th>
             <th>Carrier</th>
             <th>Tracking Number</th>
             <th>Status</th>
@@ -349,6 +407,14 @@ function ShippedTable({ rows, onTrackingNumberAdded }: { rows: ShippedRow[] | nu
               <td>{r.sale_date ?? "—"}</td>
               <td>{r.label_created_at ? r.label_created_at.slice(0, 10) : "—"}</td>
               <td>{r.contract_number}</td>
+              <td>{r.primary_street_address ?? "—"}</td>
+              <td>{r.city ?? "—"}</td>
+              <td>{r.state}</td>
+              <td>{r.shipToCountry}</td>
+              <td>{r.shipToName}</td>
+              <td>{r.zip ?? "—"}</td>
+              <td>{r.primary_phone_raw ?? "—"}</td>
+              <td>{r.special_comments ?? "—"}</td>
               <td>{r.carrier ?? "—"}</td>
               <td>
                 {r.tracking_number ? (
@@ -409,8 +475,16 @@ function TrackingTable({ rows }: { rows: TrackingRow[] | null }) {
     <table className="data-table">
       <thead>
         <tr>
+          <th>Bill To - Name</th>
           <th>Order Number</th>
-          <th>Recipient</th>
+          <th>Ship To Address 1</th>
+          <th>Ship To City</th>
+          <th>Ship To State</th>
+          <th>Ship To Country</th>
+          <th>Ship To - Name</th>
+          <th>ZIP Code</th>
+          <th>Phone Number</th>
+          <th>Remarks</th>
           <th>Carrier</th>
           <th>Tracking Number</th>
           <th>Status</th>
@@ -421,8 +495,16 @@ function TrackingTable({ rows }: { rows: TrackingRow[] | null }) {
       <tbody>
         {rows.map((r, i) => (
           <tr key={i}>
+            <td>{r.billToName}</td>
             <td>{r.contract_number}</td>
-            <td>{r.shipping_recipient_name}</td>
+            <td>{r.primary_street_address ?? "—"}</td>
+            <td>{r.city ?? "—"}</td>
+            <td>{r.state}</td>
+            <td>{r.shipToCountry}</td>
+            <td>{r.shipToName}</td>
+            <td>{r.zip ?? "—"}</td>
+            <td>{r.primary_phone_raw ?? "—"}</td>
+            <td>{r.special_comments ?? "—"}</td>
             <td>{r.carrier ?? "—"}</td>
             <td>{r.tracking_number ?? "—"}</td>
             <td><StatusBadge status={r.normalized_status} /></td>
@@ -442,9 +524,16 @@ function RemovedCancelledTable({ rows }: { rows: RemovedCancelledRow[] | null })
     <table className="data-table">
       <thead>
         <tr>
+          <th>Bill To - Name</th>
           <th>Order Number</th>
-          <th>Recipient</th>
-          <th>State</th>
+          <th>Ship To Address 1</th>
+          <th>Ship To City</th>
+          <th>Ship To State</th>
+          <th>Ship To Country</th>
+          <th>Ship To - Name</th>
+          <th>ZIP Code</th>
+          <th>Phone Number</th>
+          <th>Remarks</th>
           <th>Status</th>
           <th>Updated</th>
         </tr>
@@ -452,9 +541,16 @@ function RemovedCancelledTable({ rows }: { rows: RemovedCancelledRow[] | null })
       <tbody>
         {rows.map((r) => (
           <tr key={r.id}>
+            <td>{r.billToName}</td>
             <td>{r.contract_number}</td>
-            <td>{r.shipping_recipient_name}</td>
+            <td>{r.primary_street_address ?? "—"}</td>
+            <td>{r.city ?? "—"}</td>
             <td>{r.state}</td>
+            <td>{r.shipToCountry}</td>
+            <td>{r.shipToName}</td>
+            <td>{r.zip ?? "—"}</td>
+            <td>{r.primary_phone_raw ?? "—"}</td>
+            <td>{r.special_comments ?? "—"}</td>
             <td><StatusBadge status={r.order_status} /></td>
             <td>{new Date(r.updated_at).toLocaleString()}</td>
           </tr>
@@ -525,17 +621,17 @@ function BatchesTab() {
     }
   }
 
-  function downloadReport(batchId: string, reportId: string, templateKey: string) {
+  function downloadReport(batchId: string, reportId: string, templateKey: string, businessDate: string) {
     const a = document.createElement("a");
     a.href = `/api/v1/shipping-batches/${batchId}/reports/${reportId}/download`;
-    a.download = `${templateKey}.xlsx`;
+    a.download = `${templateKey}_${businessDate}.xlsx`;
     document.body.appendChild(a);
     a.click();
     a.remove();
   }
 
   function downloadAll(d: BatchDetail) {
-    for (const r of d.reports) downloadReport(d.id, r.id, r.template_key);
+    for (const r of d.reports) downloadReport(d.id, r.id, r.template_key, d.business_date);
   }
 
   async function handleVoid(batchId: string) {
@@ -620,7 +716,7 @@ function BatchesTab() {
               Download all reports
             </button>
             {detail.reports.map((r) => (
-              <button key={r.id} type="button" className="btn" onClick={() => downloadReport(detail.id, r.id, r.template_key)}>
+              <button key={r.id} type="button" className="btn" onClick={() => downloadReport(detail.id, r.id, r.template_key, detail.business_date)}>
                 {r.template_key} ({r.row_count} rows)
               </button>
             ))}

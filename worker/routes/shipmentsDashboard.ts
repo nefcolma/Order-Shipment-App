@@ -1,11 +1,66 @@
 import { Hono } from "hono";
 import { getDb } from "../db/client";
+import { currentCentralDateKey } from "../lib/centralTime";
 import { requireAuth, type AppEnv } from "../middleware/auth";
+import type { Order, OrderCategory } from "../db/types";
 
 export const shipmentsDashboardRoutes = new Hono<AppEnv>();
 shipmentsDashboardRoutes.use("*", requireAuth);
 
 const LIST_LIMIT = 500;
+
+// Both name columns get the "Legacy_" prefix for a Legacy order — "Ship
+// To - Name" matches the real bulk shipping report's Delivery Address/Name
+// convention (worker/lib/bulkShippingReport.ts); that report's own
+// "Bill To" equivalent (Invoice Address/Name) is always a fixed company
+// name, not a per-order one, so there's no verified precedent for "Bill To"
+// specifically — prefixing it the same way keeps every name field on a
+// Legacy order consistently flagged rather than leaving one arbitrarily
+// unmarked.
+function shipToName(order: Pick<Order, "shipping_recipient_name" | "category">): string {
+  return order.category === "LEGACY" ? `Legacy_${order.shipping_recipient_name}` : order.shipping_recipient_name;
+}
+
+function billToName(category: OrderCategory | null, name: string): string {
+  return category === "LEGACY" ? `Legacy_${name}` : name;
+}
+
+function toUtcMidnight(dateKey: string): number {
+  const [y, m, d] = dateKey.split("-").map(Number) as [number, number, number];
+  return Date.UTC(y, m - 1, d);
+}
+
+/** Whole calendar days between two YYYY-MM-DD date keys (b - a), ignoring time-of-day. */
+function daysBetweenDateKeys(a: string, b: string): number {
+  return Math.round((toUtcMidnight(b) - toUtcMidnight(a)) / 86_400_000);
+}
+
+// Common address/contact columns mirrored across every tab per the user's
+// explicit request to match their internal tracking workbook — "Ship To"
+// fields always carry the "Legacy_" name prefix (Delivery Address/Name
+// convention), "Bill To" (purchaser) never does.
+const COMMON_ORDER_COLUMNS = [
+  "orders.purchaser_name",
+  "orders.shipping_recipient_name",
+  "orders.category",
+  "orders.primary_street_address",
+  "orders.city",
+  "orders.state",
+  "orders.zip",
+  "orders.primary_phone_raw",
+  "orders.special_comments",
+] as const;
+
+function withCommonNames<T extends { purchaser_name: string | null; shipping_recipient_name: string; category: OrderCategory | null }>(
+  row: T,
+) {
+  return {
+    ...row,
+    billToName: billToName(row.category, row.purchaser_name ?? row.shipping_recipient_name),
+    shipToName: shipToName(row),
+    shipToCountry: "United States",
+  };
+}
 
 /**
  * Read-only views mirroring the sheet tabs of the user's own internal
@@ -30,7 +85,22 @@ shipmentsDashboardRoutes.get("/for-shipping", async (c) => {
     .orderBy("eligible_ship_at", "asc")
     .limit(LIST_LIMIT)
     .execute();
-  return c.json(orders);
+
+  const todayDateKey = currentCentralDateKey();
+
+  return c.json({
+    todayDateKey,
+    total: orders.length,
+    orders: orders.map((o) => {
+      const eligibleDateKey = o.eligible_ship_at.slice(0, 10);
+      const daysBeforeShipping = daysBetweenDateKeys(todayDateKey, eligibleDateKey);
+      return {
+        ...withCommonNames(o),
+        daysBeforeShipping,
+        forShippingToday: daysBeforeShipping <= 0 ? "Yes" : "Not Yet",
+      };
+    }),
+  });
 });
 
 shipmentsDashboardRoutes.get("/shipped", async (c) => {
@@ -42,27 +112,18 @@ shipmentsDashboardRoutes.get("/shipped", async (c) => {
       "orders.id as orderId",
       "shipments.id as shipmentId",
       "orders.contract_number",
-      "orders.shipping_recipient_name",
-      "orders.category",
       "orders.sale_date",
       "shipments.label_created_at",
       "shipments.carrier",
       "shipments.tracking_number",
       "shipments.normalized_status",
+      ...COMMON_ORDER_COLUMNS,
     ])
     .orderBy("shipments.label_created_at", "desc")
     .limit(LIST_LIMIT)
     .execute();
 
-  // "Legacy_" name prefix matches the same convention already used on the
-  // real bulk shipping report (worker/lib/bulkShippingReport.ts) — not
-  // derivable from a shared column, so applied the same way here.
-  return c.json(
-    rows.map((r) => ({
-      ...r,
-      billToName: r.category === "LEGACY" ? `Legacy_${r.shipping_recipient_name}` : r.shipping_recipient_name,
-    })),
-  );
+  return c.json(rows.map(withCommonNames));
 });
 
 shipmentsDashboardRoutes.get("/tracking", async (c) => {
@@ -72,17 +133,17 @@ shipmentsDashboardRoutes.get("/tracking", async (c) => {
     .innerJoin("orders", "orders.id", "shipments.order_id")
     .select([
       "orders.contract_number",
-      "orders.shipping_recipient_name",
       "shipments.carrier",
       "shipments.tracking_number",
       "shipments.normalized_status",
       "shipments.provider_status",
       "shipments.last_synced_at",
+      ...COMMON_ORDER_COLUMNS,
     ])
     .orderBy("shipments.last_synced_at", "desc")
     .limit(LIST_LIMIT)
     .execute();
-  return c.json(rows);
+  return c.json(rows.map(withCommonNames));
 });
 
 shipmentsDashboardRoutes.get("/removed-cancelled", async (c) => {
@@ -94,5 +155,5 @@ shipmentsDashboardRoutes.get("/removed-cancelled", async (c) => {
     .orderBy("updated_at", "desc")
     .limit(LIST_LIMIT)
     .execute();
-  return c.json(orders);
+  return c.json(orders.map(withCommonNames));
 });
