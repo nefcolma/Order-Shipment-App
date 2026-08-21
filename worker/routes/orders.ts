@@ -382,3 +382,33 @@ ordersRoutes.post("/mark-shipped", async (c) => {
 
   return c.json({ markedCount, skippedOrderIds });
 });
+
+/** Free-text notes column ("Remarks" in the Shipments Dashboard) — stored on the order, editable by any staff user. */
+ordersRoutes.patch("/:orderId/remarks", async (c) => {
+  const db = getDb(c.env.DB);
+  const orderId = c.req.param("orderId");
+  if (!orderId) return c.json({ error: "INVALID_INPUT" }, 400);
+
+  const order = await db.selectFrom("orders").select("id").where("id", "=", orderId).executeTakeFirst();
+  if (!order) return c.json({ error: "NOT_FOUND" }, 404);
+
+  const body = await c.req.json().catch(() => null);
+  const remarks = typeof body?.special_comments === "string" ? body.special_comments.trim() : "";
+
+  await db
+    .updateTable("orders")
+    .set({ special_comments: remarks || null, updated_at: new Date().toISOString() })
+    .where("id", "=", orderId)
+    .execute();
+
+  await recordAudit(db, {
+    userId: c.get("user").id,
+    action: "ORDER_REMARKS_UPDATED",
+    entityType: "ORDER",
+    entityId: orderId,
+    newValues: { special_comments: remarks || null },
+    correlationId: c.get("correlationId"),
+  });
+
+  return c.json({ ok: true, special_comments: remarks || null });
+});

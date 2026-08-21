@@ -57,6 +57,7 @@ interface ShippedRow extends CommonOrderFields {
 }
 
 interface TrackingRow extends CommonOrderFields {
+  orderId: string;
   contract_number: string;
   carrier: string | null;
   tracking_number: string | null;
@@ -224,7 +225,7 @@ export default function ShipmentsDashboardPage() {
             {activeTab === "shipped" && <ShippedTable rows={shipped} onTrackingNumberAdded={load} />}
             {activeTab === "tracking" && <TrackingTable rows={tracking} />}
             {activeTab === "removed-cancelled" && <RemovedCancelledTable rows={removedCancelled} />}
-            {activeTab === "smart-charges" && <SmartChargesPlaceholder />}
+            {activeTab === "smart-charges" && <SmartChargesTab />}
           </div>
           <div className="sheet-tabs">
             {TABS.map((tab) => (
@@ -251,6 +252,36 @@ function Loading() {
       <div className="skeleton" style={{ height: "1.5rem" }} />
       <div className="skeleton" style={{ height: "1.5rem" }} />
     </div>
+  );
+}
+
+/** Free-text "Remarks" cell — saves on blur/Enter, used across every tab. */
+function EditableRemarks({ orderId, value }: { orderId: string; value: string | null }) {
+  const [text, setText] = useState(value ?? "");
+  const [saving, setSaving] = useState(false);
+
+  async function save() {
+    if (text === (value ?? "")) return;
+    setSaving(true);
+    try {
+      await api.patch(`/orders/${orderId}/remarks`, { special_comments: text });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <input
+      value={text}
+      disabled={saving}
+      placeholder="Add a note…"
+      onChange={(e) => setText(e.target.value)}
+      onBlur={save}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+      }}
+      style={{ width: "10rem", padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+    />
   );
 }
 
@@ -330,7 +361,7 @@ function ForShippingTable({
               <td>{r.shipToName}</td>
               <td>{r.zip ?? "—"}</td>
               <td>{r.primary_phone_raw ?? "—"}</td>
-              <td>{r.special_comments ?? "—"}</td>
+              <td><EditableRemarks orderId={r.id} value={r.special_comments} /></td>
             </tr>
           ))}
         </tbody>
@@ -414,7 +445,7 @@ function ShippedTable({ rows, onTrackingNumberAdded }: { rows: ShippedRow[] | nu
               <td>{r.shipToName}</td>
               <td>{r.zip ?? "—"}</td>
               <td>{r.primary_phone_raw ?? "—"}</td>
-              <td>{r.special_comments ?? "—"}</td>
+              <td><EditableRemarks orderId={r.orderId} value={r.special_comments} /></td>
               <td>{r.carrier ?? "—"}</td>
               <td>
                 {r.tracking_number ? (
@@ -493,8 +524,8 @@ function TrackingTable({ rows }: { rows: TrackingRow[] | null }) {
         </tr>
       </thead>
       <tbody>
-        {rows.map((r, i) => (
-          <tr key={i}>
+        {rows.map((r) => (
+          <tr key={r.orderId}>
             <td>{r.billToName}</td>
             <td>{r.contract_number}</td>
             <td>{r.primary_street_address ?? "—"}</td>
@@ -504,7 +535,7 @@ function TrackingTable({ rows }: { rows: TrackingRow[] | null }) {
             <td>{r.shipToName}</td>
             <td>{r.zip ?? "—"}</td>
             <td>{r.primary_phone_raw ?? "—"}</td>
-            <td>{r.special_comments ?? "—"}</td>
+            <td><EditableRemarks orderId={r.orderId} value={r.special_comments} /></td>
             <td>{r.carrier ?? "—"}</td>
             <td>{r.tracking_number ?? "—"}</td>
             <td><StatusBadge status={r.normalized_status} /></td>
@@ -550,7 +581,7 @@ function RemovedCancelledTable({ rows }: { rows: RemovedCancelledRow[] | null })
             <td>{r.shipToName}</td>
             <td>{r.zip ?? "—"}</td>
             <td>{r.primary_phone_raw ?? "—"}</td>
-            <td>{r.special_comments ?? "—"}</td>
+            <td><EditableRemarks orderId={r.id} value={r.special_comments} /></td>
             <td><StatusBadge status={r.order_status} /></td>
             <td>{new Date(r.updated_at).toLocaleString()}</td>
           </tr>
@@ -560,10 +591,119 @@ function RemovedCancelledTable({ rows }: { rows: RemovedCancelledRow[] | null })
   );
 }
 
-function SmartChargesPlaceholder() {
+interface SmartChargeRow {
+  id: string;
+  sort_order: number;
+  label: string;
+  amount: number | null;
+  is_header: number;
+}
+
+// Editable reference table of fixed fees — not wired into the actual
+// report generator yet (its own hardcoded product constants already
+// export correctly); this is the source of truth for a future pass, per
+// explicit user instruction to leave that wiring for later.
+function SmartChargesTab() {
+  const [rows, setRows] = useState<SmartChargeRow[] | null>(null);
+  const [error, setError] = useState(false);
+  const [adding, setAdding] = useState(false);
+
+  function load() {
+    setError(false);
+    api
+      .get<SmartChargeRow[]>("/smart-charges")
+      .then(setRows)
+      .catch(() => setError(true));
+  }
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  async function updateRow(id: string, patch: { label?: string; amount?: number | null }) {
+    setRows((prev) => (prev ? prev.map((r) => (r.id === id ? { ...r, ...patch } : r)) : prev));
+    await api.patch(`/smart-charges/${id}`, patch).catch(() => load());
+  }
+
+  async function addRow() {
+    setAdding(true);
+    try {
+      await api.post("/smart-charges", { label: "New item", amount: 0 });
+      load();
+    } finally {
+      setAdding(false);
+    }
+  }
+
+  async function deleteRow(id: string) {
+    setRows((prev) => (prev ? prev.filter((r) => r.id !== id) : prev));
+    await api.delete(`/smart-charges/${id}`).catch(() => load());
+  }
+
+  if (error) {
+    return (
+      <div className="error-state">
+        Couldn't load Smart Charges. <button className="btn" onClick={load}>Retry</button>
+      </div>
+    );
+  }
+  if (!rows) return <Loading />;
+
   return (
-    <div className="empty-state">
-      Not available yet — this app doesn't track billing/invoice data (Milestone 7).
+    <div className="stack" style={{ padding: "0.75rem" }}>
+      <p className="ui-label">
+        Fixed fee reference list. Editable here for when prices change — not yet wired into the generated reports.
+      </p>
+      <table className="data-table">
+        <thead>
+          <tr>
+            <th>Item</th>
+            <th>Amount</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.id}>
+              <td>
+                <input
+                  defaultValue={r.label}
+                  onBlur={(e) => e.target.value.trim() && e.target.value !== r.label && updateRow(r.id, { label: e.target.value.trim() })}
+                  style={{
+                    width: "16rem",
+                    padding: "0.25rem 0.5rem",
+                    border: "1px solid var(--color-border)",
+                    borderRadius: "var(--radius-md)",
+                    fontWeight: r.is_header ? 600 : 400,
+                  }}
+                />
+              </td>
+              <td>
+                {!r.is_header && (
+                  <input
+                    type="number"
+                    step="0.01"
+                    defaultValue={r.amount ?? ""}
+                    onBlur={(e) => {
+                      const next = e.target.value === "" ? null : Number(e.target.value);
+                      if (next !== r.amount) updateRow(r.id, { amount: next });
+                    }}
+                    style={{ width: "7rem", padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+                  />
+                )}
+              </td>
+              <td>
+                <button type="button" className="btn btn-danger" onClick={() => deleteRow(r.id)}>
+                  Delete
+                </button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <button type="button" className="btn" onClick={addRow} disabled={adding} style={{ alignSelf: "flex-start" }}>
+        {adding ? "Adding…" : "Add row"}
+      </button>
     </div>
   );
 }

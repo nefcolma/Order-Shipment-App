@@ -12,6 +12,7 @@ import { webhooksEasypostRoutes } from "./routes/webhooksEasypost";
 import { anomaliesRoutes } from "./routes/anomalies";
 import { dashboardRoutes } from "./routes/dashboard";
 import { shipmentsDashboardRoutes } from "./routes/shipmentsDashboard";
+import { smartChargesRoutes } from "./routes/smartCharges";
 import { trackRoutes } from "./routes/track";
 import { customerAuthRoutes } from "./routes/customerAuth";
 import { customerOrdersRoutes } from "./routes/customerOrders";
@@ -41,6 +42,7 @@ app.route("/api/v1/webhooks/easypost", webhooksEasypostRoutes);
 app.route("/api/v1/anomalies", anomaliesRoutes);
 app.route("/api/v1/dashboard", dashboardRoutes);
 app.route("/api/v1/shipments-dashboard", shipmentsDashboardRoutes);
+app.route("/api/v1/smart-charges", smartChargesRoutes);
 
 // Customer-facing tracking portal: fully public routes, mounted at their
 // own dedicated prefixes (never under a shared auth-gated root — see the

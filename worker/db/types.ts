@@ -348,6 +348,16 @@ export interface AuditLogTable {
   request_correlation_id: string | null;
 }
 
+export interface SmartChargesTable {
+  id: string;
+  sort_order: number;
+  label: string;
+  amount: number | null;
+  is_header: Generated<Bool>;
+  updated_at: Generated<ISODate>;
+  updated_by: string | null;
+}
+
 export interface CustomersTable {
   id: string;
   email: string;
@@ -424,6 +434,7 @@ export interface Database {
   customer_login_attempts: CustomerLoginAttemptsTable;
   customer_order_links: CustomerOrderLinksTable;
   track_lookup_attempts: TrackLookupAttemptsTable;
+  smart_charges: SmartChargesTable;
 }
 
 export type User = Selectable<UsersTable>;

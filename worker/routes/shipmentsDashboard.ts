@@ -132,6 +132,7 @@ shipmentsDashboardRoutes.get("/tracking", async (c) => {
     .selectFrom("shipments")
     .innerJoin("orders", "orders.id", "shipments.order_id")
     .select([
+      "orders.id as orderId",
       "orders.contract_number",
       "shipments.carrier",
       "shipments.tracking_number",

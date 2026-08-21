@@ -487,6 +487,33 @@ generic Orders page, and a new "Awaiting tracking number" card (count of
 `GET /api/v1/dashboard` response) links into `?tab=shipped` — both tied
 directly to the new manual-tracking workflow rather than invented metrics.
 
+## Editable Remarks + real Smart Charges table (2026-08-20/21)
+
+Two follow-ups to the column-parity work above, same evening:
+
+- **Remarks is now a real editable field**, not a read-only display of
+  `special_comments` — every tab's Remarks cell is a text input that saves
+  on blur/Enter via a new `PATCH /api/v1/orders/:orderId/remarks`
+  (`worker/routes/orders.ts`), audited as `ORDER_REMARKS_UPDATED`. One
+  shared `EditableRemarks` component (`src/pages/ShipmentsDashboardPage.tsx`)
+  used across all four tabs — required adding `orders.id as orderId` to the
+  `/tracking` endpoint's select list, since that tab never needed an order
+  id before.
+- **Smart Charges is a real editable table now**, not a placeholder — new
+  `smart_charges` table (migration `0006_smart_charges.sql`), seeded with
+  the user's real default items/amounts (SKU-77635, Shipping, PO Box
+  address fee, Handling fee, the two "Return Charge" groups with their own
+  sub-items and totals, Overnight Shipping, etc. — 19 rows, `is_header`
+  flags the two group-label rows which have no amount). Full CRUD at
+  `/api/v1/smart-charges` (`worker/routes/smartCharges.ts`); the frontend
+  tab lets staff edit any label/amount inline, add rows, delete rows.
+  **Deliberately not wired into `bulkShippingReport.ts` yet** — that
+  generator's own hardcoded product constants already export correctly per
+  the user's explicit instruction ("por ahora se exporta correctamente...
+  no hace falta modificar esa parte"). This table exists specifically so a
+  future pass can read from it instead of the hardcoded constants, without
+  needing another schema change then.
+
 ## Shipments Dashboard: full column parity + select-all + dated reports (2026-08-20)
 
 Follow-up to the merge above, same day: the user shared their real internal
