@@ -771,3 +771,46 @@ only renders under Shipped and "Ship Today's Orders"/"Mark N as Shipped"
 only render under For Shipping. All test mutations (the synthetic order,
 the flipped shipment status, the manual-ship and batch-generation side
 effects) were reverted afterward to restore local D1 to its prior baseline.
+
+## Batches split back out as "Report History"; single Ship Today's Orders button; wider page layout (2026-08-21)
+
+Same-day follow-up, reacting to a screenshot of the merged dashboard: three
+small corrections to the work above.
+
+- **"Batches" is no longer a Shipments Dashboard tab** — split back out into
+  its own standalone page, `src/pages/ReportHistoryPage.tsx` at
+  `/report-history` (new sidebar entry right below Shipments Dashboard).
+  Content/logic is unchanged from the old tab (same `GET /shipping-batches`
+  list, detail view, per-report download, admin void flow) — this is a
+  pure move, not a rewrite. Renamed from "Batches" to **"Report History"**
+  per explicit instruction to use a name that describes what it actually
+  does (view and re-download previously generated reports) rather than the
+  more abstract "batch" terminology.
+- **Consolidated to one button on For Shipping**: the always-visible
+  "Ship Today's Orders" button (which auto-picked `forShippingToday ===
+  "Yes"` rows regardless of checkbox state) is gone — user feedback was
+  that having it alongside "Mark N as Shipped" was redundant once both
+  buttons could be visible at the same time. Now there's exactly one
+  action, labeled **"Ship Today's Orders"**, which only renders once at
+  least one row is checked (same condition "Mark N as Shipped" used) and
+  acts on whatever is selected — merges the two previous features into
+  one, keeping the more descriptive label but the selection-driven
+  behavior. `handleShipSelected` replaces both `handleMarkShipped` and
+  `handleShipToday`.
+- **Page width**: `.main-content` (`src/styles.css`) had a flat
+  `max-width: 1400px` capping every page regardless of viewport size,
+  starving the dashboard's wide data tables (15+ columns on For Shipping/
+  Removed-Cancelled) of room even on large monitors. Removed the cap
+  (added `min-width: 0` instead, the standard flex fix so the panel still
+  shrinks correctly rather than forcing the page to scroll horizontally)
+  — `.main-content` now simply fills whatever space the sidebar leaves.
+  Verified at a 1920px viewport: content area grew from a hard 1400px to
+  1680px; other pages (Home's card grid, etc.) unaffected since they size
+  by their own grid/card rules, not by the outer container.
+
+Verified in-browser: Report History loads standalone with the real batch
+list (including a VOIDED test batch from earlier verification); Shipments
+Dashboard's tab strip is now For Shipping/Shipped/Tracking/Removed-
+Cancelled/Smart Charges (Batches gone); selecting a row on For Shipping
+shows exactly one button ("Ship Today's Orders"); unchanged at zero rows
+selected, no button renders at all.

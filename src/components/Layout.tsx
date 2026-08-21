@@ -4,6 +4,7 @@ import { useAuth } from "../context/AuthContext";
 const NAV_ITEMS = [
   { to: "/home", label: "Home" },
   { to: "/shipments-dashboard", label: "Shipments Dashboard" },
+  { to: "/report-history", label: "Report History" },
   { to: "/imports", label: "CET Uploads" },
   { to: "/anomalies", label: "Anomalies" },
 ];

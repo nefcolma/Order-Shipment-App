@@ -144,8 +144,8 @@ a {
 
 .main-content {
   flex: 1;
+  min-width: 0;
   padding: var(--space-8);
-  max-width: 1400px;
 }
 
 .page-header {

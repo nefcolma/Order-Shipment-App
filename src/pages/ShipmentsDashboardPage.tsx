@@ -1,14 +1,12 @@
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { useAuth } from "../context/AuthContext";
 import { api, ApiError } from "../lib/api";
 import StatusBadge from "../components/StatusBadge";
 
-type TabKey = "for-shipping" | "batches" | "shipped" | "tracking" | "removed-cancelled" | "smart-charges";
+type TabKey = "for-shipping" | "shipped" | "tracking" | "removed-cancelled" | "smart-charges";
 
 const TABS: { key: TabKey; label: string }[] = [
   { key: "for-shipping", label: "For Shipping" },
-  { key: "batches", label: "Batches" },
   { key: "shipped", label: "Shipped" },
   { key: "tracking", label: "Tracking" },
   { key: "removed-cancelled", label: "Removed/Cancelled" },
@@ -95,9 +93,6 @@ export default function ShipmentsDashboardPage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [marking, setMarking] = useState(false);
   const [markError, setMarkError] = useState<string | null>(null);
-  const [shippingToday, setShippingToday] = useState(false);
-  const [shipTodayError, setShipTodayError] = useState<string | null>(null);
-  const [shipTodayNotice, setShipTodayNotice] = useState<string | null>(null);
 
   function setActiveTab(tab: TabKey) {
     setParams((prev) => {
@@ -183,44 +178,21 @@ export default function ShipmentsDashboardPage() {
     });
   }
 
-  async function markShipped(orderIds: string[]) {
-    await api.post("/orders/mark-shipped", { orderIds });
-    load();
-  }
-
-  async function handleMarkShipped() {
+  // "Ship Today's Orders" acts on whatever is checked — appears only once
+  // at least one row is selected, replacing the old always-visible button
+  // (which used to auto-pick "due today" rows independent of selection).
+  async function handleShipSelected() {
     if (selectedIds.size === 0) return;
     setMarking(true);
     setMarkError(null);
     try {
-      await markShipped([...selectedIds]);
+      await api.post("/orders/mark-shipped", { orderIds: [...selectedIds] });
       setSelectedIds(new Set());
+      load();
     } catch (err) {
       setMarkError(err instanceof ApiError ? err.message : "Could not mark the selected orders as shipped.");
     } finally {
       setMarking(false);
-    }
-  }
-
-  // "Ship Today's Orders" — a one-click shortcut over the ones already due
-  // today (forShippingToday === "Yes"), independent of whatever the
-  // checkboxes currently have selected.
-  async function handleShipToday() {
-    const idsToday = (forShipping ?? []).filter((r) => r.order_status !== "ON_HOLD" && r.forShippingToday === "Yes").map((r) => r.id);
-    if (idsToday.length === 0) {
-      setShipTodayNotice("No orders are due to ship today.");
-      return;
-    }
-    setShippingToday(true);
-    setShipTodayError(null);
-    setShipTodayNotice(null);
-    try {
-      await markShipped(idsToday);
-      setShipTodayNotice(`Moved ${idsToday.length} order(s) to Shipped and Tracking.`);
-    } catch (err) {
-      setShipTodayError(err instanceof ApiError ? err.message : "Could not ship today's orders.");
-    } finally {
-      setShippingToday(false);
     }
   }
 
@@ -262,16 +234,11 @@ export default function ShipmentsDashboardPage() {
                 selectedIds={selectedIds}
                 onToggle={toggleSelected}
                 onToggleAll={toggleSelectAll}
-                onMarkShipped={handleMarkShipped}
+                onShipSelected={handleShipSelected}
                 marking={marking}
                 markError={markError}
-                onShipToday={handleShipToday}
-                shippingToday={shippingToday}
-                shipTodayError={shipTodayError}
-                shipTodayNotice={shipTodayNotice}
               />
             )}
-            {activeTab === "batches" && <BatchesTab />}
             {activeTab === "shipped" && <ShippedTable rows={shipped} onTrackingNumberAdded={load} />}
             {activeTab === "tracking" && <TrackingTable rows={tracking} />}
             {activeTab === "removed-cancelled" && <RemovedCancelledTable rows={removedCancelled} />}
@@ -340,25 +307,17 @@ function ForShippingTable({
   selectedIds,
   onToggle,
   onToggleAll,
-  onMarkShipped,
+  onShipSelected,
   marking,
   markError,
-  onShipToday,
-  shippingToday,
-  shipTodayError,
-  shipTodayNotice,
 }: {
   rows: ForShippingRow[] | null;
   selectedIds: Set<string>;
   onToggle: (id: string) => void;
   onToggleAll: () => void;
-  onMarkShipped: () => void;
+  onShipSelected: () => void;
   marking: boolean;
   markError: string | null;
-  onShipToday: () => void;
-  shippingToday: boolean;
-  shipTodayError: string | null;
-  shipTodayNotice: string | null;
 }) {
   if (!rows) return <Loading />;
   if (rows.length === 0) return <div className="empty-state">No orders waiting to ship.</div>;
@@ -366,22 +325,13 @@ function ForShippingTable({
   const allSelected = shippable.length > 0 && shippable.every((r) => selectedIds.has(r.id));
   return (
     <div className="stack" style={{ padding: "0.75rem 0 0" }}>
-      <div className="row" style={{ justifyContent: "space-between", padding: "0 0.75rem" }}>
-        <div className="row">
-          {shipTodayError && <span style={{ color: "var(--color-danger)", fontSize: "0.85rem" }}>{shipTodayError}</span>}
-          {shipTodayNotice && <span className="ui-label">{shipTodayNotice}</span>}
-        </div>
-        <button type="button" className="btn" onClick={onShipToday} disabled={shippingToday}>
-          {shippingToday ? "Shipping…" : "Ship Today's Orders"}
-        </button>
-      </div>
       {selectedIds.size > 0 && (
         <div className="row" style={{ justifyContent: "space-between", padding: "0 0.75rem" }}>
           <span className="ui-label">{selectedIds.size} order(s) selected</span>
           <div className="row">
             {markError && <span style={{ color: "var(--color-danger)", fontSize: "0.85rem" }}>{markError}</span>}
-            <button type="button" className="btn btn-primary" onClick={onMarkShipped} disabled={marking}>
-              {marking ? "Marking…" : `Mark ${selectedIds.size} as Shipped`}
+            <button type="button" className="btn btn-primary" onClick={onShipSelected} disabled={marking}>
+              {marking ? "Shipping…" : "Ship Today's Orders"}
             </button>
           </div>
         </div>
@@ -779,179 +729,6 @@ function SmartChargesTab() {
       <button type="button" className="btn" onClick={addRow} disabled={adding} style={{ alignSelf: "flex-start" }}>
         {adding ? "Adding…" : "Add row"}
       </button>
-    </div>
-  );
-}
-
-// --- Batches tab: the old standalone Shipping Batches page, unchanged ---
-
-interface Batch {
-  id: string;
-  batch_number: string;
-  business_date: string;
-  status: string;
-  order_count: number;
-  generated_at: string;
-  void_reason: string | null;
-}
-
-interface ReportFile {
-  id: string;
-  template_key: string;
-  row_count: number;
-}
-
-interface BatchDetail extends Batch {
-  reports: ReportFile[];
-}
-
-function BatchesTab() {
-  const { user } = useAuth();
-  const [batches, setBatches] = useState<Batch[] | null>(null);
-  const [error, setError] = useState(false);
-  const [detail, setDetail] = useState<BatchDetail | null>(null);
-  const [voidReason, setVoidReason] = useState("");
-  const [voiding, setVoiding] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
-
-  function loadBatches() {
-    setError(false);
-    api
-      .get<Batch[]>("/shipping-batches")
-      .then(setBatches)
-      .catch(() => setError(true));
-  }
-
-  useEffect(() => {
-    loadBatches();
-  }, []);
-
-  async function openDetail(batchId: string) {
-    setActionError(null);
-    try {
-      const d = await api.get<BatchDetail>(`/shipping-batches/${batchId}`);
-      setDetail(d);
-    } catch {
-      setActionError("Could not load batch detail.");
-    }
-  }
-
-  function downloadReport(batchId: string, reportId: string, templateKey: string, businessDate: string) {
-    const a = document.createElement("a");
-    a.href = `/api/v1/shipping-batches/${batchId}/reports/${reportId}/download`;
-    a.download = `${templateKey}_${businessDate}.xlsx`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-  }
-
-  function downloadAll(d: BatchDetail) {
-    for (const r of d.reports) downloadReport(d.id, r.id, r.template_key, d.business_date);
-  }
-
-  async function handleVoid(batchId: string) {
-    if (!voidReason.trim()) return;
-    setVoiding(true);
-    setActionError(null);
-    try {
-      await api.post(`/shipping-batches/${batchId}/void`, { reason: voidReason.trim() });
-      setVoidReason("");
-      await openDetail(batchId);
-      loadBatches();
-    } catch (err) {
-      setActionError(err instanceof ApiError ? err.message : "Could not void the batch.");
-    } finally {
-      setVoiding(false);
-    }
-  }
-
-  return (
-    <div className="stack" style={{ padding: "0.75rem" }}>
-      {error && (
-        <div className="error-state">
-          Couldn't load batches. <button className="btn" onClick={loadBatches}>Retry</button>
-        </div>
-      )}
-      {!batches && !error && (
-        <div className="stack">
-          <div className="skeleton" style={{ height: "2rem" }} />
-          <div className="skeleton" style={{ height: "2rem" }} />
-        </div>
-      )}
-      {batches && batches.length === 0 && <div className="empty-state">No shipping batches generated yet.</div>}
-      {batches && batches.length > 0 && (
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th>Batch #</th>
-              <th>Business Date</th>
-              <th>Status</th>
-              <th>Orders</th>
-              <th>Generated</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {batches.map((b) => (
-              <tr key={b.id}>
-                <td>{b.batch_number}</td>
-                <td>{b.business_date}</td>
-                <td><StatusBadge status={b.status} /></td>
-                <td>{b.order_count}</td>
-                <td>{new Date(b.generated_at).toLocaleString()}</td>
-                <td>
-                  <button type="button" className="btn" onClick={() => openDetail(b.id)}>
-                    View
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      )}
-
-      {detail && (
-        <div className="card stack">
-          <div className="row" style={{ justifyContent: "space-between" }}>
-            <h3>
-              {detail.batch_number} <StatusBadge status={detail.status} />
-            </h3>
-            <button type="button" className="btn" onClick={() => setDetail(null)}>
-              Close
-            </button>
-          </div>
-
-          {actionError && <div className="banner banner-error">{actionError}</div>}
-          {detail.status === "VOIDED" && detail.void_reason && (
-            <div className="banner banner-warning">Voided: {detail.void_reason}</div>
-          )}
-
-          <div className="row">
-            <button type="button" className="btn btn-primary" onClick={() => downloadAll(detail)}>
-              Download all reports
-            </button>
-            {detail.reports.map((r) => (
-              <button key={r.id} type="button" className="btn" onClick={() => downloadReport(detail.id, r.id, r.template_key, detail.business_date)}>
-                {r.template_key} ({r.row_count} rows)
-              </button>
-            ))}
-          </div>
-
-          {user?.role === "ADMIN" && detail.status === "COMPLETE" && (
-            <div className="row">
-              <input
-                placeholder="Reason for voiding this batch"
-                value={voidReason}
-                onChange={(e) => setVoidReason(e.target.value)}
-                style={{ flex: 1, minWidth: "16rem", padding: "0.5rem 0.75rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
-              />
-              <button type="button" className="btn btn-danger" disabled={!voidReason.trim() || voiding} onClick={() => handleVoid(detail.id)}>
-                {voiding ? "Voiding…" : "Void batch"}
-              </button>
-            </div>
-          )}
-        </div>
-      )}
     </div>
   );
 }
