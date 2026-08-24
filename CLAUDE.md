@@ -1200,7 +1200,10 @@ the match.
 Deployed to production. Real production confirmation (not just local
 testing, per the user's explicit request): asked the user to click
 "Refresh tracking" themselves against the real Shipped tab (I have no
-production login session and won't attempt to create or bypass one), and
-verified the result via a **read-only** production D1 query afterward —
-see the outcome recorded in the "Refresh tracking" fix confirmation note
-below once completed.
+production login session and won't attempt to create or bypass one) —
+**confirmed working**: real result was "Checked 0 tracked shipment(s) +
+900 recent EasyPost label(s) — 1 updated," with `Weaton, David J` now
+showing its real tracking number (`383109520802`), carrier (FedEx), and
+status (`DELIVERED`) in the Shipped tab. The user then also ran the
+full "Sync now" for good measure. Both real production runs confirmed
+the fix; no further action needed on this bug.
