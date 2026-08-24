@@ -76,4 +76,24 @@ describe("matchOrderForRecipient", () => {
     const result = matchOrderForRecipient([order], makeRecipient({ name: "First Correia" }));
     expect(result).toBe(order);
   });
+
+  // Regression: found via live testing against a real EasyPost account —
+  // a plain "First Middle Last" label name has no delimiter marking where
+  // a multi-word surname starts, so a naive "take the last token" heuristic
+  // extracted "Peri" instead of "De Peri" and missed the match entirely.
+  it("matches a compound/multi-word surname", () => {
+    const order = makeOrder({ purchaser_name: "De Peri, Kathy", shipping_recipient_name: "Kathy De Peri" });
+    const result = matchOrderForRecipient([order], makeRecipient({ name: "KATHY DE PERI" }));
+    expect(result).toBe(order);
+  });
+
+  it("does not false-positive-match a single-word surname against an unrelated compound one at the same address", () => {
+    const compound = makeOrder({ purchaser_name: "De Peri, Kathy", shipping_recipient_name: "Kathy De Peri" });
+    const singleWord = makeOrder({ purchaser_name: "Peri, Someone", shipping_recipient_name: "Someone Peri" });
+    // Ambiguous on purpose: "KATHY DE PERI" ends with both "DE PERI" and,
+    // as a trailing-word coincidence, "PERI" — refuses to guess rather
+    // than picking one.
+    const result = matchOrderForRecipient([compound, singleWord], makeRecipient({ name: "KATHY DE PERI" }));
+    expect(result).toBeNull();
+  });
 });

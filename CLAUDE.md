@@ -1098,3 +1098,48 @@ job_runs record with its own narrower detail string, confirmed by calling
 "Last synced" appears and updates after a real click (visible during the
 in-flight EasyPost network call as "Syncing…"/"Refreshing…"), and that
 the completed banner reads the new checked-counts phrasing.
+
+## Fixed: "Refresh tracking" found nothing on a real blank-shipped row; recipient-matching missed compound surnames (2026-08-24)
+
+User tried "Refresh tracking" on a real Shipped row that was still
+missing its tracking number (a manual "mark as shipped" placeholder) and
+got "Checked 0 tracked shipment(s) — 0 updated" — proof the button
+genuinely did nothing, not just an unlucky no-op. Root-caused to two
+separate real bugs, not one:
+
+1. **`resyncTrackedShipments` only ever looks at shipments that already
+   have a `provider_tracker_id`** — a blank manual shipment has none, so
+   it's invisible to Part 1. And the *previous* `searchForNewLabels` only
+   ever matched against pre-shipment orders (`ON_HOLD`/`READY_TO_SHIP`/
+   `BATCHED`) — an order already in `LABEL_CREATED` from a manual
+   "mark as shipped" isn't in that set either. The row fell through both
+   halves. Fixed by adding `getBlankShippedCandidates()` (orders with a
+   `shipments` row but `tracking_number IS NULL`) alongside the existing
+   `getPreShipmentCandidates()`; `POST /sync-now` searches both groups
+   combined, `POST /refresh-tracking` searches only the blank-shipped
+   group (matching what's actually visible on the Shipped tab it lives
+   on). `searchForNewLabels` now takes its candidate list as a parameter
+   instead of computing one fixed set internally, so each endpoint can
+   scope it correctly.
+2. **Found while re-testing the fix with a real EasyPost recipient name
+   ("Kathy De Peri")**: `matchOrderForRecipient`'s original last-name
+   extraction took the *last single whitespace-separated token* of the
+   plain "First Middle Last" label name — correct for "Mark Giancola"
+   (→ "Giancola") but wrong for a compound surname ("Kathy De Peri" →
+   "Peri", not "De Peri"), silently missing the match even with the
+   candidate-scope bug fixed. There's no delimiter in a plain label name
+   marking where a multi-word surname starts, so fixed by flipping the
+   comparison direction: check whether the label name *ends with* each
+   candidate's own already-correctly-parsed surname (word-boundary aware)
+   instead of trying to extract a fixed-length surname from the label
+   name upfront. Two new regression tests in `shipmentAutoLink.test.ts`
+   (compound surname matches; an ambiguous single-word-vs-compound
+   collision at the same address correctly refuses to guess rather than
+   picking one) — 75 tests total now.
+
+Verified against local D1 with a real EasyPost shipment (temporarily
+pointed an existing blank-shipped test order at "Kathy De Peri"'s real
+address): `POST /refresh-tracking` correctly found and filled in the
+blank shipment (`updatedCount: 1`, real tracking number/carrier applied,
+same row updated not duplicated), confirmed live in the browser (banner
++ "Updated" badge), then reverted the test order to its original values.

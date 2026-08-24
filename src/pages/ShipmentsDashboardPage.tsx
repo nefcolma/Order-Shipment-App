@@ -246,8 +246,12 @@ export default function ShipmentsDashboardPage() {
     setSyncError(null);
     setSyncNotice(null);
     try {
-      const res = await api.post<{ updatedCount: number; checkedTracked: number }>("/shipments-dashboard/refresh-tracking", {});
-      setSyncNotice(`Checked ${res.checkedTracked} tracked shipment(s) — ${res.updatedCount} updated.`);
+      const res = await api.post<{ updatedCount: number; checkedTracked: number; checkedRecent: number; listError?: string }>(
+        "/shipments-dashboard/refresh-tracking",
+        {},
+      );
+      setSyncNotice(`Checked ${res.checkedTracked} tracked shipment(s) + ${res.checkedRecent} recent EasyPost label(s) — ${res.updatedCount} updated.`);
+      if (res.listError) setSyncError(`Resynced known shipments, but couldn't search for a label match: ${res.listError}`);
       load();
     } catch (err) {
       setSyncError(err instanceof ApiError ? err.message : "Could not refresh tracking with EasyPost.");

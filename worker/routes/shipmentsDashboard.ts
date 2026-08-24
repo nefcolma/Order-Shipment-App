@@ -262,23 +262,46 @@ async function resyncTrackedShipments(db: ReturnType<typeof getDb>, apiKey: stri
   return { checked: inFlightShipments.length, updated };
 }
 
+// Orders with no shipment row yet (still in For Shipping) — a match here
+// creates a brand-new shipments row.
+async function getPreShipmentCandidates(db: ReturnType<typeof getDb>): Promise<Order[]> {
+  return db.selectFrom("orders").selectAll().where("order_status", "in", ["ON_HOLD", "READY_TO_SHIP", "BATCHED"]).execute();
+}
+
+// Orders that already have a shipment row but no tracking number yet —
+// e.g. a manual "mark as shipped" placeholder sitting in Shipped/Tracking
+// waiting for a real label. A match here fills that row in rather than
+// creating a new one (see linkOrderToTracker). Missing this group was the
+// real bug behind "Refresh tracking" reporting "Checked 0" on a Shipped
+// tab that visibly had a trackerless row — resyncTrackedShipments only
+// ever looks at shipments that already have a tracker, and the old
+// searchForNewLabels only ever looked at pre-shipment orders, so a blank
+// Shipped row fell through both.
+async function getBlankShippedCandidates(db: ReturnType<typeof getDb>): Promise<Order[]> {
+  return db
+    .selectFrom("orders")
+    .innerJoin("shipments", "shipments.order_id", "orders.id")
+    .selectAll("orders")
+    .where("shipments.tracking_number", "is", null)
+    .execute();
+}
+
 /**
- * Part 2 of the manual sync: actively lists recently-purchased EasyPost
- * shipments and attempts the same recipient match the webhook's auto-link
- * path uses, for labels bought outside this app whose webhook event
- * hasn't arrived yet. Only relevant where unlinked For Shipping orders are
- * actually in view (For Shipping/Tracking's "Sync now"), not Shipped's
- * narrower "Refresh tracking".
+ * Actively lists recently-purchased EasyPost shipments and attempts the
+ * same recipient match the webhook's auto-link path uses, for labels
+ * bought outside this app whose webhook event hasn't arrived yet. Takes
+ * its candidate order list from the caller so each button can scope it
+ * appropriately: "Sync now" passes both pre-shipment and blank-shipped
+ * orders, "Refresh tracking" passes only the blank-shipped ones already
+ * visible on the Shipped tab it lives on.
  */
 async function searchForNewLabels(
   db: ReturnType<typeof getDb>,
   apiKey: string,
   userId: string,
+  candidates: Order[],
 ): Promise<{ checked: number; newCount: number; updatedCount: number; listError?: string }> {
-  const [candidates, knownTrackers] = await Promise.all([
-    db.selectFrom("orders").selectAll().where("order_status", "in", ["ON_HOLD", "READY_TO_SHIP", "BATCHED"]).execute(),
-    db.selectFrom("shipments").select("provider_tracker_id").where("provider_tracker_id", "is not", null).execute(),
-  ]);
+  const knownTrackers = await db.selectFrom("shipments").select("provider_tracker_id").where("provider_tracker_id", "is not", null).execute();
   const knownTrackerIds = new Set(knownTrackers.map((r) => r.provider_tracker_id));
 
   let newCount = 0;
@@ -319,13 +342,14 @@ async function searchForNewLabels(
 // webhook (worker/routes/webhooksEasypost.ts) and the periodic
 // reconciliation Cron (worker/jobs/easypostReconciliation.ts), for staff
 // who don't want to wait. Runs both halves: resyncs tracked shipments'
-// status and actively searches for labels bought outside this app. Shown
-// on For Shipping/Tracking; Shipped gets the narrower /refresh-tracking
-// below instead, since only these two tabs have anything for part 2 to
-// find. Records a shared "manual_easypost_sync" job_runs entry (reusing
-// the same freshness-tracking helper the Cron jobs use) with checked
-// counts in the detail, so "did this actually run" has a real, persistent
-// answer even when nothing changed — not just a toast that can be missed.
+// status, and actively searches for labels bought outside this app
+// against every order that could still use one — both pre-shipment (For
+// Shipping) and blank-shipped (a manual placeholder in Shipped/Tracking
+// still missing its tracking number). Records a shared
+// "manual_easypost_sync" job_runs entry (reusing the same
+// freshness-tracking helper the Cron jobs use) with checked counts in the
+// detail, so "did this actually run" has a real, persistent answer even
+// when nothing changed — not just a toast that can be missed.
 shipmentsDashboardRoutes.post("/sync-now", async (c) => {
   if (!c.env.EASYPOST_API_KEY) {
     return c.json({ error: "EASYPOST_NOT_CONFIGURED" }, 503);
@@ -334,8 +358,14 @@ shipmentsDashboardRoutes.post("/sync-now", async (c) => {
   const apiKey = c.env.EASYPOST_API_KEY;
   const user = c.get("user");
 
-  const tracked = await resyncTrackedShipments(db, apiKey);
-  const search = await searchForNewLabels(db, apiKey, user.id);
+  const [tracked, preShipment, blankShipped] = await Promise.all([
+    resyncTrackedShipments(db, apiKey),
+    getPreShipmentCandidates(db),
+    getBlankShippedCandidates(db),
+  ]);
+  const candidateById = new Map<string, Order>();
+  for (const o of [...preShipment, ...blankShipped]) candidateById.set(o.id, o);
+  const search = await searchForNewLabels(db, apiKey, user.id, Array.from(candidateById.values()));
 
   await upsertJobRun(db, "manual_easypost_sync", {
     status: search.listError ? "ERROR" : "SUCCESS",
@@ -353,24 +383,38 @@ shipmentsDashboardRoutes.post("/sync-now", async (c) => {
   });
 });
 
-// Narrower manual action for the Shipped tab specifically: only re-checks
-// the status of shipments already shown there (part 1 above) — no active
-// search, since Shipped only lists orders that already have a shipment
-// and so has nothing new for part 2 to discover. Shares the same
-// "manual_easypost_sync" freshness record as /sync-now.
+// Narrower manual action for the Shipped tab: re-checks the status of
+// shipments already tracked there (part 1), AND actively searches for a
+// label match for any row still missing a tracking number (a manual
+// "mark as shipped" placeholder) — scoped to blank-shipped candidates
+// only, since that's the entire universe of "still needs a label" rows
+// visible on this tab (pre-shipment For Shipping orders aren't shown here
+// and so aren't included). Shares the same "manual_easypost_sync"
+// freshness record as /sync-now.
 shipmentsDashboardRoutes.post("/refresh-tracking", async (c) => {
   if (!c.env.EASYPOST_API_KEY) {
     return c.json({ error: "EASYPOST_NOT_CONFIGURED" }, 503);
   }
   const db = getDb(c.env.DB);
-  const tracked = await resyncTrackedShipments(db, c.env.EASYPOST_API_KEY);
+  const apiKey = c.env.EASYPOST_API_KEY;
+  const user = c.get("user");
+
+  const [tracked, blankShipped] = await Promise.all([resyncTrackedShipments(db, apiKey), getBlankShippedCandidates(db)]);
+  const search = await searchForNewLabels(db, apiKey, user.id, blankShipped);
 
   await upsertJobRun(db, "manual_easypost_sync", {
-    status: "SUCCESS",
-    detail: `Checked ${tracked.checked} tracked shipment(s) — ${tracked.updated} updated.`,
+    status: search.listError ? "ERROR" : "SUCCESS",
+    error: search.listError,
+    detail: `Checked ${tracked.checked} tracked shipment(s) + ${search.checked} recent EasyPost label(s) — ${tracked.updated + search.updatedCount} updated.`,
   });
 
-  return c.json({ ok: true, updatedCount: tracked.updated, checkedTracked: tracked.checked });
+  return c.json({
+    ok: true,
+    updatedCount: tracked.updated + search.updatedCount,
+    checkedTracked: tracked.checked,
+    checkedRecent: search.checked,
+    listError: search.listError,
+  });
 });
 
 // Backs the persistent "Last synced" indicator — durable across page

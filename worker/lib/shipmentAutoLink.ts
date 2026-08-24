@@ -8,13 +8,20 @@ import { recordAudit } from "./audit";
 import type { EasyPostAddress, EasyPostTracker } from "./easypost";
 
 // EasyPost's to_address.name is a plain "First [Middle] Last" shipping-label
-// name (not the CET's "Last, First Middle" convention that extractLastName
-// otherwise parses), so the last name is just its last whitespace-separated
-// token — the same fallback extractLastName itself uses when neither the
-// beneficiary field nor a comma-formatted purchaser name is available.
-function lastNameFromLabelName(name: string): string {
-  const parts = name.trim().split(/\s+/);
-  return (parts[parts.length - 1] ?? "").toUpperCase();
+// name with no delimiter marking where the last name starts (unlike the
+// CET's "Last, First Middle" convention extractLastName parses), so a
+// fixed number of trailing words can't be assumed — a compound surname
+// ("Kathy De Peri") needs 2 trailing words, a single one needs 1. Checked
+// against each candidate's own (already-known, correctly multi-word-aware)
+// last name instead: does the label name end with that exact surname on a
+// word boundary. A real bug found via live testing — the original
+// single-trailing-token heuristic matched "Mark Giancola" fine but missed
+// "Kathy De Peri" entirely (extracted "Peri", not "De Peri").
+function nameEndsWithSurname(fullName: string, surname: string): boolean {
+  const normalizedFull = fullName.trim().toUpperCase();
+  const normalizedSurname = surname.trim().toUpperCase();
+  if (!normalizedSurname) return false;
+  return normalizedFull === normalizedSurname || normalizedFull.endsWith(` ${normalizedSurname}`);
 }
 
 type MatchableOrder = Pick<
@@ -38,7 +45,6 @@ type MatchableOrder = Pick<
 export function matchOrderForRecipient<T extends MatchableOrder>(candidates: T[], recipient: EasyPostAddress): T | null {
   if (!recipient.name || !recipient.street1 || !recipient.city || !recipient.state || !recipient.zip) return null;
 
-  const recipientLastName = lastNameFromLabelName(recipient.name);
   const recipientAddressKey = normalizeAddress({
     primary_street_address: recipient.street1,
     city: recipient.city,
@@ -47,7 +53,7 @@ export function matchOrderForRecipient<T extends MatchableOrder>(candidates: T[]
   });
 
   const matches = candidates.filter(
-    (order) => extractLastName(order) === recipientLastName && normalizeAddress(order) === recipientAddressKey,
+    (order) => normalizeAddress(order) === recipientAddressKey && nameEndsWithSurname(recipient.name!, extractLastName(order)),
   );
 
   return matches.length === 1 ? matches[0]! : null;
