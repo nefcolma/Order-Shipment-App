@@ -24,6 +24,73 @@ interface CommonOrderFields {
   zip: string | null;
   primary_phone_raw: string | null;
   special_comments: string | null;
+  category: "SMART" | "LEGACY" | null;
+}
+
+// Group filter: "General" means orders imported before category tracking
+// existed (orders.category IS NULL) — see CLAUDE.md's Milestone 4.5 note on
+// why category can't be inferred after the fact. Status filter is
+// deliberately limited to exactly the 3 values the user asked for (not the
+// full normalized-status enum, which also includes IN_TRANSIT,
+// OUT_FOR_DELIVERY, RETURN_TO_SENDER, DELIVERY_EXCEPTION, CANCELED).
+type GroupFilter = "ALL" | "SMART" | "LEGACY" | "GENERAL";
+type StatusFilter = "ALL" | "PRE_TRANSIT" | "DELIVERED" | "UNKNOWN";
+
+function matchesGroupFilter(category: "SMART" | "LEGACY" | null | undefined, filter: GroupFilter): boolean {
+  if (filter === "ALL") return true;
+  if (filter === "GENERAL") return category == null;
+  return category === filter;
+}
+
+function matchesStatusFilter(status: string | null | undefined, filter: StatusFilter): boolean {
+  return filter === "ALL" || status === filter;
+}
+
+function GroupStatusFilters({
+  groupFilter,
+  onGroupFilterChange,
+  statusFilter,
+  onStatusFilterChange,
+  showStatusFilter,
+}: {
+  groupFilter: GroupFilter;
+  onGroupFilterChange: (v: GroupFilter) => void;
+  statusFilter: StatusFilter;
+  onStatusFilterChange: (v: StatusFilter) => void;
+  showStatusFilter: boolean;
+}) {
+  return (
+    <div className="row" style={{ gap: "1rem", alignItems: "center" }}>
+      <label className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
+        <span className="ui-label">Group</span>
+        <select
+          value={groupFilter}
+          onChange={(e) => onGroupFilterChange(e.target.value as GroupFilter)}
+          style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+        >
+          <option value="ALL">All</option>
+          <option value="SMART">Smart</option>
+          <option value="LEGACY">Legacy</option>
+          <option value="GENERAL">General</option>
+        </select>
+      </label>
+      {showStatusFilter && (
+        <label className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
+          <span className="ui-label">Status</span>
+          <select
+            value={statusFilter}
+            onChange={(e) => onStatusFilterChange(e.target.value as StatusFilter)}
+            style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+          >
+            <option value="ALL">All</option>
+            <option value="PRE_TRANSIT">Pre Transit</option>
+            <option value="DELIVERED">Delivered</option>
+            <option value="UNKNOWN">Unknown</option>
+          </select>
+        </label>
+      )}
+    </div>
+  );
 }
 
 interface ForShippingRow extends CommonOrderFields {
@@ -63,6 +130,7 @@ interface ShippedRow extends CommonOrderFields {
 interface TrackingRow {
   shipmentId: string;
   orderNumber: string;
+  category: "SMART" | "LEGACY" | null;
   trackingReference: string | null;
   status: string;
   sync_flag: SyncFlag;
@@ -102,6 +170,15 @@ export default function ShipmentsDashboardPage() {
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [lastSyncAt, setLastSyncAt] = useState<string | null>(null);
   const [lastSyncDetail, setLastSyncDetail] = useState<string | null>(null);
+  const [groupFilter, setGroupFilter] = useState<GroupFilter>("ALL");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
+
+  const filteredForShipping = forShipping?.filter((r) => matchesGroupFilter(r.category, groupFilter)) ?? null;
+  const filteredShipped =
+    shipped?.filter((r) => matchesGroupFilter(r.category, groupFilter) && matchesStatusFilter(r.normalized_status, statusFilter)) ?? null;
+  const filteredTracking =
+    tracking?.filter((r) => matchesGroupFilter(r.category, groupFilter) && matchesStatusFilter(r.status, statusFilter)) ?? null;
+  const filteredRemovedCancelled = removedCancelled?.filter((r) => matchesGroupFilter(r.category, groupFilter)) ?? null;
 
   function setActiveTab(tab: TabKey) {
     setParams((prev) => {
@@ -190,7 +267,7 @@ export default function ShipmentsDashboardPage() {
   // this app enforces — so select-all only ever picks up shippable rows.
   function toggleSelectAll() {
     setSelectedIds((prev) => {
-      const shippable = (forShipping ?? []).filter((r) => r.order_status !== "ON_HOLD");
+      const shippable = (filteredForShipping ?? []).filter((r) => r.order_status !== "ON_HOLD");
       if (shippable.length === 0) return prev;
       const allSelected = shippable.every((r) => prev.has(r.id));
       return allSelected ? new Set() : new Set(shippable.map((r) => r.id));
@@ -314,6 +391,14 @@ export default function ShipmentsDashboardPage() {
         </div>
       </div>
 
+      <GroupStatusFilters
+        groupFilter={groupFilter}
+        onGroupFilterChange={setGroupFilter}
+        statusFilter={statusFilter}
+        onStatusFilterChange={setStatusFilter}
+        showStatusFilter={activeTab === "shipped" || activeTab === "tracking"}
+      />
+
       {SYNC_TABS.includes(activeTab) && syncError && <div className="banner banner-error">{syncError}</div>}
       {SYNC_TABS.includes(activeTab) && syncNotice && <div className="banner banner-success">{syncNotice}</div>}
       {activeTab === "shipped" && generateError && <div className="banner banner-error">{generateError}</div>}
@@ -330,7 +415,7 @@ export default function ShipmentsDashboardPage() {
           <div className="sheet-body">
             {activeTab === "for-shipping" && (
               <ForShippingTable
-                rows={forShipping}
+                rows={filteredForShipping}
                 selectedIds={selectedIds}
                 onToggle={toggleSelected}
                 onToggleAll={toggleSelectAll}
@@ -340,9 +425,9 @@ export default function ShipmentsDashboardPage() {
                 onStatusChanged={load}
               />
             )}
-            {activeTab === "shipped" && <ShippedTable rows={shipped} onChanged={load} />}
-            {activeTab === "tracking" && <TrackingTable rows={tracking} onChanged={load} />}
-            {activeTab === "removed-cancelled" && <RemovedCancelledTable rows={removedCancelled} />}
+            {activeTab === "shipped" && <ShippedTable rows={filteredShipped} onChanged={load} />}
+            {activeTab === "tracking" && <TrackingTable rows={filteredTracking} onChanged={load} />}
+            {activeTab === "removed-cancelled" && <RemovedCancelledTable rows={filteredRemovedCancelled} />}
           </div>
           <div className="sheet-tabs">
             {TABS.map((tab) => (

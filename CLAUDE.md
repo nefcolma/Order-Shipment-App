@@ -1376,3 +1376,64 @@ buttons) — only tab navigation; confirmed the smart-access session cookie
 does not authenticate against either the staff or customer realms and
 vice versa. Migration applied to production D1, secret set via
 `wrangler secret put`, deployed.
+
+## Smart Access gets a real sidebar; Group/Status filters on Shipments Dashboard; standing cross-realm parity rule (2026-08-24)
+
+Same-day follow-up, three parts.
+
+- **Smart Access sidebar**: `SmartAccessLayout.tsx`'s top-nav header is
+  gone, replaced with the exact same `.app-shell`/`.sidebar`/
+  `.sidebar-nav`/`.sidebar-link`/`.sidebar-footer`/`.main-content` markup
+  the staff `Layout.tsx` uses, per explicit instruction that it should
+  look identical to the admin panel rather than showing nav as a header.
+  Only two links (Home, Shipments Dashboard — the only two pages this
+  realm has); the footer shows "Smart Access · View only" instead of a
+  user name/email, since there's no individual identity here.
+- **New standing rule, going forward**: any change made to the staff
+  **Home** or **Shipments Dashboard** pages must be mirrored to both the
+  worker experience and Smart Access — *except* changes to sections
+  neither of those has (Report History, Smart Charges, CET Uploads,
+  Anomalies, Hold Rules, Users, Audit Log, Account Settings — all
+  ADMIN/staff-only, nothing to mirror). In practice this is already
+  structural for "worker" specifically: OPERATIONS and ADMIN render the
+  exact same `HomePage.tsx`/`ShipmentsDashboardPage.tsx` components (RBAC
+  only hides the Admin nav section), so a change there is automatically
+  live for workers. **Smart Access is the one realm that needs a manual
+  mirror every time**, since `src/pages/smart-access/` is a separate,
+  intentionally-duplicated-for-read-only set of components. Any future
+  edit to Home/Shipments Dashboard should apply the equivalent change to
+  the Smart Access versions in the same turn, not as a follow-up.
+- **Group and Status filters**, added to both the staff/worker Shipments
+  Dashboard and its Smart Access mirror in this same pass (first
+  application of the rule above): a **Group** filter (All/Smart/Legacy/
+  General — General meaning `orders.category IS NULL`, i.e. orders
+  imported before category tracking existed, per the Milestone 4.5 note
+  above) shown on all 4 tabs, and a **Status** filter (All/Pre Transit/
+  Delivered/Unknown — deliberately just these 3 values, not the full
+  normalized-status enum, which also has IN_TRANSIT/OUT_FOR_DELIVERY/
+  RETURN_TO_SENDER/DELIVERY_EXCEPTION/CANCELED) shown only on Shipped and
+  Tracking, the two tabs with a real shipment-status column — showing it
+  on For Shipping (no shipment yet) or Removed/Cancelled (CANCELED/
+  RETURN_TO_SENDER, neither of which is one of the 3 listed values) would
+  just always show zero rows once a value was picked. Filtering happens
+  entirely client-side against the already-loaded tab data (small
+  datasets, no new backend query needed) — except the Tracking tab, whose
+  payload never selected `orders.category` before now (`buildTrackingPayload`
+  in `worker/routes/shipmentsDashboard.ts` gained that one column so the
+  Group filter works there too; this single shared function feeds both
+  the staff route and Smart Access, so the fix applies to both at once).
+  For Shipping's existing "select all" / "Ship Today's Orders" flow now
+  operates on the *filtered* row set, not the full unfiltered one, so
+  checking "select all" while a Group filter is active never silently
+  selects a hidden row.
+
+Verified locally: registered a temporary OPERATIONS test account to
+confirm the shared staff/worker page renders the new filters identically
+to Smart Access's copy (same dropdowns, same options); on Smart Access,
+confirmed the Group filter narrows Shipped from 7 rows to 1 when set to
+Legacy, the Status filter narrows to the single DELIVERED row when set to
+Delivered, and switching to the Tracking tab keeps both filters applied
+and still returns the correct filtered row — confirming the new
+`orders.category` column reached that payload correctly. Confirmed the
+Status control is hidden on For Shipping (Group-only) and present on
+Shipped/Tracking. `npx tsc --noEmit` and `npm run build` both clean.

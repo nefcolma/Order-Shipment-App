@@ -188,6 +188,7 @@ export async function buildTrackingPayload(db: Kysely<Database>) {
     .select([
       "shipments.id as shipmentId",
       "orders.contract_number as orderNumber",
+      "orders.category",
       "shipments.tracking_number as trackingReference",
       "shipments.normalized_status as status",
       "shipments.sync_flag",

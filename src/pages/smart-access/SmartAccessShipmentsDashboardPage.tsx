@@ -22,6 +22,73 @@ interface CommonOrderFields {
   zip: string | null;
   primary_phone_raw: string | null;
   special_comments: string | null;
+  category: "SMART" | "LEGACY" | null;
+}
+
+// Same two filters as the staff Shipments Dashboard (src/pages/
+// ShipmentsDashboardPage.tsx) — kept in sync per the standing rule that
+// Home/Shipments Dashboard changes apply across staff, worker, and Smart
+// Access alike. "General" means orders.category IS NULL (imported before
+// category tracking existed); the status list is deliberately just these 3
+// values, not the full normalized-status enum.
+type GroupFilter = "ALL" | "SMART" | "LEGACY" | "GENERAL";
+type StatusFilter = "ALL" | "PRE_TRANSIT" | "DELIVERED" | "UNKNOWN";
+
+function matchesGroupFilter(category: "SMART" | "LEGACY" | null | undefined, filter: GroupFilter): boolean {
+  if (filter === "ALL") return true;
+  if (filter === "GENERAL") return category == null;
+  return category === filter;
+}
+
+function matchesStatusFilter(status: string | null | undefined, filter: StatusFilter): boolean {
+  return filter === "ALL" || status === filter;
+}
+
+function GroupStatusFilters({
+  groupFilter,
+  onGroupFilterChange,
+  statusFilter,
+  onStatusFilterChange,
+  showStatusFilter,
+}: {
+  groupFilter: GroupFilter;
+  onGroupFilterChange: (v: GroupFilter) => void;
+  statusFilter: StatusFilter;
+  onStatusFilterChange: (v: StatusFilter) => void;
+  showStatusFilter: boolean;
+}) {
+  return (
+    <div className="row" style={{ gap: "1rem", alignItems: "center" }}>
+      <label className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
+        <span className="ui-label">Group</span>
+        <select
+          value={groupFilter}
+          onChange={(e) => onGroupFilterChange(e.target.value as GroupFilter)}
+          style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+        >
+          <option value="ALL">All</option>
+          <option value="SMART">Smart</option>
+          <option value="LEGACY">Legacy</option>
+          <option value="GENERAL">General</option>
+        </select>
+      </label>
+      {showStatusFilter && (
+        <label className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
+          <span className="ui-label">Status</span>
+          <select
+            value={statusFilter}
+            onChange={(e) => onStatusFilterChange(e.target.value as StatusFilter)}
+            style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+          >
+            <option value="ALL">All</option>
+            <option value="PRE_TRANSIT">Pre Transit</option>
+            <option value="DELIVERED">Delivered</option>
+            <option value="UNKNOWN">Unknown</option>
+          </select>
+        </label>
+      )}
+    </div>
+  );
 }
 
 interface ForShippingRow extends CommonOrderFields {
@@ -49,6 +116,7 @@ interface ShippedRow extends CommonOrderFields {
 
 interface TrackingRow {
   orderNumber: string;
+  category: "SMART" | "LEGACY" | null;
   trackingReference: string | null;
   status: string;
 }
@@ -99,6 +167,15 @@ export default function SmartAccessShipmentsDashboardPage() {
   const [tracking, setTracking] = useState<TrackingRow[] | null>(null);
   const [removedCancelled, setRemovedCancelled] = useState<RemovedCancelledRow[] | null>(null);
   const [error, setError] = useState(false);
+  const [groupFilter, setGroupFilter] = useState<GroupFilter>("ALL");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
+
+  const filteredForShipping = forShipping?.filter((r) => matchesGroupFilter(r.category, groupFilter)) ?? null;
+  const filteredShipped =
+    shipped?.filter((r) => matchesGroupFilter(r.category, groupFilter) && matchesStatusFilter(r.normalized_status, statusFilter)) ?? null;
+  const filteredTracking =
+    tracking?.filter((r) => matchesGroupFilter(r.category, groupFilter) && matchesStatusFilter(r.status, statusFilter)) ?? null;
+  const filteredRemovedCancelled = removedCancelled?.filter((r) => matchesGroupFilter(r.category, groupFilter)) ?? null;
 
   function setActiveTab(tab: TabKey) {
     setParams((prev) => {
@@ -142,15 +219,23 @@ export default function SmartAccessShipmentsDashboardPage() {
         </div>
       </div>
 
+      <GroupStatusFilters
+        groupFilter={groupFilter}
+        onGroupFilterChange={setGroupFilter}
+        statusFilter={statusFilter}
+        onStatusFilterChange={setStatusFilter}
+        showStatusFilter={activeTab === "shipped" || activeTab === "tracking"}
+      />
+
       {error && <div className="error-state">Couldn't load the dashboard.</div>}
 
       {!error && (
         <div className="sheet">
           <div className="sheet-body">
-            {activeTab === "for-shipping" && <ForShippingTable rows={forShipping} />}
-            {activeTab === "shipped" && <ShippedTable rows={shipped} />}
-            {activeTab === "tracking" && <TrackingTable rows={tracking} />}
-            {activeTab === "removed-cancelled" && <RemovedCancelledTable rows={removedCancelled} />}
+            {activeTab === "for-shipping" && <ForShippingTable rows={filteredForShipping} />}
+            {activeTab === "shipped" && <ShippedTable rows={filteredShipped} />}
+            {activeTab === "tracking" && <TrackingTable rows={filteredTracking} />}
+            {activeTab === "removed-cancelled" && <RemovedCancelledTable rows={filteredRemovedCancelled} />}
           </div>
           <div className="sheet-tabs">
             {TABS.map((tab) => (
