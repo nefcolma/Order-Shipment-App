@@ -7,7 +7,7 @@ import { upsertJobRun } from "../lib/jobRuns";
 const JOB_NAME = "easypost_reconciliation";
 const STALE_AFTER_MS = 6 * 60 * 60 * 1000; // 6 hours since last successful sync
 const ANOMALY_AFTER_MS = 24 * 60 * 60 * 1000; // flag as an anomaly after 24h stale
-const TERMINAL_STATUSES = ["DELIVERED", "RETURN_TO_SENDER", "CANCELED"];
+export const TERMINAL_SHIPMENT_STATUSES = ["DELIVERED", "RETURN_TO_SENDER", "CANCELED"];
 
 /**
  * Spec §5.3/§16.2: never lose the order, keep the last known-good status,
@@ -27,7 +27,7 @@ export async function runEasyPostReconciliationJob(db: Kysely<Database>, apiKey:
     const candidates = await db
       .selectFrom("shipments")
       .selectAll()
-      .where("normalized_status", "not in", TERMINAL_STATUSES as never[])
+      .where("normalized_status", "not in", TERMINAL_SHIPMENT_STATUSES as never[])
       .where((eb) => eb.or([eb("last_synced_at", "is", null), eb("last_synced_at", "<", staleThreshold)]))
       .execute();
 

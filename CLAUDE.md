@@ -972,3 +972,80 @@ screenshots rather than guessing:
   filled in rather than duplicated; an existing shipment with a real
   tracking number already set is left untouched. All synthetic test data
   removed afterward.
+
+## Manual "Sync now" button + persistent New/Updated badges (2026-08-24)
+
+Follow-up to the auto-link work above, same day: user asked for a button
+to actively pull fresh EasyPost data for on-screen orders rather than
+waiting on the webhook or the periodic Cron. Confirmed scope via
+`AskUserQuestion` before building (both halves — resync known trackers,
+and actively search for labels bought outside this app — plus persistent,
+dismissible badges rather than a one-off toast), then a follow-up
+exchange nailed down three specifics before implementation:
+
+1. **Badges persist across page loads/staff shifts, not just the one
+   session that clicked Sync** — a small schema addition
+   (`shipments.sync_flag`, migration `0008_shipment_sync_flag.sql`) plus
+   an explicit dismiss click, mirroring the existing Anomalies resolve
+   pattern, rather than a client-only flash that only the clicking user
+   would ever see.
+2. **Explicitly declined** auto-appending the tracking number into the
+   Remarks free-text field — flagged as a real conflict risk with staff's
+   own notes (duplicate text on repeated syncs, clobbering concurrent
+   edits) with no benefit over the Tracking Number column already
+   showing the same value. User agreed to skip it entirely rather than
+   find a workaround.
+3. **"New" means "Sync just auto-linked this order into Shipped for the
+   first time"** (not related to CET import recency) — confirmed by the
+   user's own answer (a).
+
+Implementation:
+
+- **`linkOrderToTracker`** (`worker/lib/shipmentAutoLink.ts`) — the
+  create-or-fill-in + snapshot + audit sequence from the webhook auto-link
+  work above, extracted into one shared function so the webhook path and
+  this new manual path can never drift apart. Sets `sync_flag` itself:
+  `'NEW'` when no shipments row existed for the order yet, `'UPDATED'`
+  when it filled in an existing blank one. `webhooksEasypost.ts`'s
+  `tryAutoLinkUnmatchedTracker` now just finds the match and calls this.
+- **`POST /api/v1/shipments-dashboard/sync-now`**
+  (`worker/routes/shipmentsDashboard.ts`, open to any authenticated
+  staff) does two passes: (1) every shipment with a tracker that isn't
+  already in a terminal status (`TERMINAL_SHIPMENT_STATUSES`, now
+  exported from `worker/jobs/easypostReconciliation.ts` so the Cron job
+  and this manual endpoint share one definition) gets re-fetched via
+  `getTracker` and re-applied via `applyTrackerSnapshot`, flagged
+  `'UPDATED'` only if the status actually changed; (2) fetches EasyPost's
+  most recent 100 purchased shipments via the new
+  `listPurchasedShipments` (`worker/lib/easypost.ts` — the List Shipments
+  response embeds each Shipment's full Tracker object directly, confirmed
+  against the real account, so this needs no per-candidate follow-up
+  call) and runs the same `matchOrderForRecipient` + `linkOrderToTracker`
+  the webhook uses against every order still in For Shipping, skipping
+  any tracker id already known locally. A failed EasyPost list call in
+  pass 2 doesn't undo pass 1's already-applied resyncs — the response
+  still reports what pass 1 accomplished, plus a `listError`.
+- **`POST /api/v1/shipments/:shipmentId/dismiss-sync-flag`**
+  (`worker/routes/shipments.ts`) clears the flag — the only way it ever
+  goes away.
+- **Frontend**: a "Sync now" button in the page header, shown on For
+  Shipping/Shipped/Tracking (not Removed/Cancelled or Smart Charges,
+  where it has nothing to act on); a small dismissible `SyncFlagBadge`
+  pill (green "New" / accent "Updated", with a × that calls the dismiss
+  endpoint and reloads) rendered next to the Order Number in both Shipped
+  and Tracking — the same underlying `shipments.sync_flag`, so a badge
+  dismissed from one tab is correctly gone from the other too.
+
+Verified end-to-end against local D1 with **real EasyPost data**, three
+scenarios in one sync-now call: (a) an order matching a real, previously-
+unlinked EasyPost shipment → correctly flagged `NEW`, shipment row
+created, order flipped to `LABEL_CREATED`; (b) an order with an existing
+blank manual shipment matching a different real shipment → correctly
+flagged `UPDATED`, existing row filled in rather than duplicated; (c) an
+order with an already-tracked shipment whose local status was
+deliberately set stale (`PRE_TRANSIT`) against a real tracker now further
+along → correctly re-synced, flagged `UPDATED`, order status propagated.
+Confirmed live in the browser: both badges render with the right color/
+label, dismissing one via its × removes it immediately and the removal is
+visible from the other tab (Tracking) on next load, confirming persistence
+isn't page-local. All synthetic test data removed afterward.

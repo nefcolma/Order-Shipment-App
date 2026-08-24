@@ -113,6 +113,21 @@ shipmentsRoutes.post("/:shipmentId/resync", async (c) => {
   return c.json(updated);
 });
 
+// Clears a "Sync now" badge (sync_flag) once staff has seen it — persistent
+// until dismissed, per explicit user instruction (not a toast that
+// disappears on its own), so this is the only way it ever goes away.
+shipmentsRoutes.post("/:shipmentId/dismiss-sync-flag", async (c) => {
+  const db = getDb(c.env.DB);
+  const shipmentId = c.req.param("shipmentId");
+  if (!shipmentId) return c.json({ error: "INVALID_INPUT" }, 400);
+
+  const shipment = await db.selectFrom("shipments").select("id").where("id", "=", shipmentId).executeTakeFirst();
+  if (!shipment) return c.json({ error: "NOT_FOUND" }, 404);
+
+  await db.updateTable("shipments").set({ sync_flag: null }).where("id", "=", shipmentId).execute();
+  return c.json({ ok: true });
+});
+
 /**
  * Fills in a tracking number for a shipment that doesn't have one yet
  * (e.g. one created via the bulk "mark as shipped" flow in

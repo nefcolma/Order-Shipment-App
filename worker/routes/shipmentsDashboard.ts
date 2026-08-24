@@ -2,6 +2,11 @@ import { Hono } from "hono";
 import { getDb } from "../db/client";
 import { currentCentralDateKey } from "../lib/centralTime";
 import { groupOrdersForShipping } from "../lib/shipmentGrouping";
+import { matchOrderForRecipient, linkOrderToTracker } from "../lib/shipmentAutoLink";
+import { getTracker, listPurchasedShipments, EasyPostError } from "../lib/easypost";
+import { normalizeEasyPostStatus } from "../lib/shipmentStatus";
+import { applyTrackerSnapshot } from "../lib/shipmentSync";
+import { TERMINAL_SHIPMENT_STATUSES } from "../jobs/easypostReconciliation";
 import { requireAuth, type AppEnv } from "../middleware/auth";
 import type { Order, OrderCategory } from "../db/types";
 
@@ -126,6 +131,7 @@ shipmentsDashboardRoutes.get("/shipped", async (c) => {
       "shipments.carrier",
       "shipments.tracking_number",
       "shipments.normalized_status",
+      "shipments.sync_flag",
       ...COMMON_ORDER_COLUMNS,
     ])
     // Return-to-sender shipments move to Removed/Cancelled instead — "deben
@@ -174,7 +180,13 @@ shipmentsDashboardRoutes.get("/tracking", async (c) => {
   const rows = await db
     .selectFrom("shipments")
     .innerJoin("orders", "orders.id", "shipments.order_id")
-    .select(["orders.contract_number as orderNumber", "shipments.tracking_number as trackingReference", "shipments.normalized_status as status"])
+    .select([
+      "shipments.id as shipmentId",
+      "orders.contract_number as orderNumber",
+      "shipments.tracking_number as trackingReference",
+      "shipments.normalized_status as status",
+      "shipments.sync_flag",
+    ])
     .where("shipments.normalized_status", "!=", "RETURN_TO_SENDER")
     .orderBy("shipments.last_synced_at", "desc")
     .limit(LIST_LIMIT)
@@ -213,4 +225,86 @@ shipmentsDashboardRoutes.get("/removed-cancelled", async (c) => {
       ...withShippingCountdown(o.eligible_ship_at, todayDateKey),
     })),
   );
+});
+
+/**
+ * Manual "Sync now" — an on-demand pull complementing the real-time
+ * webhook (worker/routes/webhooksEasypost.ts) and the periodic
+ * reconciliation Cron (worker/jobs/easypostReconciliation.ts), for staff
+ * who don't want to wait: (1) resyncs every in-flight shipment's status
+ * directly (ignores the Cron's staleness threshold — a manual click means
+ * "check right now"), and (2) actively lists recently-purchased EasyPost
+ * shipments and attempts the same recipient match the webhook's auto-link
+ * path uses, for labels bought outside this app whose webhook event
+ * hasn't arrived yet. Every shipment this sync actually changes gets a
+ * persistent `sync_flag` ('NEW' for a first-time auto-link, 'UPDATED' for
+ * a status/tracking-number change on an already-known one) so staff can
+ * see what changed without having been the one watching the click happen.
+ */
+shipmentsDashboardRoutes.post("/sync-now", async (c) => {
+  if (!c.env.EASYPOST_API_KEY) {
+    return c.json({ error: "EASYPOST_NOT_CONFIGURED" }, 503);
+  }
+  const db = getDb(c.env.DB);
+  const apiKey = c.env.EASYPOST_API_KEY;
+  const user = c.get("user");
+
+  let updatedCount = 0;
+  let newCount = 0;
+
+  const inFlightShipments = await db
+    .selectFrom("shipments")
+    .selectAll()
+    .where("provider_tracker_id", "is not", null)
+    .where("normalized_status", "not in", TERMINAL_SHIPMENT_STATUSES as never[])
+    .execute();
+
+  for (const shipment of inFlightShipments) {
+    try {
+      const tracker = await getTracker(apiKey, shipment.provider_tracker_id!);
+      const beforeStatus = shipment.normalized_status;
+      const { updated } = await applyTrackerSnapshot(db, shipment, tracker);
+      if (updated && normalizeEasyPostStatus(tracker.status) !== beforeStatus) {
+        await db.updateTable("shipments").set({ sync_flag: "UPDATED" }).where("id", "=", shipment.id).execute();
+        updatedCount++;
+      }
+    } catch {
+      continue; // one bad tracker shouldn't abort the rest of the sync
+    }
+  }
+
+  const [candidates, knownTrackers] = await Promise.all([
+    db.selectFrom("orders").selectAll().where("order_status", "in", ["ON_HOLD", "READY_TO_SHIP", "BATCHED"]).execute(),
+    db.selectFrom("shipments").select("provider_tracker_id").where("provider_tracker_id", "is not", null).execute(),
+  ]);
+  const knownTrackerIds = new Set(knownTrackers.map((r) => r.provider_tracker_id));
+
+  try {
+    const { shipments: recentShipments } = await listPurchasedShipments(apiKey, 100);
+    for (const epShipment of recentShipments) {
+      const tracker = epShipment.tracker;
+      if (!tracker || knownTrackerIds.has(tracker.id) || !epShipment.to_address) continue;
+
+      const matchedOrder = matchOrderForRecipient(candidates, epShipment.to_address);
+      if (!matchedOrder) continue;
+
+      const linked = await linkOrderToTracker(
+        db,
+        matchedOrder,
+        tracker,
+        { eventId: null, eventType: "manual_sync", eventTime: new Date().toISOString() },
+        { userId: user.id, reason: "Found via manual 'Sync now' — matched by recipient name + delivery address." },
+      );
+      if (linked) {
+        knownTrackerIds.add(tracker.id);
+        if (linked.wasNew) newCount++;
+        else updatedCount++;
+      }
+    }
+  } catch (err) {
+    const message = err instanceof EasyPostError ? JSON.stringify(err.body) : "Could not reach EasyPost.";
+    return c.json({ ok: true, newCount, updatedCount, listError: message });
+  }
+
+  return c.json({ ok: true, newCount, updatedCount });
 });

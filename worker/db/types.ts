@@ -251,6 +251,7 @@ export interface ShipmentsTable {
   provider_detail: string | null;
   sync_stale: Generated<Bool>;
   last_synced_at: string | null;
+  sync_flag: "NEW" | "UPDATED" | null;
   created_at: Generated<ISODate>;
   updated_at: Generated<ISODate>;
 }

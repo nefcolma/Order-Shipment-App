@@ -1,7 +1,11 @@
-import type { Order } from "../db/types";
+import type { Kysely } from "kysely";
+import type { Database, Order } from "../db/types";
 import { extractLastName } from "./nameParsing";
 import { normalizeAddress } from "./shipmentGrouping";
-import type { EasyPostAddress } from "./easypost";
+import { normalizeEasyPostStatus } from "./shipmentStatus";
+import { applyTrackerSnapshot } from "./shipmentSync";
+import { recordAudit } from "./audit";
+import type { EasyPostAddress, EasyPostTracker } from "./easypost";
 
 // EasyPost's to_address.name is a plain "First [Middle] Last" shipping-label
 // name (not the CET's "Last, First Middle" convention that extractLastName
@@ -47,4 +51,117 @@ export function matchOrderForRecipient<T extends MatchableOrder>(candidates: T[]
   );
 
   return matches.length === 1 ? matches[0]! : null;
+}
+
+export interface AutoLinkEnvelope {
+  eventId: string | null;
+  eventType: string;
+  eventTime: string;
+  previousAttributes?: Record<string, unknown>;
+}
+
+export interface AutoLinkResult {
+  shipmentId: string;
+  wasNew: boolean;
+}
+
+/**
+ * Shared by both the EasyPost webhook's auto-link path and the manual
+ * "Sync now" action's active-search pass — same create-or-fill-in +
+ * snapshot + audit sequence either way, just triggered differently (one
+ * event at a time via webhook, or a batch of candidates via a button
+ * click). `sync_flag` is set here so both paths get the same persistent,
+ * dismissible badge on the affected row: 'NEW' for a shipment that didn't
+ * exist before, 'UPDATED' for filling in a blank one that was already
+ * visible (e.g. from a prior manual "mark as shipped").
+ */
+export async function linkOrderToTracker(
+  db: Kysely<Database>,
+  order: Pick<Order, "id" | "active_shipping_batch_id">,
+  tracker: EasyPostTracker,
+  envelope: AutoLinkEnvelope,
+  auditContext: { userId: string | null; reason: string },
+): Promise<AutoLinkResult | null> {
+  const existingShipment = await db.selectFrom("shipments").selectAll().where("order_id", "=", order.id).executeTakeFirst();
+  // A conflicting real tracking number already present is an unexplained
+  // conflict, not a fill-in — leave it alone for a human to look at.
+  if (existingShipment && existingShipment.tracking_number) return null;
+
+  const nowIso = new Date().toISOString();
+  const shipmentId = existingShipment?.id ?? crypto.randomUUID();
+  const syncFlag = existingShipment ? "UPDATED" : "NEW";
+
+  if (existingShipment) {
+    await db
+      .updateTable("shipments")
+      .set({
+        provider: "EASYPOST",
+        provider_tracker_id: tracker.id,
+        carrier: tracker.carrier,
+        tracking_number: tracker.tracking_code,
+        normalized_status: normalizeEasyPostStatus(tracker.status),
+        provider_status: tracker.status,
+        last_synced_at: nowIso,
+        sync_flag: syncFlag,
+      })
+      .where("id", "=", shipmentId)
+      .execute();
+  } else {
+    await db
+      .insertInto("shipments")
+      .values({
+        id: shipmentId,
+        order_id: order.id,
+        shipping_batch_id: order.active_shipping_batch_id,
+        provider: "EASYPOST",
+        provider_tracker_id: tracker.id,
+        carrier: tracker.carrier,
+        tracking_number: tracker.tracking_code,
+        normalized_status: normalizeEasyPostStatus(tracker.status),
+        provider_status: tracker.status,
+        label_created_at: nowIso,
+        last_synced_at: nowIso,
+        sync_flag: syncFlag,
+      })
+      .execute();
+  }
+
+  const newShipment = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirstOrThrow();
+
+  await db
+    .insertInto("shipment_events")
+    .values({
+      id: crypto.randomUUID(),
+      shipment_id: shipmentId,
+      provider_event_id: envelope.eventId,
+      event_type: envelope.eventType,
+      provider_status: tracker.status,
+      normalized_status: null,
+      event_time: envelope.eventTime,
+      raw_payload: JSON.stringify({ description: envelope.eventType, previous_attributes: envelope.previousAttributes ?? {} }),
+    })
+    .execute();
+
+  await applyTrackerSnapshot(db, newShipment, tracker);
+
+  // A real label existing is ground truth regardless of our own order's
+  // current status (including ON_HOLD) — reflecting that beats silently
+  // leaving the order stuck showing as not-yet-shipped.
+  await db.updateTable("orders").set({ order_status: "LABEL_CREATED", updated_at: nowIso }).where("id", "=", order.id).execute();
+
+  await recordAudit(db, {
+    userId: auditContext.userId,
+    action: "SHIPMENT_AUTO_LINKED_FROM_EASYPOST",
+    entityType: "ORDER",
+    entityId: order.id,
+    newValues: {
+      shipmentId,
+      trackerId: tracker.id,
+      trackingNumber: tracker.tracking_code,
+      carrier: tracker.carrier,
+    },
+    reason: auditContext.reason,
+  });
+
+  return { shipmentId, wasNew: !existingShipment };
 }

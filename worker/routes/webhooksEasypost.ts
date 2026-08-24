@@ -4,9 +4,7 @@ import { getDb } from "../db/client";
 import { validateEasyPostWebhook, type EasyPostWebhookEvent } from "../lib/easypostWebhook";
 import { applyTrackerSnapshot } from "../lib/shipmentSync";
 import { getShipment, type EasyPostTracker } from "../lib/easypost";
-import { normalizeEasyPostStatus } from "../lib/shipmentStatus";
-import { matchOrderForRecipient } from "../lib/shipmentAutoLink";
-import { recordAudit } from "../lib/audit";
+import { matchOrderForRecipient, linkOrderToTracker } from "../lib/shipmentAutoLink";
 import type { Database } from "../db/types";
 import type { AppEnv } from "../middleware/auth";
 
@@ -53,89 +51,15 @@ async function tryAutoLinkUnmatchedTracker(
   const matchedOrder = matchOrderForRecipient(candidates, epShipment.to_address);
   if (!matchedOrder) return null;
 
-  // An order in this set can, rarely, already have a shipments row (e.g.
-  // manually marked shipped before a tracking number was known) — fill
-  // that blank in rather than inserting a second, conflicting row. If it
-  // already has a real tracking number, this is an unexplained conflict,
-  // not a fill-in — leave it alone for a human to look at.
-  const existingShipment = await db.selectFrom("shipments").selectAll().where("order_id", "=", matchedOrder.id).executeTakeFirst();
-  if (existingShipment && existingShipment.tracking_number) return null;
+  const linked = await linkOrderToTracker(
+    db,
+    matchedOrder,
+    tracker,
+    { eventId: event.id, eventType: event.description, eventTime: event.created_at, previousAttributes: event.previous_attributes },
+    { userId: null, reason: "Matched by recipient name + delivery address from an EasyPost label created outside this app." },
+  );
 
-  const nowIso = new Date().toISOString();
-  const shipmentId = existingShipment?.id ?? crypto.randomUUID();
-
-  if (existingShipment) {
-    await db
-      .updateTable("shipments")
-      .set({
-        provider: "EASYPOST",
-        provider_tracker_id: tracker.id,
-        carrier: tracker.carrier,
-        tracking_number: tracker.tracking_code,
-        normalized_status: normalizeEasyPostStatus(tracker.status),
-        provider_status: tracker.status,
-        last_synced_at: nowIso,
-      })
-      .where("id", "=", shipmentId)
-      .execute();
-  } else {
-    await db
-      .insertInto("shipments")
-      .values({
-        id: shipmentId,
-        order_id: matchedOrder.id,
-        shipping_batch_id: matchedOrder.active_shipping_batch_id,
-        provider: "EASYPOST",
-        provider_tracker_id: tracker.id,
-        carrier: tracker.carrier,
-        tracking_number: tracker.tracking_code,
-        normalized_status: normalizeEasyPostStatus(tracker.status),
-        provider_status: tracker.status,
-        label_created_at: nowIso,
-        last_synced_at: nowIso,
-      })
-      .execute();
-  }
-
-  const newShipment = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirstOrThrow();
-
-  await db
-    .insertInto("shipment_events")
-    .values({
-      id: crypto.randomUUID(),
-      shipment_id: shipmentId,
-      provider_event_id: event.id,
-      event_type: event.description,
-      provider_status: tracker.status,
-      normalized_status: null,
-      event_time: event.created_at,
-      raw_payload: JSON.stringify({ description: event.description, previous_attributes: event.previous_attributes }),
-    })
-    .execute();
-
-  await applyTrackerSnapshot(db, newShipment, tracker);
-
-  // A real label existing is ground truth regardless of our own order's
-  // current status (including ON_HOLD) — reflecting that beats silently
-  // leaving the order stuck showing as not-yet-shipped.
-  await db.updateTable("orders").set({ order_status: "LABEL_CREATED", updated_at: nowIso }).where("id", "=", matchedOrder.id).execute();
-
-  await recordAudit(db, {
-    userId: null,
-    action: "SHIPMENT_AUTO_LINKED_FROM_EASYPOST",
-    entityType: "ORDER",
-    entityId: matchedOrder.id,
-    newValues: {
-      shipmentId,
-      trackerId: tracker.id,
-      easypostShipmentId: tracker.shipment_id,
-      trackingNumber: tracker.tracking_code,
-      carrier: tracker.carrier,
-    },
-    reason: "Matched by recipient name + delivery address from an EasyPost label created outside this app.",
-  });
-
-  return matchedOrder.id;
+  return linked ? matchedOrder.id : null;
 }
 
 // No requireAuth: EasyPost calls this directly and can't carry our session

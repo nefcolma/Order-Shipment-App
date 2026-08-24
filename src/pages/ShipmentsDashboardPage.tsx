@@ -43,6 +43,8 @@ interface ForShippingResponse {
   orders: ForShippingRow[];
 }
 
+type SyncFlag = "NEW" | "UPDATED" | null;
+
 interface ShippedRow extends CommonOrderFields {
   orderId: string;
   shipmentId: string;
@@ -54,14 +56,17 @@ interface ShippedRow extends CommonOrderFields {
   normalized_status: string;
   combinedIndividual: "Combined" | "Individual";
   invoice: string | null;
+  sync_flag: SyncFlag;
 }
 
 // Deliberately just 3 fields — "Tracking" is the simplified view; the full
 // detail (address, carrier, remarks, etc.) lives in the Shipped tab.
 interface TrackingRow {
+  shipmentId: string;
   orderNumber: string;
   trackingReference: string | null;
   status: string;
+  sync_flag: SyncFlag;
 }
 
 interface RemovedCancelledRow extends CommonOrderFields {
@@ -93,6 +98,9 @@ export default function ShipmentsDashboardPage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [marking, setMarking] = useState(false);
   const [markError, setMarkError] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
   function setActiveTab(tab: TabKey) {
     setParams((prev) => {
@@ -196,6 +204,32 @@ export default function ShipmentsDashboardPage() {
     }
   }
 
+  const SYNC_TABS: TabKey[] = ["for-shipping", "shipped", "tracking"];
+
+  // Pulls fresh data directly from EasyPost on demand — a manual backstop
+  // for staff who don't want to wait on the webhook or the periodic
+  // reconciliation Cron. Resyncs shipments already being tracked and
+  // actively searches for labels bought outside this app (see
+  // worker/routes/shipmentsDashboard.ts POST /sync-now).
+  async function handleSyncNow() {
+    setSyncing(true);
+    setSyncError(null);
+    setSyncNotice(null);
+    try {
+      const res = await api.post<{ newCount: number; updatedCount: number; listError?: string }>("/shipments-dashboard/sync-now", {});
+      const parts: string[] = [];
+      if (res.newCount > 0) parts.push(`${res.newCount} new`);
+      if (res.updatedCount > 0) parts.push(`${res.updatedCount} updated`);
+      setSyncNotice(parts.length > 0 ? `Sync complete: ${parts.join(", ")}.` : "Sync complete — nothing changed.");
+      if (res.listError) setSyncError(`Resynced known shipments, but couldn't search for new labels: ${res.listError}`);
+      load();
+    } catch (err) {
+      setSyncError(err instanceof ApiError ? err.message : "Could not sync with EasyPost.");
+    } finally {
+      setSyncing(false);
+    }
+  }
+
   return (
     <div className="stack">
       <div className="page-header">
@@ -209,13 +243,22 @@ export default function ShipmentsDashboardPage() {
             </p>
           )}
         </div>
-        {activeTab === "shipped" && (
-          <button type="button" className="btn btn-primary" onClick={handleGenerateAndDownload} disabled={generating}>
-            {generating ? "Generating…" : "Generate & download reports"}
-          </button>
-        )}
+        <div className="row">
+          {SYNC_TABS.includes(activeTab) && (
+            <button type="button" className="btn" onClick={handleSyncNow} disabled={syncing}>
+              {syncing ? "Syncing…" : "Sync now"}
+            </button>
+          )}
+          {activeTab === "shipped" && (
+            <button type="button" className="btn btn-primary" onClick={handleGenerateAndDownload} disabled={generating}>
+              {generating ? "Generating…" : "Generate & download reports"}
+            </button>
+          )}
+        </div>
       </div>
 
+      {SYNC_TABS.includes(activeTab) && syncError && <div className="banner banner-error">{syncError}</div>}
+      {SYNC_TABS.includes(activeTab) && syncNotice && <div className="banner banner-success">{syncNotice}</div>}
       {activeTab === "shipped" && generateError && <div className="banner banner-error">{generateError}</div>}
       {activeTab === "shipped" && generateNotice && <div className="banner banner-success">{generateNotice}</div>}
 
@@ -240,8 +283,8 @@ export default function ShipmentsDashboardPage() {
                 onStatusChanged={load}
               />
             )}
-            {activeTab === "shipped" && <ShippedTable rows={shipped} onTrackingNumberAdded={load} />}
-            {activeTab === "tracking" && <TrackingTable rows={tracking} />}
+            {activeTab === "shipped" && <ShippedTable rows={shipped} onChanged={load} />}
+            {activeTab === "tracking" && <TrackingTable rows={tracking} onChanged={load} />}
             {activeTab === "removed-cancelled" && <RemovedCancelledTable rows={removedCancelled} />}
             {activeTab === "smart-charges" && <SmartChargesTab />}
           </div>
@@ -502,7 +545,53 @@ function ForShippingTable({
   );
 }
 
-function ShippedTable({ rows, onTrackingNumberAdded }: { rows: ShippedRow[] | null; onTrackingNumberAdded: () => void }) {
+// Persistent, dismissible "New"/"Updated" badge left by the manual "Sync
+// now" action — stays until a staff member clicks it away (not a toast
+// that disappears on its own), so anyone looking at the dashboard later,
+// not just whoever clicked Sync, can see what changed.
+function SyncFlagBadge({ shipmentId, flag, onDismissed }: { shipmentId: string; flag: "NEW" | "UPDATED"; onDismissed: () => void }) {
+  const [dismissing, setDismissing] = useState(false);
+
+  async function dismiss() {
+    setDismissing(true);
+    try {
+      await api.post(`/shipments/${shipmentId}/dismiss-sync-flag`, {});
+      onDismissed();
+    } finally {
+      setDismissing(false);
+    }
+  }
+
+  return (
+    <span
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "0.3rem",
+        padding: "0.1rem 0.45rem",
+        borderRadius: "999px",
+        fontSize: "0.7rem",
+        fontWeight: 600,
+        color: "white",
+        background: flag === "NEW" ? "var(--color-success)" : "var(--color-accent)",
+        marginRight: "0.4rem",
+      }}
+    >
+      {flag === "NEW" ? "New" : "Updated"}
+      <button
+        type="button"
+        onClick={dismiss}
+        disabled={dismissing}
+        aria-label="Dismiss"
+        style={{ background: "none", border: "none", color: "white", cursor: "pointer", padding: 0, fontSize: "0.8rem", lineHeight: 1 }}
+      >
+        ×
+      </button>
+    </span>
+  );
+}
+
+function ShippedTable({ rows, onChanged }: { rows: ShippedRow[] | null; onChanged: () => void }) {
   const [editingOrderId, setEditingOrderId] = useState<string | null>(null);
   const [trackingInput, setTrackingInput] = useState("");
   const [carrierInput, setCarrierInput] = useState("");
@@ -528,7 +617,7 @@ function ShippedTable({ rows, onTrackingNumberAdded }: { rows: ShippedRow[] | nu
       if (!res.easypostRegistered) {
         setRowWarning("Tracking number saved, but EasyPost couldn't register it — status won't update automatically for this shipment.");
       }
-      onTrackingNumberAdded();
+      onChanged();
     } catch (err) {
       setRowError(err instanceof ApiError ? err.message : "Could not save the tracking number.");
     } finally {
@@ -569,7 +658,10 @@ function ShippedTable({ rows, onTrackingNumberAdded }: { rows: ShippedRow[] | nu
               <td>{r.billToName}</td>
               <td>{r.sale_date ?? "—"}</td>
               <td>{r.label_created_at ? r.label_created_at.slice(0, 10) : "—"}</td>
-              <td>{r.contract_number}</td>
+              <td>
+                {r.sync_flag && <SyncFlagBadge shipmentId={r.shipmentId} flag={r.sync_flag} onDismissed={onChanged} />}
+                {r.contract_number}
+              </td>
               <td>{r.primary_street_address ?? "—"}</td>
               <td>{r.city ?? "—"}</td>
               <td>{r.state}</td>
@@ -631,7 +723,7 @@ function ShippedTable({ rows, onTrackingNumberAdded }: { rows: ShippedRow[] | nu
   );
 }
 
-function TrackingTable({ rows }: { rows: TrackingRow[] | null }) {
+function TrackingTable({ rows, onChanged }: { rows: TrackingRow[] | null; onChanged: () => void }) {
   if (!rows) return <Loading />;
   if (rows.length === 0) return <div className="empty-state">No tracked shipments yet.</div>;
   return (
@@ -645,8 +737,11 @@ function TrackingTable({ rows }: { rows: TrackingRow[] | null }) {
       </thead>
       <tbody>
         {rows.map((r) => (
-          <tr key={r.orderNumber}>
-            <td>{r.orderNumber}</td>
+          <tr key={r.shipmentId}>
+            <td>
+              {r.sync_flag && <SyncFlagBadge shipmentId={r.shipmentId} flag={r.sync_flag} onDismissed={onChanged} />}
+              {r.orderNumber}
+            </td>
             <td>{r.trackingReference ?? "—"}</td>
             <td><StatusBadge status={r.status} /></td>
           </tr>

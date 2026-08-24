@@ -93,6 +93,25 @@ export function getShipment(apiKey: string, shipmentId: string): Promise<EasyPos
   return request<EasyPostShipment>(apiKey, "GET", `/shipments/${shipmentId}`);
 }
 
+export interface EasyPostShipmentWithTracker extends EasyPostShipment {
+  tracker: EasyPostTracker | null;
+}
+
+export interface ListShipmentsResult {
+  shipments: EasyPostShipmentWithTracker[];
+  has_more: boolean;
+}
+
+// The List Shipments response embeds each Shipment's full Tracker object
+// directly (confirmed via a real read-only account lookup) — one call
+// gets both the recipient address and the live tracking snapshot for
+// every recently-purchased label, which is what the manual "Sync now"
+// action's active-search pass needs, without a getShipment round-trip
+// per candidate.
+export function listPurchasedShipments(apiKey: string, pageSize = 100): Promise<ListShipmentsResult> {
+  return request<ListShipmentsResult>(apiKey, "GET", `/shipments?purchased=true&page_size=${pageSize}`);
+}
+
 export interface CreateWebhookResult {
   id: string;
   url: string;
