@@ -8,6 +8,7 @@ import LoginPage from "./pages/LoginPage";
 import HomePage from "./pages/HomePage";
 import ShipmentsDashboardPage from "./pages/ShipmentsDashboardPage";
 import ReportHistoryPage from "./pages/ReportHistoryPage";
+import SmartChargesPage from "./pages/SmartChargesPage";
 import AnomaliesPage from "./pages/AnomaliesPage";
 import ImportsPage from "./pages/ImportsPage";
 import AccountSettingsPage from "./pages/AccountSettingsPage";
@@ -90,6 +91,7 @@ export default function App() {
             <Route path="/home" element={<HomePage />} />
             <Route path="/shipments-dashboard" element={<ShipmentsDashboardPage />} />
             <Route path="/report-history" element={<ReportHistoryPage />} />
+            <Route path="/smart-charges" element={<SmartChargesPage />} />
             <Route path="/anomalies" element={<AnomaliesPage />} />
             <Route path="/imports" element={<ImportsPage />} />
             <Route path="/account" element={<AccountSettingsPage />} />

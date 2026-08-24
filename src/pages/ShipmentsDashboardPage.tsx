@@ -3,14 +3,13 @@ import { useSearchParams } from "react-router-dom";
 import { api, ApiError } from "../lib/api";
 import StatusBadge from "../components/StatusBadge";
 
-type TabKey = "for-shipping" | "shipped" | "tracking" | "removed-cancelled" | "smart-charges";
+type TabKey = "for-shipping" | "shipped" | "tracking" | "removed-cancelled";
 
 const TABS: { key: TabKey; label: string }[] = [
   { key: "for-shipping", label: "For Shipping" },
   { key: "shipped", label: "Shipped" },
   { key: "tracking", label: "Tracking" },
   { key: "removed-cancelled", label: "Removed/Cancelled" },
-  { key: "smart-charges", label: "Smart Charges" },
 ];
 
 // Common address/contact fields mirrored on every tab, matching the
@@ -55,7 +54,7 @@ interface ShippedRow extends CommonOrderFields {
   tracking_number: string | null;
   normalized_status: string;
   combinedIndividual: "Combined" | "Individual";
-  invoice: string | null;
+  invoice_sent: "YES" | "NO" | null;
   sync_flag: SyncFlag;
 }
 
@@ -138,10 +137,17 @@ export default function ShipmentsDashboardPage() {
     load();
   }, []);
 
-  function downloadReport(batchId: string, reportId: string, templateKey: string, businessDate: string) {
+  // One ZIP, one click, one file — looping <a download> clicks per report
+  // (the old approach) silently hit Chrome's "this site wants to download
+  // multiple files" gate: confirmed via network-request inspection that
+  // every download after the first never even fired a request, with
+  // nothing for the frontend to detect (a plain <a> click has no
+  // success/failure signal). A single archive download sidesteps that
+  // browser behavior entirely.
+  function downloadReportsZip(batchId: string, batchNumber: string, businessDate: string) {
     const a = document.createElement("a");
-    a.href = `/api/v1/shipping-batches/${batchId}/reports/${reportId}/download`;
-    a.download = `${templateKey}_${businessDate}.xlsx`;
+    a.href = `/api/v1/shipping-batches/${batchId}/reports/download-all`;
+    a.download = `${batchNumber}_${businessDate}.zip`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -153,14 +159,14 @@ export default function ShipmentsDashboardPage() {
     setGenerateNotice(null);
     try {
       const batch = await api.post<{ id: string }>("/shipping-batches", {});
-      const detail = await api.get<{ business_date: string; reports: { id: string; template_key: string }[] }>(
+      const detail = await api.get<{ business_date: string; batch_number: string; reports: { id: string; template_key: string }[] }>(
         `/shipping-batches/${batch.id}`,
       );
       if (detail.reports.length === 0) {
         setGenerateNotice("No report files were generated — there may be nothing eligible to ship right now.");
       } else {
-        for (const r of detail.reports) downloadReport(batch.id, r.id, r.template_key, detail.business_date);
-        setGenerateNotice(`Downloaded ${detail.reports.length} report file(s), dated ${detail.business_date}.`);
+        downloadReportsZip(batch.id, detail.batch_number, detail.business_date);
+        setGenerateNotice(`Downloaded a ZIP with ${detail.reports.length} report file(s), dated ${detail.business_date}.`);
       }
       load();
     } catch (err) {
@@ -337,7 +343,6 @@ export default function ShipmentsDashboardPage() {
             {activeTab === "shipped" && <ShippedTable rows={shipped} onChanged={load} />}
             {activeTab === "tracking" && <TrackingTable rows={tracking} onChanged={load} />}
             {activeTab === "removed-cancelled" && <RemovedCancelledTable rows={removedCancelled} />}
-            {activeTab === "smart-charges" && <SmartChargesTab />}
           </div>
           <div className="sheet-tabs">
             {TABS.map((tab) => (
@@ -394,6 +399,42 @@ function EditableRemarks({ orderId, value }: { orderId: string; value: string | 
       }}
       style={{ width: "10rem", padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
     />
+  );
+}
+
+/**
+ * Manual Yes/No invoice-sent marker — replaces the old honest "—"
+ * placeholder. Still no real billing/invoice system (Milestone 7 isn't
+ * built), so this is just a staff-set flag, not a computed value. A blank
+ * "—" option is kept so an order nobody has reviewed yet isn't forced
+ * into a false "No" the moment this shipped.
+ */
+function EditableInvoiceStatus({ orderId, value }: { orderId: string; value: "YES" | "NO" | null }) {
+  const [current, setCurrent] = useState(value ?? "");
+  const [saving, setSaving] = useState(false);
+
+  async function save(next: "YES" | "NO" | "") {
+    const nextValue = next === "" ? null : next;
+    setCurrent(next);
+    setSaving(true);
+    try {
+      await api.patch(`/orders/${orderId}/invoice`, { invoice_sent: nextValue });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <select
+      value={current}
+      disabled={saving}
+      onChange={(e) => save(e.target.value as "YES" | "NO" | "")}
+      style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+    >
+      <option value="">—</option>
+      <option value="YES">Yes</option>
+      <option value="NO">No</option>
+    </select>
   );
 }
 
@@ -718,7 +759,7 @@ function ShippedTable({ rows, onChanged }: { rows: ShippedRow[] | null; onChange
               <td>{r.state}</td>
               <td>{r.shipToCountry}</td>
               <td>{r.shipToName}</td>
-              <td>{r.invoice ?? "—"}</td>
+              <td><EditableInvoiceStatus orderId={r.orderId} value={r.invoice_sent} /></td>
               <td>{r.combinedIndividual}</td>
               <td><EditableRemarks orderId={r.orderId} value={r.special_comments} /></td>
               <td>{r.carrier ?? "—"}</td>
@@ -850,136 +891,5 @@ function RemovedCancelledTable({ rows }: { rows: RemovedCancelledRow[] | null })
         ))}
       </tbody>
     </table>
-  );
-}
-
-interface SmartChargeRow {
-  id: string;
-  sort_order: number;
-  label: string;
-  amount: number | null;
-  is_header: number;
-  code: string | null;
-}
-
-// Editable reference table of fixed fees. Rows with a non-null `code` are
-// the real product lines read by the bulk shipping report generator
-// (worker/lib/bulkShippingReport.ts) — label/amount stay editable so a
-// price change here shows up in the next generated report, but the row
-// itself can't be deleted (blocked server-side, disabled here too).
-function SmartChargesTab() {
-  const [rows, setRows] = useState<SmartChargeRow[] | null>(null);
-  const [error, setError] = useState(false);
-  const [adding, setAdding] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
-
-  function load() {
-    setError(false);
-    api
-      .get<SmartChargeRow[]>("/smart-charges")
-      .then(setRows)
-      .catch(() => setError(true));
-  }
-
-  useEffect(() => {
-    load();
-  }, []);
-
-  async function updateRow(id: string, patch: { label?: string; amount?: number | null }) {
-    setRows((prev) => (prev ? prev.map((r) => (r.id === id ? { ...r, ...patch } : r)) : prev));
-    await api.patch(`/smart-charges/${id}`, patch).catch(() => load());
-  }
-
-  async function addRow() {
-    setAdding(true);
-    try {
-      await api.post("/smart-charges", { label: "New item", amount: 0 });
-      load();
-    } finally {
-      setAdding(false);
-    }
-  }
-
-  async function deleteRow(id: string) {
-    setDeleteError(null);
-    try {
-      await api.delete(`/smart-charges/${id}`);
-      setRows((prev) => (prev ? prev.filter((r) => r.id !== id) : prev));
-    } catch (err) {
-      setDeleteError(err instanceof ApiError ? err.message : "Could not delete this row.");
-    }
-  }
-
-  if (error) {
-    return (
-      <div className="error-state">
-        Couldn't load Smart Charges. <button className="btn" onClick={load}>Retry</button>
-      </div>
-    );
-  }
-  if (!rows) return <Loading />;
-
-  return (
-    <div className="stack" style={{ padding: "0.75rem" }}>
-      <p className="ui-label">
-        Fixed fee reference list. Rows marked "Report line" are read directly by the 4 generated reports — label and
-        amount stay editable, but they can't be deleted.
-      </p>
-      {deleteError && <div className="banner banner-error">{deleteError}</div>}
-      <table className="data-table">
-        <thead>
-          <tr>
-            <th>Item</th>
-            <th>Amount</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r) => (
-            <tr key={r.id}>
-              <td>
-                <input
-                  defaultValue={r.label}
-                  onBlur={(e) => e.target.value.trim() && e.target.value !== r.label && updateRow(r.id, { label: e.target.value.trim() })}
-                  style={{
-                    width: "16rem",
-                    padding: "0.25rem 0.5rem",
-                    border: "1px solid var(--color-border)",
-                    borderRadius: "var(--radius-md)",
-                    fontWeight: r.is_header ? 600 : 400,
-                  }}
-                />
-              </td>
-              <td>
-                {!r.is_header && (
-                  <input
-                    type="number"
-                    step="0.01"
-                    defaultValue={r.amount ?? ""}
-                    onBlur={(e) => {
-                      const next = e.target.value === "" ? null : Number(e.target.value);
-                      if (next !== r.amount) updateRow(r.id, { amount: next });
-                    }}
-                    style={{ width: "7rem", padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
-                  />
-                )}
-              </td>
-              <td>
-                {r.code ? (
-                  <span className="micro-copy">Report line</span>
-                ) : (
-                  <button type="button" className="btn btn-danger" onClick={() => deleteRow(r.id)}>
-                    Delete
-                  </button>
-                )}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      <button type="button" className="btn" onClick={addRow} disabled={adding} style={{ alignSelf: "flex-start" }}>
-        {adding ? "Adding…" : "Add row"}
-      </button>
-    </div>
   );
 }

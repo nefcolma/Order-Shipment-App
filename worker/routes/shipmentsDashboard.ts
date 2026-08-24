@@ -133,6 +133,7 @@ shipmentsDashboardRoutes.get("/shipped", async (c) => {
       "shipments.tracking_number",
       "shipments.normalized_status",
       "shipments.sync_flag",
+      "orders.invoice_sent",
       ...COMMON_ORDER_COLUMNS,
     ])
     // Return-to-sender shipments move to Removed/Cancelled instead — "deben
@@ -161,10 +162,6 @@ shipmentsDashboardRoutes.get("/shipped", async (c) => {
     rows.map((r, i) => ({
       ...withCommonNames(r),
       combinedIndividual: combinedByRowIndex.get(i) ? "Combined" : "Individual",
-      // No invoice/billing data anywhere in this app yet (Milestone 7 —
-      // invoices/Odoo reconciliation — isn't built), shown honestly as
-      // unavailable rather than faked.
-      invoice: null,
     })),
   );
 });

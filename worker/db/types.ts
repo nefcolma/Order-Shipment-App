@@ -145,6 +145,10 @@ export interface OrdersTable {
 
   active_shipping_batch_id: string | null;
 
+  // Manual staff-set marker — no real billing/invoice system exists yet
+  // (Milestone 7 isn't built). NULL means nobody has set it yet.
+  invoice_sent: "YES" | "NO" | null;
+
   created_at: Generated<ISODate>;
   updated_at: Generated<ISODate>;
 }

@@ -1207,3 +1207,55 @@ showing its real tracking number (`383109520802`), carrier (FedEx), and
 status (`DELIVERED`) in the Shipped tab. The user then also ran the
 full "Sync now" for good measure. Both real production runs confirmed
 the fix; no further action needed on this bug.
+
+## Smart Charges split out; manual Invoice Yes/No flag; real report-download bug fixed (2026-08-24)
+
+Three independent asks in one request, same day as the EasyPost audit above.
+
+- **Smart Charges moved to its own page** (`src/pages/SmartChargesPage.tsx`,
+  `/smart-charges`, new sidebar entry) — the same pure-UI-move pattern
+  already used for Report History: content/logic unchanged, Shipments
+  Dashboard's tab strip drops to 4 (For Shipping/Shipped/Tracking/
+  Removed-Cancelled). Explicitly verified this doesn't touch how Smart
+  Charges feeds the 4 generated reports — `getProductLinesForCategory`
+  (`worker/lib/bulkShippingReport.ts`) reads directly from the
+  `smart_charges` table by `code`, entirely independent of which page the
+  editing UI lives on, so no backend change was needed or made.
+- **Invoice column is now a real Yes/No/— dropdown**
+  (`orders.invoice_sent`, migration `0009_order_invoice_flag.sql`,
+  `PATCH /api/v1/orders/:orderId/invoice`) — replaces the old honest "—"
+  placeholder. Still no real billing/invoice system (Milestone 7 isn't
+  built) — this is a manual staff-set marker, not a computed value.
+  Blank/"—" is a real third state (nobody's reviewed it yet), not forced
+  into a false "No" the moment an order ships.
+- **Real bug found and fixed: "Generate & download reports" / "Download
+  all reports" never actually downloaded anything.** Confirmed via
+  network-request inspection (not just re-reading the code) that clicking
+  either button correctly generated/fetched the batch, but the 4 (or however
+  many) individual `<a download>` clicks fired in a loop right after —
+  every download after the first never even reached the server as an HTTP
+  request. Root cause: Chrome's "this site wants to download multiple
+  files" protection, which silently blocks automatic multi-file downloads
+  triggered without further user interaction — and a plain `<a>` click has
+  no success/failure signal, so the frontend had no way to detect this and
+  showed "Downloaded N report file(s)" regardless. Fixed by adding
+  `GET /api/v1/shipping-batches/:batchId/reports/download-all`
+  (`worker/routes/shippingBatches.ts`, using the new `fflate` dependency —
+  Workers-compatible, zero native deps) which bundles every report file
+  for the batch into a single ZIP (`level: 0`, since the XLSX contents are
+  already compressed) instead of looping per-file downloads. One click, one
+  file, in every browser, no permission prompt. Both call sites (Shipments
+  Dashboard's "Generate & download reports" and Report History's "Download
+  all reports") now hit this one endpoint; the individual per-report
+  download buttons in Report History's batch-detail view are unchanged
+  (each is already a real, distinct user click, not a loop, so never hit
+  this bug).
+
+Verified end-to-end against local D1: Invoice dropdown change persisted
+correctly to `orders.invoice_sent` and reverted; Smart Charges page loads
+standalone with the full editable table, nav entry present, tab gone from
+Shipments Dashboard; the ZIP download bug was reproduced first (network
+log showed zero requests for the old per-file loop reaching the Worker at
+all) then confirmed fixed (`GET .../reports/download-all → 200 OK`
+actually logged server-side, single ZIP file received). Migration applied
+to both local and production D1; deployed.

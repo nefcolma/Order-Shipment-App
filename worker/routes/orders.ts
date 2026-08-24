@@ -507,3 +507,39 @@ ordersRoutes.patch("/:orderId/remarks", async (c) => {
 
   return c.json({ ok: true, special_comments: remarks || null });
 });
+
+// Manual Yes/No invoice-sent marker for the Shipped tab's Invoice column
+// (replaces the honest "—" placeholder shown while there's no real
+// billing/invoice system — Milestone 7 isn't built). Same pattern as
+// remarks above: any authenticated staff, simple set-and-audit.
+ordersRoutes.patch("/:orderId/invoice", async (c) => {
+  const db = getDb(c.env.DB);
+  const orderId = c.req.param("orderId");
+  if (!orderId) return c.json({ error: "INVALID_INPUT" }, 400);
+
+  const order = await db.selectFrom("orders").select("id").where("id", "=", orderId).executeTakeFirst();
+  if (!order) return c.json({ error: "NOT_FOUND" }, 404);
+
+  const body = await c.req.json().catch(() => null);
+  const invoiceSent = body?.invoice_sent;
+  if (invoiceSent !== "YES" && invoiceSent !== "NO" && invoiceSent !== null) {
+    return c.json({ error: "INVALID_INPUT", message: "invoice_sent must be 'YES', 'NO', or null." }, 400);
+  }
+
+  await db
+    .updateTable("orders")
+    .set({ invoice_sent: invoiceSent, updated_at: new Date().toISOString() })
+    .where("id", "=", orderId)
+    .execute();
+
+  await recordAudit(db, {
+    userId: c.get("user").id,
+    action: "ORDER_INVOICE_STATUS_UPDATED",
+    entityType: "ORDER",
+    entityId: orderId,
+    newValues: { invoice_sent: invoiceSent },
+    correlationId: c.get("correlationId"),
+  });
+
+  return c.json({ ok: true, invoice_sent: invoiceSent });
+});
