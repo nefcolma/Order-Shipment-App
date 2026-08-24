@@ -12,7 +12,7 @@ const SmartAccessContext = createContext<SmartAccessContextValue | null>(null);
 
 // No individual identity here — one shared password grants read-only
 // access to the same Home/Shipments Dashboard data staff see (worker/
-// routes/smartAccess.ts). Mirrors CustomerAuthContext's shape/pattern.
+// routes/smartAccess.ts). Mirrors AuthContext's shape/pattern.
 export function SmartAccessProvider({ children }: { children: ReactNode }) {
   const [authenticated, setAuthenticated] = useState(false);
   const [loading, setLoading] = useState(true);

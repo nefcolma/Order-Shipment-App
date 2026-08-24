@@ -14,12 +14,13 @@ const ATTEMPT_WINDOW_MINUTES = 15;
 /**
  * "Smart Access" — a read-only entry point into the exact same Home +
  * Shipments Dashboard data staff see, gated by one shared password instead
- * of individual accounts. Deliberately separate from both staff auth
- * (worker/routes/auth.ts) and the individual-account customer portal
- * (worker/routes/customerAuth.ts) — confirmed with the user this is for a
+ * of individual accounts. Deliberately separate from staff auth
+ * (worker/routes/auth.ts) — confirmed with the user this is for a
  * small, known external group (business partners, other funeral homes),
- * not the general public or end customers (who already have the
- * per-family customer portal, correctly scoped to only their own orders).
+ * not the general public or real customers of the funeral service (who use
+ * the fully separate, anonymous Order Number lookup at worker/routes/
+ * track.ts — the individual-account customer portal that used to sit
+ * alongside it was decommissioned, see CLAUDE.md).
  * No mutation routes are exposed here at all — every endpoint below is a
  * GET reusing the same build*Payload functions the real staff routes call,
  * so this can never drift out of sync with what staff actually see.

@@ -1437,3 +1437,71 @@ and still returns the correct filtered row — confirming the new
 `orders.category` column reached that payload correctly. Confirmed the
 Status control is hidden on For Shipping (Group-only) and present on
 Shipped/Tracking. `npx tsc --noEmit` and `npm run build` both clean.
+
+## Individual-account customer portal decommissioned; /track becomes multi-order anonymous lookup (2026-08-24)
+
+Same-day follow-up. User asked to delete "the old portal" — clarified via
+`AskUserQuestion` (given this is a real, previously-shipped feature, not
+dead code) that this specifically meant the login/registration/"My
+Orders" system at `/portal/login`, `/portal/register`, `/portal`, and
+`/portal/orders/:id` (documented above under "Customer-facing tracking
+portal") — **not** Smart Access (`/smart-access`, confirmed to keep
+working as-is) and not the anonymous `/track` lookup, which stays but
+gets rebuilt to accept up to 10 Order Numbers instead of just one, with
+no login/registration option shown at all.
+
+**Real-world impact check before deleting**: queried production D1
+directly — exactly 1 row in `customers` (`neftali@colma.com`, created
+the same day, 0 linked orders) — clearly the account owner's own test
+signup, not a real family's account. Zero real customer impact from this
+change.
+
+**Flagged and resolved before implementing**: removing login/
+registration also removes the one write action that lived behind it —
+self-cancel from "My Orders" (only available pre-shipment, the same
+`shipments` row existence boundary used everywhere else in this app).
+The new anonymous `/track` has no equivalent action. Asked explicitly
+rather than silently dropping or silently rebuilding it as an anonymous
+action gated by Order Number — user chose to drop self-cancel entirely;
+a customer who needs to cancel now calls or emails staff, who cancel it
+through the ADMIN-only order-delete path (or, going forward, could use
+`PATCH /orders/:orderId/status` if it's still pre-shipment) instead.
+
+**Deleted outright** (frontend): `PortalLoginPage.tsx`,
+`PortalRegisterPage.tsx`, `MyOrdersPage.tsx`, `PortalOrderDetailPage.tsx`,
+`CustomerAuthContext.tsx`. **Deleted outright** (backend):
+`worker/routes/customerAuth.ts`, `worker/routes/customerOrders.ts`,
+`worker/middleware/customerAuth.ts`, `worker/lib/customerSessions.ts`,
+and their mounts in `worker/index.ts`
+(`/api/v1/customer-auth`, `/api/v1/customer/orders`) — confirmed gone by
+hitting the old register endpoint directly (404, route no longer exists),
+not just removing the UI's links to it. `PortalLayout.tsx` lost its
+Sign in/Register/My Orders header entirely (no auth state left to branch
+on). `worker/lib/customerOrderView.ts` (`buildCustomerOrderView`) is
+kept — still used by the surviving anonymous `/track` endpoint.
+
+**Not dropped**: the `customers`, `customer_sessions`,
+`customer_order_links`, and `customer_login_attempts` D1 tables, and
+their `worker/db/types.ts` type definitions. Dropping tables is a
+separate, harder-to-reverse action than removing the code path that
+wrote to them — left dormant (unreachable, since nothing mounts a route
+that touches them anymore) rather than deleted, in case the one real
+row's owner wants it back or a future migration wants the schema.
+
+**`/track` rewrite** (`src/pages/portal/TrackPage.tsx`): a `<textarea>`
+accepts Order Numbers one per line or comma-separated, deduplicated and
+capped at 10 (`MAX_ORDER_NUMBERS`), with a "N more were left out" notice
+if more were entered. Each number is looked up independently against the
+existing, unchanged `GET /api/v1/track/:contractNumber` (`Promise.all`
+over per-number try/catch) rather than a new batch endpoint, so one typo
+or not-found number doesn't block the rest — each renders its own result
+or its own "couldn't find an order" message in its own card.
+
+Verified: `npx tsc --noEmit`, `npm run build`, and the full test suite
+(75 tests, including the still-relevant `customerOrderView.test.ts`) all
+clean; local `wrangler dev` check that `POST /api/v1/customer-auth/register`
+now 404s; browser check that `/track` with two real Order Numbers plus
+one fake one (comma- and newline-separated in the same submission)
+returns two real "Shipment in progress" results and one "couldn't find"
+message, and that the page header no longer shows any Sign in/Register
+link. Deployed to production; migrations unchanged (no schema change).

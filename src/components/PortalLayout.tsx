@@ -1,9 +1,9 @@
-import { Link, Outlet } from "react-router-dom";
-import { useCustomerAuth } from "../context/CustomerAuthContext";
+import { Outlet } from "react-router-dom";
 
+// Purely anonymous shell now — no login/registration exists in this realm
+// any more (see CLAUDE.md's customer-portal decommission note), so there's
+// no auth state to branch on here at all.
 export default function PortalLayout() {
-  const { customer, logout } = useCustomerAuth();
-
   return (
     <div style={{ minHeight: "100vh", background: "var(--color-bg)" }}>
       <header
@@ -15,31 +15,7 @@ export default function PortalLayout() {
           borderBottom: "1px solid var(--color-border)",
         }}
       >
-        <Link to="/track" style={{ fontWeight: 700, textDecoration: "none", color: "var(--color-text)" }}>
-          Smart Cremation Tracking
-        </Link>
-        <div className="row">
-          {customer ? (
-            <>
-              <Link to="/portal" className="btn">
-                My Orders
-              </Link>
-              <span className="ui-label">{customer.email}</span>
-              <button type="button" className="btn" onClick={() => logout()}>
-                Log out
-              </button>
-            </>
-          ) : (
-            <>
-              <Link to="/portal/login" className="btn">
-                Sign in
-              </Link>
-              <Link to="/portal/register" className="btn btn-primary">
-                Register
-              </Link>
-            </>
-          )}
-        </div>
+        <span style={{ fontWeight: 700 }}>Smart Cremation Tracking</span>
       </header>
       <main style={{ padding: "1.5rem", maxWidth: "40rem", margin: "0 auto" }}>
         <Outlet />

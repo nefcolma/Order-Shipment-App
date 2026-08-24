@@ -14,8 +14,6 @@ import { dashboardRoutes } from "./routes/dashboard";
 import { shipmentsDashboardRoutes } from "./routes/shipmentsDashboard";
 import { smartChargesRoutes } from "./routes/smartCharges";
 import { trackRoutes } from "./routes/track";
-import { customerAuthRoutes } from "./routes/customerAuth";
-import { customerOrdersRoutes } from "./routes/customerOrders";
 import { smartAccessRoutes } from "./routes/smartAccess";
 import { getDb } from "./db/client";
 import { runHoldReleaseJob } from "./jobs/holdRelease";
@@ -45,12 +43,12 @@ app.route("/api/v1/dashboard", dashboardRoutes);
 app.route("/api/v1/shipments-dashboard", shipmentsDashboardRoutes);
 app.route("/api/v1/smart-charges", smartChargesRoutes);
 
-// Customer-facing tracking portal: fully public routes, mounted at their
-// own dedicated prefixes (never under a shared auth-gated root — see the
-// Hono sub-app routing bug documented in CLAUDE.md's Milestone 5 notes).
+// Customer-facing tracking: a fully public, anonymous lookup by Order
+// Number — no accounts (the old login/registration system was decommissioned,
+// see CLAUDE.md). Mounted at its own dedicated prefix (never under a shared
+// auth-gated root — see the Hono sub-app routing bug documented in
+// CLAUDE.md's Milestone 5 notes).
 app.route("/api/v1/track", trackRoutes);
-app.route("/api/v1/customer-auth", customerAuthRoutes);
-app.route("/api/v1/customer/orders", customerOrdersRoutes);
 app.route("/api/v1/smart-access", smartAccessRoutes);
 
 app.onError((err, c) => {
