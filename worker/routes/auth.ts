@@ -59,6 +59,52 @@ authRoutes.post("/bootstrap", async (c) => {
   return c.json({ ok: true, id, email, role: "ADMIN" }, 201);
 });
 
+// Public, always-available self-service signup for staff — always
+// OPERATIONS, never ADMIN. Confirmed with the user: the admin account
+// stays a separate, deliberate thing (only an existing admin can create
+// another admin, via the Users admin page); this is specifically for
+// ordinary staff who just need to log in and work, replacing the old
+// "set up the first admin" bootstrap link on the login page (which only
+// ever worked once, before any user existed, and is a dead end now that
+// a real admin already exists).
+authRoutes.post("/register", async (c) => {
+  const db = getDb(c.env.DB);
+  const body = await c.req.json().catch(() => null);
+  const name = typeof body?.name === "string" ? body.name.trim() : "";
+  const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
+  const password = typeof body?.password === "string" ? body.password : "";
+
+  if (!name || !email || !isPasswordStrongEnough(password)) {
+    return c.json(
+      { error: "INVALID_INPUT", message: "name, email, and a password of at least 12 characters are required." },
+      400,
+    );
+  }
+
+  const existingUser = await db.selectFrom("users").select("id").where("email", "=", email).executeTakeFirst();
+  if (existingUser) {
+    return c.json({ error: "EMAIL_TAKEN", message: "An account with this email already exists." }, 409);
+  }
+
+  const id = crypto.randomUUID();
+  const passwordHash = await hashPassword(password);
+  await db
+    .insertInto("users")
+    .values({ id, name, email, password_hash: passwordHash, role: "OPERATIONS", active: 1 })
+    .execute();
+
+  await recordAudit(db, {
+    userId: id,
+    action: "WORKER_SELF_REGISTERED",
+    entityType: "USER",
+    entityId: id,
+    newValues: { name, email, role: "OPERATIONS" },
+    correlationId: c.get("correlationId"),
+  });
+
+  return c.json({ ok: true, id, email, role: "OPERATIONS" }, 201);
+});
+
 authRoutes.post("/login", async (c) => {
   const body = await c.req.json().catch(() => null);
   const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";

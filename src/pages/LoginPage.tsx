@@ -6,7 +6,7 @@ import { api, ApiError } from "../lib/api";
 export default function LoginPage() {
   const { login } = useAuth();
   const navigate = useNavigate();
-  const [mode, setMode] = useState<"login" | "setup">("login");
+  const [mode, setMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [name, setName] = useState("");
@@ -27,12 +27,12 @@ export default function LoginPage() {
     }
   }
 
-  async function handleBootstrap(e: FormEvent) {
+  async function handleRegister(e: FormEvent) {
     e.preventDefault();
     setError(null);
     setLoading(true);
     try {
-      await api.post("/auth/bootstrap", { name, email, password });
+      await api.post("/auth/register", { name, email, password });
       await login(email, password);
       navigate("/home");
     } catch (err) {
@@ -64,36 +64,36 @@ export default function LoginPage() {
               {loading ? "Signing in…" : "Sign in"}
             </button>
             <p className="micro-copy" style={{ marginTop: "1rem" }}>
-              No account yet?{" "}
+              New team member?{" "}
               <a
                 href="#"
                 onClick={(e) => {
                   e.preventDefault();
-                  setMode("setup");
+                  setMode("register");
                   setError(null);
                 }}
               >
-                Set up the first admin account
+                Create a worker account
               </a>
             </p>
           </form>
         ) : (
-          <form onSubmit={handleBootstrap}>
+          <form onSubmit={handleRegister}>
             <p className="micro-copy" style={{ marginBottom: "1rem" }}>
-              This only works once — before any account exists. If an admin account already exists, use sign-in instead.
+              Creates a staff account with standard access — it can't manage other users or admins.
             </p>
             <div className="field">
               <label htmlFor="name">Name</label>
               <input id="name" required autoFocus value={name} onChange={(e) => setName(e.target.value)} />
             </div>
             <div className="field">
-              <label htmlFor="setup-email">Email</label>
-              <input id="setup-email" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
+              <label htmlFor="register-email">Email</label>
+              <input id="register-email" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
             </div>
             <div className="field">
-              <label htmlFor="setup-password">Password (min 12 characters)</label>
+              <label htmlFor="register-password">Password (min 12 characters)</label>
               <input
-                id="setup-password"
+                id="register-password"
                 type="password"
                 required
                 minLength={12}
@@ -102,7 +102,7 @@ export default function LoginPage() {
               />
             </div>
             <button type="submit" className="btn btn-primary" style={{ width: "100%" }} disabled={loading}>
-              {loading ? "Creating…" : "Create admin account"}
+              {loading ? "Creating…" : "Create worker account"}
             </button>
             <p className="micro-copy" style={{ marginTop: "1rem" }}>
               <a

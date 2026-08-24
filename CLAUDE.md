@@ -1259,3 +1259,54 @@ log showed zero requests for the old per-file loop reaching the Worker at
 all) then confirmed fixed (`GET .../reports/download-all → 200 OK`
 actually logged server-side, single ZIP file received). Migration applied
 to both local and production D1; deployed.
+
+## Self-service worker signup replaces admin bootstrap link; sidebar scroll fix (2026-08-24)
+
+Three requests in one message; the first ("clientes" self-service link
+into Home/Shipments Dashboard) needed real pushback before building
+anything, via `AskUserQuestion`:
+
+- **"Clientes" clarified as the real funeral-service customers**, not a
+  new staff tier. Flagged before implementing: Home and Shipments
+  Dashboard are internal staff pages showing every order across the
+  entire business — a public signup into those pages would let any
+  customer see every other customer's name/address/phone/shipping
+  status. The customer-facing need this was actually solving already has
+  a purpose-built, correctly-scoped answer: the existing customer portal
+  (`/portal/register`, `/track`, documented above under "Customer-facing
+  tracking portal") — a fully separate identity realm that only ever
+  shows a customer their own linked orders. No code change needed here;
+  the user confirmed this once they knew it existed and just needed the
+  link.
+- **Public self-service "worker" signup** replaces the old "Set up the
+  first admin account" bootstrap link on `/login` — confirmed explicitly
+  that the real admin account (`neftali@updurns.com`) is untouched and
+  stays the only way to create *another* admin (via the existing Users
+  admin page); this is specifically for ordinary staff who just need to
+  log in and work. New `POST /api/v1/auth/register`
+  (`worker/routes/auth.ts`) always creates role `OPERATIONS`, never
+  `ADMIN`, checked against the same password-strength rule as bootstrap.
+  The old `POST /auth/bootstrap` endpoint itself is untouched (it already
+  self-disables once any user exists — spec-correct, just no longer
+  linked from the login page since it's a dead end for a real deployment
+  already past its one-time use). `LoginPage.tsx`'s "setup" mode became
+  "register" mode with the same toggle-form UX.
+- **Sidebar scroll bug**: `.sidebar` (`src/styles.css`) had no `position`
+  set, so on any page taller than the viewport (e.g. Audit Log with many
+  rows) the whole document scrolled and took the nav with it — a user
+  scrolled past "Home"/"Shipments Dashboard"/etc. entirely to reach page
+  content below the fold. Fixed with `position: sticky; top: 0; height:
+  100vh; overflow-y: auto` so the sidebar now stays pinned to the
+  viewport with its own independent scroll if its own content (many admin
+  nav items) ever overflows.
+
+Verified end-to-end against local D1: registered a real new account
+through the actual `/login` → "Create a worker account" flow (not just
+the API directly), confirmed it lands on Home with role `OPERATIONS`
+shown in the sidebar and no ADMIN nav section at all; confirmed both the
+frontend route guard (`/admin/users` silently redirects to `/home`) *and*
+the backend (`GET /api/v1/admin/users` → real `403 FORBIDDEN`, not just a
+hidden link) block it. Confirmed the sidebar fix live by scrolling deep
+into a long Audit Log page — full nav stayed visible and reachable the
+entire time. Test account fully deleted (session, login_attempts,
+audit_log, users row) afterward. Deployed to production.
