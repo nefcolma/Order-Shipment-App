@@ -101,6 +101,8 @@ export default function ShipmentsDashboardPage() {
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [lastSyncAt, setLastSyncAt] = useState<string | null>(null);
+  const [lastSyncDetail, setLastSyncDetail] = useState<string | null>(null);
 
   function setActiveTab(tab: TabKey) {
     setParams((prev) => {
@@ -117,14 +119,17 @@ export default function ShipmentsDashboardPage() {
       api.get<ShippedRow[]>("/shipments-dashboard/shipped"),
       api.get<TrackingRow[]>("/shipments-dashboard/tracking"),
       api.get<RemovedCancelledRow[]>("/shipments-dashboard/removed-cancelled"),
+      api.get<{ lastRunAt: string | null; lastDetail: string | null }>("/shipments-dashboard/sync-status"),
     ])
-      .then(([fs, sh, tr, rc]) => {
+      .then(([fs, sh, tr, rc, sync]) => {
         setForShipping(fs.orders);
         setTodayDateKey(fs.todayDateKey);
         setForShippingTotal(fs.total);
         setShipped(sh);
         setTracking(tr);
         setRemovedCancelled(rc);
+        setLastSyncAt(sync.lastRunAt);
+        setLastSyncDetail(sync.lastDetail);
       })
       .catch(() => setError(true));
   }
@@ -210,21 +215,42 @@ export default function ShipmentsDashboardPage() {
   // for staff who don't want to wait on the webhook or the periodic
   // reconciliation Cron. Resyncs shipments already being tracked and
   // actively searches for labels bought outside this app (see
-  // worker/routes/shipmentsDashboard.ts POST /sync-now).
+  // worker/routes/shipmentsDashboard.ts POST /sync-now). The summary
+  // reports what was CHECKED, not just what changed, so a "nothing
+  // changed" result still proves the sync actually ran.
   async function handleSyncNow() {
     setSyncing(true);
     setSyncError(null);
     setSyncNotice(null);
     try {
-      const res = await api.post<{ newCount: number; updatedCount: number; listError?: string }>("/shipments-dashboard/sync-now", {});
-      const parts: string[] = [];
-      if (res.newCount > 0) parts.push(`${res.newCount} new`);
-      if (res.updatedCount > 0) parts.push(`${res.updatedCount} updated`);
-      setSyncNotice(parts.length > 0 ? `Sync complete: ${parts.join(", ")}.` : "Sync complete — nothing changed.");
+      const res = await api.post<{ newCount: number; updatedCount: number; checkedTracked: number; checkedRecent: number; listError?: string }>(
+        "/shipments-dashboard/sync-now",
+        {},
+      );
+      setSyncNotice(
+        `Checked ${res.checkedTracked} tracked shipment(s) + ${res.checkedRecent} recent EasyPost label(s) — ${res.newCount} new, ${res.updatedCount} updated.`,
+      );
       if (res.listError) setSyncError(`Resynced known shipments, but couldn't search for new labels: ${res.listError}`);
       load();
     } catch (err) {
       setSyncError(err instanceof ApiError ? err.message : "Could not sync with EasyPost.");
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  // Shipped-only counterpart: only re-checks shipments already shown
+  // there (no active search — Shipped has nothing unlinked left to find).
+  async function handleRefreshTracking() {
+    setSyncing(true);
+    setSyncError(null);
+    setSyncNotice(null);
+    try {
+      const res = await api.post<{ updatedCount: number; checkedTracked: number }>("/shipments-dashboard/refresh-tracking", {});
+      setSyncNotice(`Checked ${res.checkedTracked} tracked shipment(s) — ${res.updatedCount} updated.`);
+      load();
+    } catch (err) {
+      setSyncError(err instanceof ApiError ? err.message : "Could not refresh tracking with EasyPost.");
     } finally {
       setSyncing(false);
     }
@@ -242,9 +268,19 @@ export default function ShipmentsDashboardPage() {
               {forShippingTotal !== null && ` · Total: ${forShippingTotal}`}
             </p>
           )}
+          {SYNC_TABS.includes(activeTab) && lastSyncAt && (
+            <p className="ui-label" title={lastSyncDetail ?? undefined}>
+              Last synced: {new Date(lastSyncAt).toLocaleString()}
+            </p>
+          )}
         </div>
         <div className="row">
-          {SYNC_TABS.includes(activeTab) && (
+          {activeTab === "shipped" && (
+            <button type="button" className="btn" onClick={handleRefreshTracking} disabled={syncing}>
+              {syncing ? "Refreshing…" : "Refresh tracking"}
+            </button>
+          )}
+          {(activeTab === "for-shipping" || activeTab === "tracking") && (
             <button type="button" className="btn" onClick={handleSyncNow} disabled={syncing}>
               {syncing ? "Syncing…" : "Sync now"}
             </button>

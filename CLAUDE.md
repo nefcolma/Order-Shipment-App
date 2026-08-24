@@ -1049,3 +1049,52 @@ Confirmed live in the browser: both badges render with the right color/
 label, dismissing one via its × removes it immediately and the removal is
 visible from the other tab (Tracking) on next load, confirming persistence
 isn't page-local. All synthetic test data removed afterward.
+
+## Sync proof-of-execution, persistent "Last synced", Shipped-only "Refresh tracking" (2026-08-24)
+
+Same-day follow-up: user ran Sync now, got a "nothing changed" result, and
+had no way to tell whether that meant the sync genuinely found nothing or
+silently didn't run — the summary only reported outcomes, never effort.
+Asked for my opinion before building anything (`Que opinas...`); proposed
+reporting checked-counts plus a durable "Last synced" indicator instead of
+their own suggested column on For Shipping — a badge column there would
+almost always read empty, since the moment Sync *does* find a match, that
+order immediately leaves For Shipping for Shipped. User agreed to both,
+plus a third ask: a different button on the Shipped tab that only looks
+at labels already there, not a search for new ones.
+
+- **Checked-counts in the response**: `POST /sync-now`'s summary now reads
+  "Checked N tracked shipment(s) + M recent EasyPost label(s) — X new, Y
+  updated" instead of just reporting X/Y — proof the sync actually talked
+  to EasyPost even when nothing changed.
+- **Persistent "Last synced" indicator**: reuses the existing `job_runs`
+  table/`upsertJobRun` helper (the same mechanism already driving Home's
+  "data freshness" panel for CET uploads, the midnight release job, etc.)
+  under a new `manual_easypost_sync` job name, rather than a client-only
+  timestamp — durable across page reloads and different staff logging in
+  later, not just the one browser tab that clicked the button. New
+  `GET /shipments-dashboard/sync-status` surfaces it; the dashboard's
+  `load()` fetches it alongside the four tab endpoints so the label is
+  always current. Shown next to "Date Today" on For Shipping/Shipped/
+  Tracking, with the full detail string in a title tooltip.
+- **Shipped tab gets `POST /refresh-tracking` instead of `POST /sync-now`**:
+  the two sync-now passes were split into their own functions
+  (`resyncTrackedShipments` / `searchForNewLabels` in
+  `worker/routes/shipmentsDashboard.ts`) so Shipped's button can run only
+  the first — re-checking the shipments already listed there — without
+  the second pass's active search, which has nothing to find on a tab
+  that, by definition, only shows orders that already have a shipment.
+  Both endpoints write to the same `manual_easypost_sync` job_runs record,
+  so "Last synced" reflects whichever action actually last talked to
+  EasyPost, regardless of which button or tab triggered it.
+
+Verified against local D1 with real EasyPost calls: `sync-status` starts
+null before any sync; `POST /sync-now` returns real checked-counts
+(`checkedTracked`/`checkedRecent`) and updates `sync-status`'s
+`lastRunAt`/`lastDetail`; `POST /refresh-tracking` updates the *same*
+job_runs record with its own narrower detail string, confirmed by calling
+`sync-status` again; confirmed live in the browser that Shipped shows
+"Refresh tracking" while For Shipping/Tracking show "Sync now", that
+"Last synced" appears and updates after a real click (visible during the
+in-flight EasyPost network call as "Syncing…"/"Refreshing…"), and that
+the completed banner reads the new checked-counts phrasing.

@@ -7,6 +7,7 @@ import { getTracker, listPurchasedShipments, EasyPostError } from "../lib/easypo
 import { normalizeEasyPostStatus } from "../lib/shipmentStatus";
 import { applyTrackerSnapshot } from "../lib/shipmentSync";
 import { TERMINAL_SHIPMENT_STATUSES } from "../jobs/easypostReconciliation";
+import { upsertJobRun } from "../lib/jobRuns";
 import { requireAuth, type AppEnv } from "../middleware/auth";
 import type { Order, OrderCategory } from "../db/types";
 
@@ -228,19 +229,103 @@ shipmentsDashboardRoutes.get("/removed-cancelled", async (c) => {
 });
 
 /**
- * Manual "Sync now" — an on-demand pull complementing the real-time
- * webhook (worker/routes/webhooksEasypost.ts) and the periodic
- * reconciliation Cron (worker/jobs/easypostReconciliation.ts), for staff
- * who don't want to wait: (1) resyncs every in-flight shipment's status
- * directly (ignores the Cron's staleness threshold — a manual click means
- * "check right now"), and (2) actively lists recently-purchased EasyPost
+ * Part 1 of the manual sync: re-fetches every in-flight shipment's status
+ * directly from EasyPost (ignores the reconciliation Cron's staleness
+ * threshold — a manual click means "check right now"), flagging any that
+ * actually changed. Shared by both POST /sync-now (For Shipping/Tracking)
+ * and POST /refresh-tracking (Shipped) — the latter only wants this half,
+ * since Shipped already only lists orders that have a shipment, so
+ * "search for a new label" (part 2 below) has nothing to add there.
+ */
+async function resyncTrackedShipments(db: ReturnType<typeof getDb>, apiKey: string): Promise<{ checked: number; updated: number }> {
+  const inFlightShipments = await db
+    .selectFrom("shipments")
+    .selectAll()
+    .where("provider_tracker_id", "is not", null)
+    .where("normalized_status", "not in", TERMINAL_SHIPMENT_STATUSES as never[])
+    .execute();
+
+  let updated = 0;
+  for (const shipment of inFlightShipments) {
+    try {
+      const tracker = await getTracker(apiKey, shipment.provider_tracker_id!);
+      const beforeStatus = shipment.normalized_status;
+      const { updated: statusApplied } = await applyTrackerSnapshot(db, shipment, tracker);
+      if (statusApplied && normalizeEasyPostStatus(tracker.status) !== beforeStatus) {
+        await db.updateTable("shipments").set({ sync_flag: "UPDATED" }).where("id", "=", shipment.id).execute();
+        updated++;
+      }
+    } catch {
+      continue; // one bad tracker shouldn't abort the rest of the sync
+    }
+  }
+  return { checked: inFlightShipments.length, updated };
+}
+
+/**
+ * Part 2 of the manual sync: actively lists recently-purchased EasyPost
  * shipments and attempts the same recipient match the webhook's auto-link
  * path uses, for labels bought outside this app whose webhook event
- * hasn't arrived yet. Every shipment this sync actually changes gets a
- * persistent `sync_flag` ('NEW' for a first-time auto-link, 'UPDATED' for
- * a status/tracking-number change on an already-known one) so staff can
- * see what changed without having been the one watching the click happen.
+ * hasn't arrived yet. Only relevant where unlinked For Shipping orders are
+ * actually in view (For Shipping/Tracking's "Sync now"), not Shipped's
+ * narrower "Refresh tracking".
  */
+async function searchForNewLabels(
+  db: ReturnType<typeof getDb>,
+  apiKey: string,
+  userId: string,
+): Promise<{ checked: number; newCount: number; updatedCount: number; listError?: string }> {
+  const [candidates, knownTrackers] = await Promise.all([
+    db.selectFrom("orders").selectAll().where("order_status", "in", ["ON_HOLD", "READY_TO_SHIP", "BATCHED"]).execute(),
+    db.selectFrom("shipments").select("provider_tracker_id").where("provider_tracker_id", "is not", null).execute(),
+  ]);
+  const knownTrackerIds = new Set(knownTrackers.map((r) => r.provider_tracker_id));
+
+  let newCount = 0;
+  let updatedCount = 0;
+  let recentShipments: Awaited<ReturnType<typeof listPurchasedShipments>>["shipments"] = [];
+  try {
+    ({ shipments: recentShipments } = await listPurchasedShipments(apiKey, 100));
+  } catch (err) {
+    const message = err instanceof EasyPostError ? JSON.stringify(err.body) : "Could not reach EasyPost.";
+    return { checked: 0, newCount, updatedCount, listError: message };
+  }
+
+  for (const epShipment of recentShipments) {
+    const tracker = epShipment.tracker;
+    if (!tracker || knownTrackerIds.has(tracker.id) || !epShipment.to_address) continue;
+
+    const matchedOrder = matchOrderForRecipient(candidates, epShipment.to_address);
+    if (!matchedOrder) continue;
+
+    const linked = await linkOrderToTracker(
+      db,
+      matchedOrder,
+      tracker,
+      { eventId: null, eventType: "manual_sync", eventTime: new Date().toISOString() },
+      { userId, reason: "Found via manual 'Sync now' — matched by recipient name + delivery address." },
+    );
+    if (linked) {
+      knownTrackerIds.add(tracker.id);
+      if (linked.wasNew) newCount++;
+      else updatedCount++;
+    }
+  }
+
+  return { checked: recentShipments.length, newCount, updatedCount };
+}
+
+// Manual "Sync now" — an on-demand pull complementing the real-time
+// webhook (worker/routes/webhooksEasypost.ts) and the periodic
+// reconciliation Cron (worker/jobs/easypostReconciliation.ts), for staff
+// who don't want to wait. Runs both halves: resyncs tracked shipments'
+// status and actively searches for labels bought outside this app. Shown
+// on For Shipping/Tracking; Shipped gets the narrower /refresh-tracking
+// below instead, since only these two tabs have anything for part 2 to
+// find. Records a shared "manual_easypost_sync" job_runs entry (reusing
+// the same freshness-tracking helper the Cron jobs use) with checked
+// counts in the detail, so "did this actually run" has a real, persistent
+// answer even when nothing changed — not just a toast that can be missed.
 shipmentsDashboardRoutes.post("/sync-now", async (c) => {
   if (!c.env.EASYPOST_API_KEY) {
     return c.json({ error: "EASYPOST_NOT_CONFIGURED" }, 503);
@@ -249,62 +334,49 @@ shipmentsDashboardRoutes.post("/sync-now", async (c) => {
   const apiKey = c.env.EASYPOST_API_KEY;
   const user = c.get("user");
 
-  let updatedCount = 0;
-  let newCount = 0;
+  const tracked = await resyncTrackedShipments(db, apiKey);
+  const search = await searchForNewLabels(db, apiKey, user.id);
 
-  const inFlightShipments = await db
-    .selectFrom("shipments")
-    .selectAll()
-    .where("provider_tracker_id", "is not", null)
-    .where("normalized_status", "not in", TERMINAL_SHIPMENT_STATUSES as never[])
-    .execute();
+  await upsertJobRun(db, "manual_easypost_sync", {
+    status: search.listError ? "ERROR" : "SUCCESS",
+    error: search.listError,
+    detail: `Checked ${tracked.checked} tracked shipment(s) + ${search.checked} recent EasyPost label(s) — ${search.newCount} new, ${tracked.updated + search.updatedCount} updated.`,
+  });
 
-  for (const shipment of inFlightShipments) {
-    try {
-      const tracker = await getTracker(apiKey, shipment.provider_tracker_id!);
-      const beforeStatus = shipment.normalized_status;
-      const { updated } = await applyTrackerSnapshot(db, shipment, tracker);
-      if (updated && normalizeEasyPostStatus(tracker.status) !== beforeStatus) {
-        await db.updateTable("shipments").set({ sync_flag: "UPDATED" }).where("id", "=", shipment.id).execute();
-        updatedCount++;
-      }
-    } catch {
-      continue; // one bad tracker shouldn't abort the rest of the sync
-    }
+  return c.json({
+    ok: true,
+    newCount: search.newCount,
+    updatedCount: tracked.updated + search.updatedCount,
+    checkedTracked: tracked.checked,
+    checkedRecent: search.checked,
+    listError: search.listError,
+  });
+});
+
+// Narrower manual action for the Shipped tab specifically: only re-checks
+// the status of shipments already shown there (part 1 above) — no active
+// search, since Shipped only lists orders that already have a shipment
+// and so has nothing new for part 2 to discover. Shares the same
+// "manual_easypost_sync" freshness record as /sync-now.
+shipmentsDashboardRoutes.post("/refresh-tracking", async (c) => {
+  if (!c.env.EASYPOST_API_KEY) {
+    return c.json({ error: "EASYPOST_NOT_CONFIGURED" }, 503);
   }
+  const db = getDb(c.env.DB);
+  const tracked = await resyncTrackedShipments(db, c.env.EASYPOST_API_KEY);
 
-  const [candidates, knownTrackers] = await Promise.all([
-    db.selectFrom("orders").selectAll().where("order_status", "in", ["ON_HOLD", "READY_TO_SHIP", "BATCHED"]).execute(),
-    db.selectFrom("shipments").select("provider_tracker_id").where("provider_tracker_id", "is not", null).execute(),
-  ]);
-  const knownTrackerIds = new Set(knownTrackers.map((r) => r.provider_tracker_id));
+  await upsertJobRun(db, "manual_easypost_sync", {
+    status: "SUCCESS",
+    detail: `Checked ${tracked.checked} tracked shipment(s) — ${tracked.updated} updated.`,
+  });
 
-  try {
-    const { shipments: recentShipments } = await listPurchasedShipments(apiKey, 100);
-    for (const epShipment of recentShipments) {
-      const tracker = epShipment.tracker;
-      if (!tracker || knownTrackerIds.has(tracker.id) || !epShipment.to_address) continue;
+  return c.json({ ok: true, updatedCount: tracked.updated, checkedTracked: tracked.checked });
+});
 
-      const matchedOrder = matchOrderForRecipient(candidates, epShipment.to_address);
-      if (!matchedOrder) continue;
-
-      const linked = await linkOrderToTracker(
-        db,
-        matchedOrder,
-        tracker,
-        { eventId: null, eventType: "manual_sync", eventTime: new Date().toISOString() },
-        { userId: user.id, reason: "Found via manual 'Sync now' — matched by recipient name + delivery address." },
-      );
-      if (linked) {
-        knownTrackerIds.add(tracker.id);
-        if (linked.wasNew) newCount++;
-        else updatedCount++;
-      }
-    }
-  } catch (err) {
-    const message = err instanceof EasyPostError ? JSON.stringify(err.body) : "Could not reach EasyPost.";
-    return c.json({ ok: true, newCount, updatedCount, listError: message });
-  }
-
-  return c.json({ ok: true, newCount, updatedCount });
+// Backs the persistent "Last synced" indicator — durable across page
+// loads and staff shifts, unlike a toast only the clicking user would see.
+shipmentsDashboardRoutes.get("/sync-status", async (c) => {
+  const db = getDb(c.env.DB);
+  const jobRun = await db.selectFrom("job_runs").selectAll().where("job_name", "=", "manual_easypost_sync").executeTakeFirst();
+  return c.json({ lastRunAt: jobRun?.last_run_at ?? null, lastDetail: jobRun?.last_detail ?? null });
 });
