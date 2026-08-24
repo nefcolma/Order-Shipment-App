@@ -13,3 +13,8 @@ EASYPOST_WEBHOOK_SECRET=
 # Optional — only needed once the AI anomaly-explanation layer (Milestone 6
 # Layer 3) is wired up.
 ANTHROPIC_API_KEY=
+
+# Shared password gating "Smart Access" (worker/routes/smartAccess.ts) — a
+# read-only entry into Home/Shipments Dashboard for a small, known external
+# group. No individual accounts; one password for everyone with the link.
+SMART_ACCESS_PASSWORD=

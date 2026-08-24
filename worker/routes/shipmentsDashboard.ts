@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import type { Kysely } from "kysely";
 import { getDb } from "../db/client";
 import { currentCentralDateKey } from "../lib/centralTime";
 import { groupOrdersForShipping } from "../lib/shipmentGrouping";
@@ -9,7 +10,7 @@ import { applyTrackerSnapshot } from "../lib/shipmentSync";
 import { TERMINAL_SHIPMENT_STATUSES } from "../jobs/easypostReconciliation";
 import { upsertJobRun } from "../lib/jobRuns";
 import { requireAuth, type AppEnv } from "../middleware/auth";
-import type { Order, OrderCategory } from "../db/types";
+import type { Database, Order, OrderCategory } from "../db/types";
 
 export const shipmentsDashboardRoutes = new Hono<AppEnv>();
 shipmentsDashboardRoutes.use("*", requireAuth);
@@ -96,8 +97,14 @@ function withCommonNames<T extends { purchaser_name: string | null; shipping_rec
 // them) and ON_HOLD (still waiting out its state hold period) both show up;
 // the frontend disables ON_HOLD rows' checkboxes since shipping something
 // still legally on hold would violate the hold period this app enforces.
-shipmentsDashboardRoutes.get("/for-shipping", async (c) => {
-  const db = getDb(c.env.DB);
+//
+// Each of these 4 is extracted into its own exported function (not just a
+// route closure) so the read-only Smart Access realm
+// (worker/routes/smartAccess.ts) can show the exact same data staff see
+// without a second, independently-maintained copy of the query — avoids
+// the exact bug class (duplicated queries silently drifting apart) that
+// already bit the EasyPost auto-link candidate lookups earlier.
+export async function buildForShippingPayload(db: Kysely<Database>) {
   const orders = await db
     .selectFrom("orders")
     .selectAll()
@@ -108,18 +115,19 @@ shipmentsDashboardRoutes.get("/for-shipping", async (c) => {
 
   const todayDateKey = currentCentralDateKey();
 
-  return c.json({
+  return {
     todayDateKey,
     total: orders.length,
     orders: orders.map((o) => ({
       ...withCommonNames(o),
       ...withShippingCountdown(o.eligible_ship_at, todayDateKey),
     })),
-  });
-});
+  };
+}
 
-shipmentsDashboardRoutes.get("/shipped", async (c) => {
-  const db = getDb(c.env.DB);
+shipmentsDashboardRoutes.get("/for-shipping", async (c) => c.json(await buildForShippingPayload(getDb(c.env.DB))));
+
+export async function buildShippedPayload(db: Kysely<Database>) {
   const rows = await db
     .selectFrom("shipments")
     .innerJoin("orders", "orders.id", "shipments.order_id")
@@ -158,13 +166,13 @@ shipmentsDashboardRoutes.get("/shipped", async (c) => {
     });
   }
 
-  return c.json(
-    rows.map((r, i) => ({
-      ...withCommonNames(r),
-      combinedIndividual: combinedByRowIndex.get(i) ? "Combined" : "Individual",
-    })),
-  );
-});
+  return rows.map((r, i) => ({
+    ...withCommonNames(r),
+    combinedIndividual: combinedByRowIndex.get(i) ? "Combined" : "Individual",
+  }));
+}
+
+shipmentsDashboardRoutes.get("/shipped", async (c) => c.json(await buildShippedPayload(getDb(c.env.DB))));
 
 // Deliberately just 3 columns per explicit user instruction ("Tracking debe
 // ser más simplificado, solo deben aparecer 3 columnas: Order Number,
@@ -173,9 +181,8 @@ shipmentsDashboardRoutes.get("/shipped", async (c) => {
 // set, since both read from `shipments.tracking_number` directly; no
 // separate column or sync needed). Also excludes RETURN_TO_SENDER, same as
 // /shipped, so a returned shipment consistently disappears from both at once.
-shipmentsDashboardRoutes.get("/tracking", async (c) => {
-  const db = getDb(c.env.DB);
-  const rows = await db
+export async function buildTrackingPayload(db: Kysely<Database>) {
+  return db
     .selectFrom("shipments")
     .innerJoin("orders", "orders.id", "shipments.order_id")
     .select([
@@ -189,8 +196,9 @@ shipmentsDashboardRoutes.get("/tracking", async (c) => {
     .orderBy("shipments.last_synced_at", "desc")
     .limit(LIST_LIMIT)
     .execute();
-  return c.json(rows);
-});
+}
+
+shipmentsDashboardRoutes.get("/tracking", async (c) => c.json(await buildTrackingPayload(getDb(c.env.DB))));
 
 // Union of explicitly CANCELED orders and shipments that came back
 // RETURN_TO_SENDER — "en removed and cancel deben de salir todas las ordenes
@@ -198,8 +206,7 @@ shipmentsDashboardRoutes.get("/tracking", async (c) => {
 // surfaces here instead). Two different shapes (an order with no shipment at
 // all vs. an order+shipment pair), so they're queried separately and merged
 // by order id in application code rather than forced into one SQL UNION.
-shipmentsDashboardRoutes.get("/removed-cancelled", async (c) => {
-  const db = getDb(c.env.DB);
+export async function buildRemovedCancelledPayload(db: Kysely<Database>) {
   const todayDateKey = currentCentralDateKey();
 
   const [canceledOrders, returnedRows] = await Promise.all([
@@ -217,13 +224,13 @@ shipmentsDashboardRoutes.get("/removed-cancelled", async (c) => {
   const byId = new Map<string, Order>();
   for (const o of [...canceledOrders, ...returnedRows]) byId.set(o.id, o);
 
-  return c.json(
-    Array.from(byId.values()).map((o) => ({
-      ...withCommonNames(o),
-      ...withShippingCountdown(o.eligible_ship_at, todayDateKey),
-    })),
-  );
-});
+  return Array.from(byId.values()).map((o) => ({
+    ...withCommonNames(o),
+    ...withShippingCountdown(o.eligible_ship_at, todayDateKey),
+  }));
+}
+
+shipmentsDashboardRoutes.get("/removed-cancelled", async (c) => c.json(await buildRemovedCancelledPayload(getDb(c.env.DB))));
 
 /**
  * Part 1 of the manual sync: re-fetches every in-flight shipment's status

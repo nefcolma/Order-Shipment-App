@@ -2,8 +2,10 @@ import type { ReactNode } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import { CustomerAuthProvider, useCustomerAuth } from "./context/CustomerAuthContext";
+import { SmartAccessProvider, useSmartAccess } from "./context/SmartAccessContext";
 import Layout from "./components/Layout";
 import PortalLayout from "./components/PortalLayout";
+import SmartAccessLayout from "./components/SmartAccessLayout";
 import LoginPage from "./pages/LoginPage";
 import HomePage from "./pages/HomePage";
 import ShipmentsDashboardPage from "./pages/ShipmentsDashboardPage";
@@ -20,6 +22,9 @@ import PortalLoginPage from "./pages/portal/PortalLoginPage";
 import PortalRegisterPage from "./pages/portal/PortalRegisterPage";
 import MyOrdersPage from "./pages/portal/MyOrdersPage";
 import PortalOrderDetailPage from "./pages/portal/PortalOrderDetailPage";
+import SmartAccessLoginPage from "./pages/smart-access/SmartAccessLoginPage";
+import SmartAccessHomePage from "./pages/smart-access/SmartAccessHomePage";
+import SmartAccessShipmentsDashboardPage from "./pages/smart-access/SmartAccessShipmentsDashboardPage";
 
 function RequireAuth({ children }: { children: ReactNode }) {
   const { user, loading } = useAuth();
@@ -53,12 +58,37 @@ function RequireCustomerAuth({ children }: { children: ReactNode }) {
   return <>{children}</>;
 }
 
+function RequireSmartAccess({ children }: { children: ReactNode }) {
+  const { authenticated, loading } = useSmartAccess();
+  if (loading) {
+    return (
+      <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <div className="ui-label">Loading…</div>
+      </div>
+    );
+  }
+  if (!authenticated) return <Navigate to="/smart-access" replace />;
+  return <>{children}</>;
+}
+
 export default function App() {
   return (
     <AuthProvider>
       <CustomerAuthProvider>
+        <SmartAccessProvider>
         <Routes>
           <Route path="/login" element={<LoginPage />} />
+          <Route path="/smart-access" element={<SmartAccessLoginPage />} />
+          <Route
+            element={
+              <RequireSmartAccess>
+                <SmartAccessLayout />
+              </RequireSmartAccess>
+            }
+          >
+            <Route path="/smart-access/home" element={<SmartAccessHomePage />} />
+            <Route path="/smart-access/shipments-dashboard" element={<SmartAccessShipmentsDashboardPage />} />
+          </Route>
           <Route element={<PortalLayout />}>
             <Route path="/track" element={<TrackPage />} />
             <Route path="/portal/login" element={<PortalLoginPage />} />
@@ -122,6 +152,7 @@ export default function App() {
           </Route>
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
+        </SmartAccessProvider>
       </CustomerAuthProvider>
     </AuthProvider>
   );

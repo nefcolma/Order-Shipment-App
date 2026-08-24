@@ -1,7 +1,9 @@
 import { Hono } from "hono";
+import type { Kysely } from "kysely";
 import { getDb } from "../db/client";
 import { currentCentralDateKey } from "../lib/centralTime";
 import { requireAuth, type AppEnv } from "../middleware/auth";
+import type { Database } from "../db/types";
 
 export const dashboardRoutes = new Hono<AppEnv>();
 dashboardRoutes.use("*", requireAuth);
@@ -9,8 +11,11 @@ dashboardRoutes.use("*", requireAuth);
 const PENDING_STATUSES = ["ON_HOLD", "READY_TO_SHIP", "BATCHED", "LABEL_CREATED"] as const;
 const SHIPPED_STATUSES = ["IN_TRANSIT", "DELIVERED", "DELIVERY_EXCEPTION", "ADDRESS_CHANGE_REQUIRED", "RETURN_TO_SENDER"] as const;
 
-dashboardRoutes.get("/", async (c) => {
-  const db = getDb(c.env.DB);
+// Extracted so the read-only Smart Access realm (worker/routes/smartAccess.ts)
+// can show the exact same Home data staff see, without duplicating this
+// query logic in a second place where it could silently drift out of sync
+// (the same bug class that hit the EasyPost auto-link candidate queries).
+export async function buildDashboardPayload(db: Kysely<Database>) {
   const todayKey = currentCentralDateKey();
   const yearStart = `${todayKey.slice(0, 4)}-01-01T00:00:00.000Z`;
 
@@ -92,7 +97,7 @@ dashboardRoutes.get("/", async (c) => {
     .where("tracking_number", "is", null)
     .executeTakeFirst();
 
-  return c.json({
+  return {
     receivedNotShipped: {
       total: notShippedRows.length,
       oldestAgeDays,
@@ -109,5 +114,10 @@ dashboardRoutes.get("/", async (c) => {
       lastCetUpload: lastCetUpload?.uploaded_at ?? null,
       jobs: jobRuns,
     },
-  });
+  };
+}
+
+dashboardRoutes.get("/", async (c) => {
+  const db = getDb(c.env.DB);
+  return c.json(await buildDashboardPayload(db));
 });

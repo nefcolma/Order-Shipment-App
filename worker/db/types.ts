@@ -397,6 +397,24 @@ export interface CustomerLoginAttemptsTable {
   attempted_at: Generated<ISODate>;
 }
 
+// "Smart Access" — a read-only, shared-password entry into staff's own
+// Home/Shipments Dashboard data (no per-person identity, unlike the
+// customer portal above). See migration 0010_smart_access.sql.
+export interface SmartAccessSessionsTable {
+  id: string;
+  created_at: Generated<ISODate>;
+  expires_at: ISODate;
+  ip_address: string | null;
+  user_agent: string | null;
+}
+
+export interface SmartAccessLoginAttemptsTable {
+  id: string;
+  success: Bool;
+  ip_address: string | null;
+  attempted_at: Generated<ISODate>;
+}
+
 export interface CustomerOrderLinksTable {
   customer_id: string;
   order_id: string;
@@ -446,6 +464,8 @@ export interface Database {
   customer_order_links: CustomerOrderLinksTable;
   track_lookup_attempts: TrackLookupAttemptsTable;
   smart_charges: SmartChargesTable;
+  smart_access_sessions: SmartAccessSessionsTable;
+  smart_access_login_attempts: SmartAccessLoginAttemptsTable;
 }
 
 export type User = Selectable<UsersTable>;

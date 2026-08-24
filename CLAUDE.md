@@ -1310,3 +1310,69 @@ hidden link) block it. Confirmed the sidebar fix live by scrolling deep
 into a long Audit Log page — full nav stayed visible and reachable the
 entire time. Test account fully deleted (session, login_attempts,
 audit_log, users row) afterward. Deployed to production.
+
+## "Smart Access": shared-password read-only mirror of Home + Shipments Dashboard (2026-08-24)
+
+User asked to convert the customer portal's login into a password-only
+"Smart Access" showing the same data as staff's Home + Shipments
+Dashboard, read-only. Given the real stakes (a single password would
+expose every family's name/address/phone/status if misused), asked who
+this is really for before building — confirmed: a small, known external
+group (business partners, other funeral homes), not the general public or
+real end customers (who already have the correctly-scoped, per-family
+customer portal documented above — untouched by this work).
+
+Built as a **third, fully separate identity realm** — not a repurposing
+of `/portal/login` (which stays the individual-account customer login) —
+specifically to avoid destroying the just-built individual customer
+portal or conflating two different audiences with different data-scoping
+needs. New `/smart-access` login page, own session cookie
+(`osa_smart_access_session`), own tables (`smart_access_sessions`,
+`smart_access_login_attempts`, migration `0010_smart_access.sql`) — no
+per-person identity at all, since it's one shared password, not accounts.
+Password lives in the `SMART_ACCESS_PASSWORD` Worker secret, checked with
+the same constant-time string comparison already proven for EasyPost
+webhook signatures (`timingSafeEqualStr`, exported from
+`easypostWebhook.ts` rather than re-implemented).
+
+**Zero query duplication with the real staff pages** — the actual risk
+this design guards against, given duplicated queries already caused two
+real bugs earlier in this project (the EasyPost auto-link candidate
+lookups). `worker/routes/dashboard.ts` and `worker/routes/
+shipmentsDashboard.ts`'s five read handlers were each extracted into an
+exported `build*Payload(db)` function; the real staff routes and the new
+`worker/routes/smartAccess.ts` routes both call the exact same functions,
+so Smart Access can never show different data than staff see by accident.
+No mutation endpoints exist under `/api/v1/smart-access` at all — the
+frontend pages (`src/pages/smart-access/`) render every cell as plain
+text/badges, with every interactive control (checkboxes, dropdowns,
+editable inputs, Sync/Refresh/Generate buttons) simply omitted rather
+than disabled, so there's no stray control that could leak a write path
+into a realm gated only by a shared password.
+
+**Real bug caught during local testing, fixed before deploy**: the
+login-attempt rate limiter was initially scoped globally (any 10 failed
+attempts within 15 minutes from anyone would lock out everyone), which a
+single person mistyping the password repeatedly would have used to
+accidentally deny the whole trusted group access. Fixed to scope by IP
+address instead, matching how the *real* attacker-facing risk (one person
+guessing) should be contained without collateral damage to the rest of
+the group.
+
+Also added `SMART_ACCESS_LOGIN_SUCCESS`/`_FAILURE` audit log entries
+(`userId: null`, reason includes IP) — the only visibility into "did
+someone use the shared password and when" for a realm with no individual
+accounts to attribute activity to; not requested explicitly, but a
+direct, cheap mitigation for the accountability gap flagged before
+building this at all.
+
+Verified end-to-end against local D1 first, then a **real production
+login** with the actual `SMART_ACCESS_PASSWORD` secret: correct password
+succeeds and shows real data (matching production's real order counts);
+wrong password rejected; rate limiting confirmed (10 failures → 429,
+scoped per IP after the fix); confirmed in the browser that the read-only
+pages render zero interactive controls (checkboxes, dropdowns, action
+buttons) — only tab navigation; confirmed the smart-access session cookie
+does not authenticate against either the staff or customer realms and
+vice versa. Migration applied to production D1, secret set via
+`wrangler secret put`, deployed.

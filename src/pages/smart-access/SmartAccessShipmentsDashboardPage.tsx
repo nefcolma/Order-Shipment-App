@@ -1,0 +1,363 @@
+import { useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { api } from "../../lib/api";
+import StatusBadge from "../../components/StatusBadge";
+
+type TabKey = "for-shipping" | "shipped" | "tracking" | "removed-cancelled";
+
+const TABS: { key: TabKey; label: string }[] = [
+  { key: "for-shipping", label: "For Shipping" },
+  { key: "shipped", label: "Shipped" },
+  { key: "tracking", label: "Tracking" },
+  { key: "removed-cancelled", label: "Removed/Cancelled" },
+];
+
+interface CommonOrderFields {
+  billToName: string;
+  shipToName: string;
+  primary_street_address: string | null;
+  city: string | null;
+  state: string;
+  shipToCountry: string;
+  zip: string | null;
+  primary_phone_raw: string | null;
+  special_comments: string | null;
+}
+
+interface ForShippingRow extends CommonOrderFields {
+  id: string;
+  contract_number: string;
+  sale_date: string | null;
+  eligible_ship_at: string;
+  order_status: string;
+  daysBeforeShipping: number;
+  forShippingToday: "Yes" | "Not Yet";
+}
+
+interface ShippedRow extends CommonOrderFields {
+  orderId: string;
+  contract_number: string;
+  sale_date: string | null;
+  label_created_at: string | null;
+  carrier: string | null;
+  tracking_number: string | null;
+  normalized_status: string;
+  combinedIndividual: "Combined" | "Individual";
+  invoice_sent: "YES" | "NO" | null;
+  sync_flag: "NEW" | "UPDATED" | null;
+}
+
+interface TrackingRow {
+  orderNumber: string;
+  trackingReference: string | null;
+  status: string;
+}
+
+interface RemovedCancelledRow extends CommonOrderFields {
+  id: string;
+  contract_number: string;
+  sale_date: string | null;
+  eligible_ship_at: string;
+  order_status: string;
+  updated_at: string;
+  daysBeforeShipping: number;
+  forShippingToday: "Yes" | "Not Yet";
+}
+
+function Loading() {
+  return (
+    <div className="stack" style={{ padding: "1.5rem" }}>
+      <div className="skeleton" style={{ height: "1.5rem" }} />
+      <div className="skeleton" style={{ height: "1.5rem" }} />
+    </div>
+  );
+}
+
+// The Order Status column shows the same "Hold"/"Awaiting Shipment"
+// terminology as the staff For Shipping tab, just as plain text — no
+// dropdown, since Smart Access is read-only.
+function forShippingStatusLabel(status: string): string {
+  return status === "ON_HOLD" ? "Hold" : "Awaiting Shipment";
+}
+
+// Read-only mirror of the staff Shipments Dashboard (same 4 tabs, same
+// data via worker/routes/smartAccess.ts's shared build*Payload functions)
+// — no checkboxes, no editable cells, no action buttons (Sync now,
+// Refresh tracking, Generate & download reports, mark-as-shipped, status
+// changes). Every mutation surface from the staff version is simply
+// omitted rather than disabled, so there's no risk of a stray control
+// leaking a write path into a realm gated only by a shared password.
+export default function SmartAccessShipmentsDashboardPage() {
+  const [params, setParams] = useSearchParams();
+  const requestedTab = params.get("tab") as TabKey | null;
+  const activeTab: TabKey = TABS.some((t) => t.key === requestedTab) ? (requestedTab as TabKey) : "for-shipping";
+
+  const [forShipping, setForShipping] = useState<ForShippingRow[] | null>(null);
+  const [todayDateKey, setTodayDateKey] = useState<string | null>(null);
+  const [forShippingTotal, setForShippingTotal] = useState<number | null>(null);
+  const [shipped, setShipped] = useState<ShippedRow[] | null>(null);
+  const [tracking, setTracking] = useState<TrackingRow[] | null>(null);
+  const [removedCancelled, setRemovedCancelled] = useState<RemovedCancelledRow[] | null>(null);
+  const [error, setError] = useState(false);
+
+  function setActiveTab(tab: TabKey) {
+    setParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.set("tab", tab);
+      return next;
+    });
+  }
+
+  useEffect(() => {
+    setError(false);
+    Promise.all([
+      api.get<{ todayDateKey: string; total: number; orders: ForShippingRow[] }>("/smart-access/data/shipments-dashboard/for-shipping"),
+      api.get<ShippedRow[]>("/smart-access/data/shipments-dashboard/shipped"),
+      api.get<TrackingRow[]>("/smart-access/data/shipments-dashboard/tracking"),
+      api.get<RemovedCancelledRow[]>("/smart-access/data/shipments-dashboard/removed-cancelled"),
+    ])
+      .then(([fs, sh, tr, rc]) => {
+        setForShipping(fs.orders);
+        setTodayDateKey(fs.todayDateKey);
+        setForShippingTotal(fs.total);
+        setShipped(sh);
+        setTracking(tr);
+        setRemovedCancelled(rc);
+      })
+      .catch(() => setError(true));
+  }, []);
+
+  return (
+    <div className="stack">
+      <div className="page-header">
+        <div>
+          <h1>Shipments Dashboard</h1>
+          <p className="ui-label">A live, read-only view of orders across the shipping lifecycle.</p>
+          {todayDateKey && (
+            <p className="ui-label">
+              Date Today: {todayDateKey}
+              {forShippingTotal !== null && ` · Total: ${forShippingTotal}`}
+            </p>
+          )}
+        </div>
+      </div>
+
+      {error && <div className="error-state">Couldn't load the dashboard.</div>}
+
+      {!error && (
+        <div className="sheet">
+          <div className="sheet-body">
+            {activeTab === "for-shipping" && <ForShippingTable rows={forShipping} />}
+            {activeTab === "shipped" && <ShippedTable rows={shipped} />}
+            {activeTab === "tracking" && <TrackingTable rows={tracking} />}
+            {activeTab === "removed-cancelled" && <RemovedCancelledTable rows={removedCancelled} />}
+          </div>
+          <div className="sheet-tabs">
+            {TABS.map((tab) => (
+              <button
+                key={tab.key}
+                type="button"
+                className={`sheet-tab${activeTab === tab.key ? " active" : ""}`}
+                onClick={() => setActiveTab(tab.key)}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ForShippingTable({ rows }: { rows: ForShippingRow[] | null }) {
+  if (!rows) return <Loading />;
+  if (rows.length === 0) return <div className="empty-state">No orders waiting to ship.</div>;
+  return (
+    <table className="data-table">
+      <thead>
+        <tr>
+          <th>Bill To - Name</th>
+          <th>Order Date</th>
+          <th>Expected Ship Date</th>
+          <th>Days before shipping</th>
+          <th>For shipping today?</th>
+          <th>Order Status</th>
+          <th>Order Number</th>
+          <th>Ship To Address 1</th>
+          <th>Ship To City</th>
+          <th>Ship To State</th>
+          <th>Ship To Country</th>
+          <th>Ship To - Name</th>
+          <th>ZIP Code</th>
+          <th>Phone Number</th>
+          <th>Remarks</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((r) => (
+          <tr key={r.id}>
+            <td>{r.billToName}</td>
+            <td>{r.sale_date ?? "—"}</td>
+            <td>{r.eligible_ship_at.slice(0, 10)}</td>
+            <td>{r.daysBeforeShipping}</td>
+            <td>{r.forShippingToday}</td>
+            <td>{forShippingStatusLabel(r.order_status)}</td>
+            <td>{r.contract_number}</td>
+            <td>{r.primary_street_address ?? "—"}</td>
+            <td>{r.city ?? "—"}</td>
+            <td>{r.state}</td>
+            <td>{r.shipToCountry}</td>
+            <td>{r.shipToName}</td>
+            <td>{r.zip ?? "—"}</td>
+            <td>{r.primary_phone_raw ?? "—"}</td>
+            <td>{r.special_comments ?? "—"}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function ShippedTable({ rows }: { rows: ShippedRow[] | null }) {
+  if (!rows) return <Loading />;
+  if (rows.length === 0) return <div className="empty-state">No shipped orders yet.</div>;
+  return (
+    <table className="data-table">
+      <thead>
+        <tr>
+          <th>Bill To - Name</th>
+          <th>Order Date</th>
+          <th>Processed Date (Shipping)</th>
+          <th>Order Number</th>
+          <th>Ship To Address 1</th>
+          <th>Ship To City</th>
+          <th>Ship To State</th>
+          <th>Ship To Country</th>
+          <th>Ship To - Name</th>
+          <th>Invoice</th>
+          <th>Combined/Individual</th>
+          <th>Remarks</th>
+          <th>Carrier</th>
+          <th>Tracking Number</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((r) => (
+          <tr key={r.orderId}>
+            <td>
+              {r.sync_flag && (
+                <span
+                  style={{
+                    display: "inline-block",
+                    padding: "0.1rem 0.45rem",
+                    borderRadius: "999px",
+                    fontSize: "0.7rem",
+                    fontWeight: 600,
+                    color: "white",
+                    background: r.sync_flag === "NEW" ? "var(--color-success)" : "var(--color-accent)",
+                    marginRight: "0.4rem",
+                  }}
+                >
+                  {r.sync_flag === "NEW" ? "New" : "Updated"}
+                </span>
+              )}
+              {r.billToName}
+            </td>
+            <td>{r.sale_date ?? "—"}</td>
+            <td>{r.label_created_at ? r.label_created_at.slice(0, 10) : "—"}</td>
+            <td>{r.contract_number}</td>
+            <td>{r.primary_street_address ?? "—"}</td>
+            <td>{r.city ?? "—"}</td>
+            <td>{r.state}</td>
+            <td>{r.shipToCountry}</td>
+            <td>{r.shipToName}</td>
+            <td>{r.invoice_sent === "YES" ? "Yes" : r.invoice_sent === "NO" ? "No" : "—"}</td>
+            <td>{r.combinedIndividual}</td>
+            <td>{r.special_comments ?? "—"}</td>
+            <td>{r.carrier ?? "—"}</td>
+            <td>{r.tracking_number ?? "—"}</td>
+            <td><StatusBadge status={r.normalized_status} /></td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function TrackingTable({ rows }: { rows: TrackingRow[] | null }) {
+  if (!rows) return <Loading />;
+  if (rows.length === 0) return <div className="empty-state">No tracked shipments yet.</div>;
+  return (
+    <table className="data-table">
+      <thead>
+        <tr>
+          <th>Order Number</th>
+          <th>Tracking Reference</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((r) => (
+          <tr key={r.orderNumber}>
+            <td>{r.orderNumber}</td>
+            <td>{r.trackingReference ?? "—"}</td>
+            <td><StatusBadge status={r.status} /></td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function RemovedCancelledTable({ rows }: { rows: RemovedCancelledRow[] | null }) {
+  if (!rows) return <Loading />;
+  if (rows.length === 0) return <div className="empty-state">No removed or canceled orders.</div>;
+  return (
+    <table className="data-table">
+      <thead>
+        <tr>
+          <th>Bill To - Name</th>
+          <th>Order Date</th>
+          <th>Expected Ship Date</th>
+          <th>Days before shipping</th>
+          <th>For shipping today?</th>
+          <th>Order Status</th>
+          <th>Order Number</th>
+          <th>Ship To Address 1</th>
+          <th>Ship To City</th>
+          <th>Ship To State</th>
+          <th>Ship To Country</th>
+          <th>Ship To - Name</th>
+          <th>ZIP Code</th>
+          <th>Phone Number</th>
+          <th>Remarks</th>
+          <th>Updated</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((r) => (
+          <tr key={r.id}>
+            <td>{r.billToName}</td>
+            <td>{r.sale_date ?? "—"}</td>
+            <td>{r.eligible_ship_at.slice(0, 10)}</td>
+            <td>{r.daysBeforeShipping}</td>
+            <td>{r.forShippingToday}</td>
+            <td><StatusBadge status={r.order_status} /></td>
+            <td>{r.contract_number}</td>
+            <td>{r.primary_street_address ?? "—"}</td>
+            <td>{r.city ?? "—"}</td>
+            <td>{r.state}</td>
+            <td>{r.shipToCountry}</td>
+            <td>{r.shipToName}</td>
+            <td>{r.zip ?? "—"}</td>
+            <td>{r.primary_phone_raw ?? "—"}</td>
+            <td>{r.special_comments ?? "—"}</td>
+            <td>{new Date(r.updated_at).toLocaleString()}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}

@@ -16,6 +16,7 @@ import { smartChargesRoutes } from "./routes/smartCharges";
 import { trackRoutes } from "./routes/track";
 import { customerAuthRoutes } from "./routes/customerAuth";
 import { customerOrdersRoutes } from "./routes/customerOrders";
+import { smartAccessRoutes } from "./routes/smartAccess";
 import { getDb } from "./db/client";
 import { runHoldReleaseJob } from "./jobs/holdRelease";
 import { runEasyPostReconciliationJob } from "./jobs/easypostReconciliation";
@@ -50,6 +51,7 @@ app.route("/api/v1/smart-charges", smartChargesRoutes);
 app.route("/api/v1/track", trackRoutes);
 app.route("/api/v1/customer-auth", customerAuthRoutes);
 app.route("/api/v1/customer/orders", customerOrdersRoutes);
+app.route("/api/v1/smart-access", smartAccessRoutes);
 
 app.onError((err, c) => {
   console.error(err);
