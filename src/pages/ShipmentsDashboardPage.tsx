@@ -46,49 +46,85 @@ function matchesStatusFilter(status: string | null | undefined, filter: StatusFi
   return filter === "ALL" || status === filter;
 }
 
-function GroupStatusFilters({
+// Matches against whichever of Order Number / Tracking Number a row
+// actually has — Removed/Cancelled and For Shipping rows have no tracking
+// number field at all (no shipment yet), so the search there is
+// effectively Order-Number-only, which is correct for those tabs.
+function matchesSearch(
+  row: { orderNumber?: string | null; trackingNumber?: string | null },
+  query: string,
+): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  return (row.orderNumber ?? "").toLowerCase().includes(q) || (row.trackingNumber ?? "").toLowerCase().includes(q);
+}
+
+// Group/Status dropdowns plus a free-text search underneath them (per
+// explicit user request — "sube los filtros para que coloques debajo...
+// un buscador"), shared unchanged between the staff/worker Shipments
+// Dashboard and its Smart Access mirror.
+function FiltersBar({
   groupFilter,
   onGroupFilterChange,
   statusFilter,
   onStatusFilterChange,
   showStatusFilter,
+  searchQuery,
+  onSearchChange,
 }: {
   groupFilter: GroupFilter;
   onGroupFilterChange: (v: GroupFilter) => void;
   statusFilter: StatusFilter;
   onStatusFilterChange: (v: StatusFilter) => void;
   showStatusFilter: boolean;
+  searchQuery: string;
+  onSearchChange: (v: string) => void;
 }) {
   return (
-    <div className="row" style={{ gap: "1rem", alignItems: "center" }}>
-      <label className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
-        <span className="ui-label">Group</span>
-        <select
-          value={groupFilter}
-          onChange={(e) => onGroupFilterChange(e.target.value as GroupFilter)}
-          style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
-        >
-          <option value="ALL">All</option>
-          <option value="SMART">Smart</option>
-          <option value="LEGACY">Legacy</option>
-          <option value="GENERAL">General</option>
-        </select>
-      </label>
-      {showStatusFilter && (
+    <div className="stack" style={{ gap: "0.6rem" }}>
+      <div className="row" style={{ gap: "1rem", alignItems: "center" }}>
         <label className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
-          <span className="ui-label">Status</span>
+          <span className="ui-label">Group</span>
           <select
-            value={statusFilter}
-            onChange={(e) => onStatusFilterChange(e.target.value as StatusFilter)}
+            value={groupFilter}
+            onChange={(e) => onGroupFilterChange(e.target.value as GroupFilter)}
             style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
           >
             <option value="ALL">All</option>
-            <option value="PRE_TRANSIT">Pre Transit</option>
-            <option value="DELIVERED">Delivered</option>
-            <option value="UNKNOWN">Unknown</option>
+            <option value="SMART">Smart</option>
+            <option value="LEGACY">Legacy</option>
+            <option value="GENERAL">General</option>
           </select>
         </label>
-      )}
+        {showStatusFilter && (
+          <label className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
+            <span className="ui-label">Status</span>
+            <select
+              value={statusFilter}
+              onChange={(e) => onStatusFilterChange(e.target.value as StatusFilter)}
+              style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+            >
+              <option value="ALL">All</option>
+              <option value="PRE_TRANSIT">Pre Transit</option>
+              <option value="DELIVERED">Delivered</option>
+              <option value="UNKNOWN">Unknown</option>
+            </select>
+          </label>
+        )}
+      </div>
+      <input
+        type="search"
+        value={searchQuery}
+        onChange={(e) => onSearchChange(e.target.value)}
+        placeholder="Search by Order Number or Tracking Number…"
+        style={{
+          width: "100%",
+          maxWidth: "24rem",
+          padding: "0.4rem 0.6rem",
+          border: "1px solid var(--color-border)",
+          borderRadius: "var(--radius-md)",
+        }}
+      />
     </div>
   );
 }
@@ -172,13 +208,30 @@ export default function ShipmentsDashboardPage() {
   const [lastSyncDetail, setLastSyncDetail] = useState<string | null>(null);
   const [groupFilter, setGroupFilter] = useState<GroupFilter>("ALL");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
+  const [searchQuery, setSearchQuery] = useState("");
 
-  const filteredForShipping = forShipping?.filter((r) => matchesGroupFilter(r.category, groupFilter)) ?? null;
+  const filteredForShipping =
+    forShipping?.filter(
+      (r) => matchesGroupFilter(r.category, groupFilter) && matchesSearch({ orderNumber: r.contract_number }, searchQuery),
+    ) ?? null;
   const filteredShipped =
-    shipped?.filter((r) => matchesGroupFilter(r.category, groupFilter) && matchesStatusFilter(r.normalized_status, statusFilter)) ?? null;
+    shipped?.filter(
+      (r) =>
+        matchesGroupFilter(r.category, groupFilter) &&
+        matchesStatusFilter(r.normalized_status, statusFilter) &&
+        matchesSearch({ orderNumber: r.contract_number, trackingNumber: r.tracking_number }, searchQuery),
+    ) ?? null;
   const filteredTracking =
-    tracking?.filter((r) => matchesGroupFilter(r.category, groupFilter) && matchesStatusFilter(r.status, statusFilter)) ?? null;
-  const filteredRemovedCancelled = removedCancelled?.filter((r) => matchesGroupFilter(r.category, groupFilter)) ?? null;
+    tracking?.filter(
+      (r) =>
+        matchesGroupFilter(r.category, groupFilter) &&
+        matchesStatusFilter(r.status, statusFilter) &&
+        matchesSearch({ orderNumber: r.orderNumber, trackingNumber: r.trackingReference }, searchQuery),
+    ) ?? null;
+  const filteredRemovedCancelled =
+    removedCancelled?.filter(
+      (r) => matchesGroupFilter(r.category, groupFilter) && matchesSearch({ orderNumber: r.contract_number }, searchQuery),
+    ) ?? null;
 
   function setActiveTab(tab: TabKey) {
     setParams((prev) => {
@@ -214,20 +267,22 @@ export default function ShipmentsDashboardPage() {
     load();
   }, []);
 
-  // One ZIP, one click, one file — looping <a download> clicks per report
-  // (the old approach) silently hit Chrome's "this site wants to download
-  // multiple files" gate: confirmed via network-request inspection that
-  // every download after the first never even fired a request, with
-  // nothing for the frontend to detect (a plain <a> click has no
-  // success/failure signal). A single archive download sidesteps that
-  // browser behavior entirely.
-  function downloadReportsZip(batchId: string, batchNumber: string, businessDate: string) {
-    const a = document.createElement("a");
-    a.href = `/api/v1/shipping-batches/${batchId}/reports/download-all`;
-    a.download = `${batchNumber}_${businessDate}.zip`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+  // Individual downloads, one <a download> click per report file, staggered
+  // slightly — per explicit user preference for separate files over a ZIP.
+  // Note: some browsers show a one-time "this site wants to download
+  // multiple files" prompt on the 2nd+ file; clicking Allow lets every file
+  // after that come through normally for this site.
+  function downloadReportsIndividually(batchId: string, reports: { id: string; template_key: string }[], businessDate: string) {
+    reports.forEach((report, i) => {
+      setTimeout(() => {
+        const a = document.createElement("a");
+        a.href = `/api/v1/shipping-batches/${batchId}/reports/${report.id}/download`;
+        a.download = `${report.template_key}_${businessDate}.xlsx`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }, i * 250);
+    });
   }
 
   async function handleGenerateAndDownload() {
@@ -242,8 +297,10 @@ export default function ShipmentsDashboardPage() {
       if (detail.reports.length === 0) {
         setGenerateNotice("No report files were generated — there may be nothing eligible to ship right now.");
       } else {
-        downloadReportsZip(batch.id, detail.batch_number, detail.business_date);
-        setGenerateNotice(`Downloaded a ZIP with ${detail.reports.length} report file(s), dated ${detail.business_date}.`);
+        downloadReportsIndividually(batch.id, detail.reports, detail.business_date);
+        setGenerateNotice(
+          `Downloading ${detail.reports.length} report file(s), dated ${detail.business_date}. If your browser asks to allow multiple downloads, choose Allow.`,
+        );
       }
       load();
     } catch (err) {
@@ -391,12 +448,14 @@ export default function ShipmentsDashboardPage() {
         </div>
       </div>
 
-      <GroupStatusFilters
+      <FiltersBar
         groupFilter={groupFilter}
         onGroupFilterChange={setGroupFilter}
         statusFilter={statusFilter}
         onStatusFilterChange={setStatusFilter}
         showStatusFilter={activeTab === "shipped" || activeTab === "tracking"}
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
       />
 
       {SYNC_TABS.includes(activeTab) && syncError && <div className="banner banner-error">{syncError}</div>}

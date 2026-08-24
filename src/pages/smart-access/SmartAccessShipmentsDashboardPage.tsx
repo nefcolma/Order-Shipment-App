@@ -44,49 +44,82 @@ function matchesStatusFilter(status: string | null | undefined, filter: StatusFi
   return filter === "ALL" || status === filter;
 }
 
-function GroupStatusFilters({
+// Matches against whichever of Order Number / Tracking Number a row
+// actually has — kept identical to the staff Shipments Dashboard's helper
+// of the same name.
+function matchesSearch(
+  row: { orderNumber?: string | null; trackingNumber?: string | null },
+  query: string,
+): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  return (row.orderNumber ?? "").toLowerCase().includes(q) || (row.trackingNumber ?? "").toLowerCase().includes(q);
+}
+
+// Same Group/Status/search filter bar as the staff Shipments Dashboard —
+// kept in sync per the standing cross-realm parity rule.
+function FiltersBar({
   groupFilter,
   onGroupFilterChange,
   statusFilter,
   onStatusFilterChange,
   showStatusFilter,
+  searchQuery,
+  onSearchChange,
 }: {
   groupFilter: GroupFilter;
   onGroupFilterChange: (v: GroupFilter) => void;
   statusFilter: StatusFilter;
   onStatusFilterChange: (v: StatusFilter) => void;
   showStatusFilter: boolean;
+  searchQuery: string;
+  onSearchChange: (v: string) => void;
 }) {
   return (
-    <div className="row" style={{ gap: "1rem", alignItems: "center" }}>
-      <label className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
-        <span className="ui-label">Group</span>
-        <select
-          value={groupFilter}
-          onChange={(e) => onGroupFilterChange(e.target.value as GroupFilter)}
-          style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
-        >
-          <option value="ALL">All</option>
-          <option value="SMART">Smart</option>
-          <option value="LEGACY">Legacy</option>
-          <option value="GENERAL">General</option>
-        </select>
-      </label>
-      {showStatusFilter && (
+    <div className="stack" style={{ gap: "0.6rem" }}>
+      <div className="row" style={{ gap: "1rem", alignItems: "center" }}>
         <label className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
-          <span className="ui-label">Status</span>
+          <span className="ui-label">Group</span>
           <select
-            value={statusFilter}
-            onChange={(e) => onStatusFilterChange(e.target.value as StatusFilter)}
+            value={groupFilter}
+            onChange={(e) => onGroupFilterChange(e.target.value as GroupFilter)}
             style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
           >
             <option value="ALL">All</option>
-            <option value="PRE_TRANSIT">Pre Transit</option>
-            <option value="DELIVERED">Delivered</option>
-            <option value="UNKNOWN">Unknown</option>
+            <option value="SMART">Smart</option>
+            <option value="LEGACY">Legacy</option>
+            <option value="GENERAL">General</option>
           </select>
         </label>
-      )}
+        {showStatusFilter && (
+          <label className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
+            <span className="ui-label">Status</span>
+            <select
+              value={statusFilter}
+              onChange={(e) => onStatusFilterChange(e.target.value as StatusFilter)}
+              style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+            >
+              <option value="ALL">All</option>
+              <option value="PRE_TRANSIT">Pre Transit</option>
+              <option value="DELIVERED">Delivered</option>
+              <option value="UNKNOWN">Unknown</option>
+            </select>
+          </label>
+        )}
+      </div>
+      <input
+        type="search"
+        value={searchQuery}
+        onChange={(e) => onSearchChange(e.target.value)}
+        placeholder="Search by Order Number or Tracking Number…"
+        style={{
+          width: "100%",
+          maxWidth: "24rem",
+          padding: "0.4rem 0.6rem",
+          border: "1px solid var(--color-border)",
+          borderRadius: "var(--radius-md)",
+        }}
+      />
     </div>
   );
 }
@@ -169,13 +202,30 @@ export default function SmartAccessShipmentsDashboardPage() {
   const [error, setError] = useState(false);
   const [groupFilter, setGroupFilter] = useState<GroupFilter>("ALL");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
+  const [searchQuery, setSearchQuery] = useState("");
 
-  const filteredForShipping = forShipping?.filter((r) => matchesGroupFilter(r.category, groupFilter)) ?? null;
+  const filteredForShipping =
+    forShipping?.filter(
+      (r) => matchesGroupFilter(r.category, groupFilter) && matchesSearch({ orderNumber: r.contract_number }, searchQuery),
+    ) ?? null;
   const filteredShipped =
-    shipped?.filter((r) => matchesGroupFilter(r.category, groupFilter) && matchesStatusFilter(r.normalized_status, statusFilter)) ?? null;
+    shipped?.filter(
+      (r) =>
+        matchesGroupFilter(r.category, groupFilter) &&
+        matchesStatusFilter(r.normalized_status, statusFilter) &&
+        matchesSearch({ orderNumber: r.contract_number, trackingNumber: r.tracking_number }, searchQuery),
+    ) ?? null;
   const filteredTracking =
-    tracking?.filter((r) => matchesGroupFilter(r.category, groupFilter) && matchesStatusFilter(r.status, statusFilter)) ?? null;
-  const filteredRemovedCancelled = removedCancelled?.filter((r) => matchesGroupFilter(r.category, groupFilter)) ?? null;
+    tracking?.filter(
+      (r) =>
+        matchesGroupFilter(r.category, groupFilter) &&
+        matchesStatusFilter(r.status, statusFilter) &&
+        matchesSearch({ orderNumber: r.orderNumber, trackingNumber: r.trackingReference }, searchQuery),
+    ) ?? null;
+  const filteredRemovedCancelled =
+    removedCancelled?.filter(
+      (r) => matchesGroupFilter(r.category, groupFilter) && matchesSearch({ orderNumber: r.contract_number }, searchQuery),
+    ) ?? null;
 
   function setActiveTab(tab: TabKey) {
     setParams((prev) => {
@@ -219,12 +269,14 @@ export default function SmartAccessShipmentsDashboardPage() {
         </div>
       </div>
 
-      <GroupStatusFilters
+      <FiltersBar
         groupFilter={groupFilter}
         onGroupFilterChange={setGroupFilter}
         statusFilter={statusFilter}
         onStatusFilterChange={setStatusFilter}
         showStatusFilter={activeTab === "shipped" || activeTab === "tracking"}
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
       />
 
       {error && <div className="error-state">Couldn't load the dashboard.</div>}

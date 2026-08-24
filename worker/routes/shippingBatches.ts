@@ -1,5 +1,4 @@
 import { Hono } from "hono";
-import { zipSync } from "fflate";
 import { getDb } from "../db/client";
 import { runAtomicBatch } from "../db/batch";
 import { uploadFile, downloadFile, sha256Hex, buildStorageKey } from "../lib/storage";
@@ -284,44 +283,6 @@ shippingBatchesRoutes.get("/:batchId/reports/:reportFileId/download", async (c) 
   });
 });
 
-/**
- * A single ZIP containing every report file for the batch. "Generate &
- * download reports" and "Download all reports" used to loop over each
- * report and trigger a separate <a download> click per file — real bug,
- * confirmed via network-request inspection that the browser (Chrome's
- * "this site wants to download multiple files" protection) was silently
- * dropping every download after the first, with no error the frontend
- * could detect (a plain <a> click has no success/failure signal). One
- * ZIP sidesteps the browser's multi-download gate entirely — a single
- * click always downloads exactly one file, in every browser, with no
- * permission prompt.
- */
-shippingBatchesRoutes.get("/:batchId/reports/download-all", async (c) => {
-  const db = getDb(c.env.DB);
-  const batchId = c.req.param("batchId");
-  if (!batchId) return c.json({ error: "INVALID_INPUT" }, 400);
-
-  const batch = await db.selectFrom("shipping_batches").selectAll().where("id", "=", batchId).executeTakeFirst();
-  if (!batch) return c.json({ error: "NOT_FOUND" }, 404);
-
-  const reports = await db.selectFrom("report_files").selectAll().where("shipping_batch_id", "=", batchId).execute();
-  if (reports.length === 0) return c.json({ error: "NO_REPORTS" }, 404);
-
-  const files: Record<string, Uint8Array> = {};
-  for (const report of reports) {
-    const object = await downloadFile(c.env.FILES, report.storage_location);
-    if (!object) return c.json({ error: "FILE_MISSING", message: `Missing file for ${report.template_key}.` }, 404);
-    files[`${report.template_key}.xlsx`] = new Uint8Array(await object.arrayBuffer());
-  }
-
-  const zipped = zipSync(files, { level: 0 }); // already-compressed XLSX contents — skip re-compressing them
-  return new Response(zipped, {
-    headers: {
-      "Content-Type": "application/zip",
-      "Content-Disposition": `attachment; filename="${batch.batch_number}_${batch.business_date}.zip"`,
-    },
-  });
-});
 
 shippingBatchesRoutes.post("/:batchId/void", requireRole("ADMIN"), async (c) => {
   const db = getDb(c.env.DB);

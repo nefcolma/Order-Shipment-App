@@ -1505,3 +1505,77 @@ one fake one (comma- and newline-separated in the same submission)
 returns two real "Shipment in progress" results and one "couldn't find"
 message, and that the page header no longer shows any Sign in/Register
 link. Deployed to production; migrations unchanged (no schema change).
+
+## Order/Tracking search, collapsible sidebar, revert to individual report downloads, denser tables (2026-08-24)
+
+Same-day follow-up, four independent requests in one message.
+
+- **Search by Order Number or Tracking Number**: a free-text search box
+  now sits directly under the Group/Status filters on every Shipments
+  Dashboard tab (staff/worker and Smart Access alike, per the standing
+  parity rule). Matches client-side against whichever of Order Number /
+  Tracking Number a row actually has (`matchesSearch` in both
+  `ShipmentsDashboardPage.tsx` and `SmartAccessShipmentsDashboardPage.tsx`)
+  — For Shipping and Removed/Cancelled have no tracking number field (no
+  shipment yet), so search there is effectively Order-Number-only, which
+  is correct for those tabs. `GroupStatusFilters` was renamed `FiltersBar`
+  in both files to reflect the new scope.
+- **Collapsible sidebar**: both `Layout.tsx` (staff/worker) and
+  `SmartAccessLayout.tsx` gained a "Hide sidebar" toggle («) in the
+  sidebar header; collapsing it removes the `<aside>` entirely and shows a
+  small floating "Show sidebar" button (») pinned to the top-left of the
+  content area instead — freeing the full width for wide tables. State
+  persists per browser via `localStorage` (separate keys for the two
+  realms — `osa_sidebar_collapsed` / `osa_smart_access_sidebar_collapsed`
+  — since the same browser could plausibly hold both a staff and a Smart
+  Access session). Loosely inspired by ChatGPT's own sidebar-collapse
+  affordance (a reference screenshot the user shared) but not copied
+  literally — no icon rail, just a single toggle + a floating re-expand
+  button, matching this app's simpler nav.
+- **Reverted "Generate & download reports" / "Download all reports" to
+  individual file downloads, not a ZIP** — direct instruction, reversing
+  the ZIP change from earlier this session. Root-caused the "exports only
+  after many attempts" complaint against real production data first:
+  `shipping_batches` showed two real batches generated today with
+  `order_count: 1` each — the eligibility check (`order_status =
+  READY_TO_SHIP AND active_shipping_batch_id IS NULL`) was working
+  correctly both times, there simply weren't more eligible orders at that
+  moment. This is a real, if easy-to-misread, side effect of how heavily
+  "Ship Today's Orders"/manual mark-shipped is being used: that path
+  moves an order straight from READY_TO_SHIP to LABEL_CREATED, bypassing
+  the report-generation pipeline entirely, so very few orders are ever
+  sitting in READY_TO_SHIP waiting to be batched. Not a bug in the
+  eligibility check itself — flagged to the user as context rather than
+  "fixed," since changing that logic wasn't asked for and would weaken a
+  correct guard. The `GET /:batchId/reports/download-all` endpoint,
+  `fflate` dependency, and `downloadReportsZip` are removed;
+  `handleGenerateAndDownload` (`ShipmentsDashboardPage.tsx`) and
+  `downloadAll` (`ReportHistoryPage.tsx`) now loop over each report and
+  trigger the original per-file `GET /shipping-batches/:batchId/reports/
+  :reportFileId/download` endpoint (unchanged, still used by Report
+  History's individual per-report buttons), staggered 250ms apart. Some
+  browsers may still show a one-time "this site wants to download
+  multiple files" prompt on the 2nd+ file — the UI now says so directly
+  rather than silently hoping it doesn't happen, since a server can't
+  suppress that browser-level gate.
+- **Denser tables**: `.data-table` cell padding tightened (`var(--space-2)
+  var(--space-3)` → `0.3–0.35rem 0.6rem`) and font-size reduced slightly
+  (0.875rem → 0.8125rem); `.sheet-body`'s hard `max-height: 32rem` cap
+  (a fixed ~512px regardless of actual screen size) replaced with
+  `calc(100vh - 17rem)` so the table fills whatever vertical space the
+  viewport actually has, with a 20rem floor for short viewports;
+  `.main-content` vertical padding and `.page-header` bottom margin
+  trimmed slightly too. Combined with the sidebar collapse, this
+  meaningfully increases visible rows/columns without pagination.
+
+Verified against local D1 (test worker account, real order data):
+confirmed the sidebar collapses/expands correctly and persists across a
+page reload in both the staff view and Smart Access; confirmed the
+Order Number and Tracking Number search both correctly narrow a 7-row
+Shipped tab down to the single matching row; temporarily flipped a real
+local order to `READY_TO_SHIP` to generate a real 4-report batch and
+confirmed all 4 individual `.../reports/:id/download` endpoints return
+`200` with the correct `Content-Type`/`Content-Disposition` headers
+(no ZIP endpoint reachable anymore); reverted the test order and deleted
+the synthetic test batch afterward. `npx tsc --noEmit`, `npx vitest run`
+(75 tests), and `npm run build` all clean.
