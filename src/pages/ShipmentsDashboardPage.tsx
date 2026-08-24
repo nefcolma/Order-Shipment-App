@@ -223,12 +223,17 @@ export default function ShipmentsDashboardPage() {
     setSyncError(null);
     setSyncNotice(null);
     try {
-      const res = await api.post<{ newCount: number; updatedCount: number; checkedTracked: number; checkedRecent: number; listError?: string }>(
-        "/shipments-dashboard/sync-now",
-        {},
-      );
+      const res = await api.post<{
+        newCount: number;
+        updatedCount: number;
+        checkedTracked: number;
+        checkedRecent: number;
+        listError?: string;
+        pageLimitReached?: boolean;
+      }>("/shipments-dashboard/sync-now", {});
       setSyncNotice(
-        `Checked ${res.checkedTracked} tracked shipment(s) + ${res.checkedRecent} recent EasyPost label(s) — ${res.newCount} new, ${res.updatedCount} updated.`,
+        `Checked ${res.checkedTracked} tracked shipment(s) + ${res.checkedRecent} recent EasyPost label(s) — ${res.newCount} new, ${res.updatedCount} updated.` +
+          (res.pageLimitReached ? " Stopped after checking the 1,000 most recent EasyPost labels — some orders may still be further back." : ""),
       );
       if (res.listError) setSyncError(`Resynced known shipments, but couldn't search for new labels: ${res.listError}`);
       load();
@@ -246,11 +251,17 @@ export default function ShipmentsDashboardPage() {
     setSyncError(null);
     setSyncNotice(null);
     try {
-      const res = await api.post<{ updatedCount: number; checkedTracked: number; checkedRecent: number; listError?: string }>(
-        "/shipments-dashboard/refresh-tracking",
-        {},
+      const res = await api.post<{
+        updatedCount: number;
+        checkedTracked: number;
+        checkedRecent: number;
+        listError?: string;
+        pageLimitReached?: boolean;
+      }>("/shipments-dashboard/refresh-tracking", {});
+      setSyncNotice(
+        `Checked ${res.checkedTracked} tracked shipment(s) + ${res.checkedRecent} recent EasyPost label(s) — ${res.updatedCount} updated.` +
+          (res.pageLimitReached ? " Stopped after checking the 1,000 most recent EasyPost labels — some orders may still be further back." : ""),
       );
-      setSyncNotice(`Checked ${res.checkedTracked} tracked shipment(s) + ${res.checkedRecent} recent EasyPost label(s) — ${res.updatedCount} updated.`);
       if (res.listError) setSyncError(`Resynced known shipments, but couldn't search for a label match: ${res.listError}`);
       load();
     } catch (err) {

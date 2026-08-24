@@ -4,7 +4,7 @@ import { getDb } from "../db/client";
 import { validateEasyPostWebhook, type EasyPostWebhookEvent } from "../lib/easypostWebhook";
 import { applyTrackerSnapshot } from "../lib/shipmentSync";
 import { getShipment, type EasyPostTracker } from "../lib/easypost";
-import { matchOrderForRecipient, linkOrderToTracker } from "../lib/shipmentAutoLink";
+import { matchOrderForRecipient, linkOrderToTracker, getAllUnlinkedCandidates } from "../lib/shipmentAutoLink";
 import type { Database } from "../db/types";
 import type { AppEnv } from "../middleware/auth";
 
@@ -21,10 +21,12 @@ export const webhooksEasypostRoutes = new Hono<AppEnv>();
  * carrier, status, and city/state-level origin/destination locations), but
  * when the label was purchased (not just registered) it has a shipment_id
  * pointing to a full Shipment object, which does have a real to_address.
- * Fetching that and matching it against our own For Shipping orders by
- * last name + normalized address (matchOrderForRecipient) lets a label
- * created entirely outside this app still land in Shipped with its
- * tracking number filled in, with no polling delay.
+ * Fetching that and matching it against our own unlinked orders (both
+ * pre-shipment For Shipping ones and blank-shipped manual placeholders,
+ * see getAllUnlinkedCandidates) by last name + normalized address
+ * (matchOrderForRecipient) lets a label created entirely outside this app
+ * still land in Shipped with its tracking number filled in, with no
+ * polling delay.
  */
 async function tryAutoLinkUnmatchedTracker(
   db: Kysely<Database>,
@@ -42,11 +44,11 @@ async function tryAutoLinkUnmatchedTracker(
   }
   if (!epShipment.to_address) return null;
 
-  const candidates = await db
-    .selectFrom("orders")
-    .selectAll()
-    .where("order_status", "in", ["ON_HOLD", "READY_TO_SHIP", "BATCHED"])
-    .execute();
+  // Real-time counterpart to the same bug fixed on the manual sync
+  // endpoints: a blank-shipped order (a manual "mark as shipped"
+  // placeholder waiting for its real label) is just as valid a webhook
+  // auto-link target as a pre-shipment one, so both groups are searched.
+  const candidates = await getAllUnlinkedCandidates(db);
 
   const matchedOrder = matchOrderForRecipient(candidates, epShipment.to_address);
   if (!matchedOrder) return null;

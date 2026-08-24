@@ -59,6 +59,40 @@ export function matchOrderForRecipient<T extends MatchableOrder>(candidates: T[]
   return matches.length === 1 ? matches[0]! : null;
 }
 
+// Orders with no shipment row yet (still in For Shipping) — a match here
+// creates a brand-new shipments row.
+export async function getPreShipmentCandidates(db: Kysely<Database>): Promise<Order[]> {
+  return db.selectFrom("orders").selectAll().where("order_status", "in", ["ON_HOLD", "READY_TO_SHIP", "BATCHED"]).execute();
+}
+
+// Orders that already have a shipment row but no tracking number yet —
+// e.g. a manual "mark as shipped" placeholder sitting in Shipped/Tracking
+// waiting for a real label. A match here fills that row in rather than
+// creating a new one (see linkOrderToTracker). Centralized here (not
+// re-implemented per caller) after a real bug where the webhook's own
+// auto-link path and the dashboard's manual sync each queried candidates
+// independently and both missed this group — a blank Shipped row is
+// invisible to a candidates query scoped only to pre-shipment orders.
+export async function getBlankShippedCandidates(db: Kysely<Database>): Promise<Order[]> {
+  return db
+    .selectFrom("orders")
+    .innerJoin("shipments", "shipments.order_id", "orders.id")
+    .selectAll("orders")
+    .where("shipments.tracking_number", "is", null)
+    .execute();
+}
+
+// Union of both candidate groups, deduped by order id — the full set any
+// caller should search against unless it has a specific reason to narrow
+// (e.g. "Refresh tracking" only wants blank-shipped orders, since that's
+// the entire universe of "still needs a label" rows visible on Shipped).
+export async function getAllUnlinkedCandidates(db: Kysely<Database>): Promise<Order[]> {
+  const [preShipment, blankShipped] = await Promise.all([getPreShipmentCandidates(db), getBlankShippedCandidates(db)]);
+  const byId = new Map<string, Order>();
+  for (const o of [...preShipment, ...blankShipped]) byId.set(o.id, o);
+  return Array.from(byId.values());
+}
+
 export interface AutoLinkEnvelope {
   eventId: string | null;
   eventType: string;

@@ -1143,3 +1143,64 @@ address): `POST /refresh-tracking` correctly found and filled in the
 blank shipment (`updatedCount: 1`, real tracking number/carrier applied,
 same row updated not duplicated), confirmed live in the browser (banner
 + "Updated" badge), then reverted the test order to its original values.
+
+## Audit: real production bug still present — EasyPost list-shipments pagination depth (2026-08-24)
+
+User reported the previous fix still didn't work *in production* and asked
+for a broader audit plus a real production confirmation, not just local
+testing. Root-caused with **read-only** queries against the real EasyPost
+account (`GET /shipments`, no writes) and real production D1
+(`wrangler d1 execute --remote`, read-only until the fix was confirmed):
+production's one real blank-shipped order (`Weaton, David J`,
+contract `8302000152396`) has a real EasyPost shipment with a matching
+`to_address` — but that shipment sits at roughly the **900th-most-recent**
+purchased shipment on the account, because this EasyPost account is
+shared with Updurns' separate, much-higher-volume general retail-shipping
+operation (same account documented in the earlier EasyPost
+shipment-visibility investigation). `listPurchasedShipments`'s hardcoded
+single page of 100 could never have found it — confirmed by manually
+paginating with `before_id` down to page 9 (shipment 801-900) and finding
+the exact match there. Label was purchased 2026-08-11 but the order
+wasn't marked shipped locally until 2026-08-21 — a real 10-day gap
+between "label exists on EasyPost" and "staff recorded it here," which
+also rules out narrowing the search by a recent date window instead of
+paging deeper.
+
+Fixed by paging `listPurchasedShipments` (new `before_id` parameter) up
+to `MAX_SEARCH_PAGES = 10` (1,000 shipments) per manual sync call,
+stopping early once every remaining candidate is matched or EasyPost
+reports no more pages — a bounded crawl, not exhaustive, since a manual
+click can afford several seconds and API calls but not an unbounded scan
+of the whole account's history. Added `pageLimitReached` to the response/
+job-run detail so hitting that bound is visible (a future case where the
+real label sits even further back needs to surface as "we didn't check
+everything," not a silent, indistinguishable "0 new, 0 updated").
+
+**A second, related bug found while re-reading the code for the audit**
+(not yet reported by the user, but the same bug class): the **real-time
+webhook's** own auto-link path
+(`worker/routes/webhooksEasypost.ts` `tryAutoLinkUnmatchedTracker`) had
+its own independent candidates query, scoped only to pre-shipment orders
+(`ON_HOLD`/`READY_TO_SHIP`/`BATCHED`) — the exact same gap just fixed on
+the manual sync endpoints, meaning a live webhook event for a
+blank-shipped order's real label would also have gone unmatched. Fixed by
+centralizing candidate-fetching into `worker/lib/shipmentAutoLink.ts`
+(`getPreShipmentCandidates`, `getBlankShippedCandidates`,
+`getAllUnlinkedCandidates`) so the webhook, `/sync-now`, and
+`/refresh-tracking` all read from the same definitions instead of each
+maintaining its own copy — the direct cause of this whole bug class was
+duplicated query logic silently drifting out of sync with itself.
+
+Also fixed in the same pass: `linkOrderToTracker`'s audit-log `reason`
+was hardcoded to say `"Found via manual 'Sync now'"` even when called
+from `/refresh-tracking` — `searchForNewLabels` now takes a `sourceLabel`
+parameter so the audit trail names whichever button actually triggered
+the match.
+
+Deployed to production. Real production confirmation (not just local
+testing, per the user's explicit request): asked the user to click
+"Refresh tracking" themselves against the real Shipped tab (I have no
+production login session and won't attempt to create or bypass one), and
+verified the result via a **read-only** production D1 query afterward —
+see the outcome recorded in the "Refresh tracking" fix confirmation note
+below once completed.

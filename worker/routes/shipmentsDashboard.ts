@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { getDb } from "../db/client";
 import { currentCentralDateKey } from "../lib/centralTime";
 import { groupOrdersForShipping } from "../lib/shipmentGrouping";
-import { matchOrderForRecipient, linkOrderToTracker } from "../lib/shipmentAutoLink";
+import { matchOrderForRecipient, linkOrderToTracker, getPreShipmentCandidates, getBlankShippedCandidates } from "../lib/shipmentAutoLink";
 import { getTracker, listPurchasedShipments, EasyPostError } from "../lib/easypost";
 import { normalizeEasyPostStatus } from "../lib/shipmentStatus";
 import { applyTrackerSnapshot } from "../lib/shipmentSync";
@@ -262,29 +262,18 @@ async function resyncTrackedShipments(db: ReturnType<typeof getDb>, apiKey: stri
   return { checked: inFlightShipments.length, updated };
 }
 
-// Orders with no shipment row yet (still in For Shipping) — a match here
-// creates a brand-new shipments row.
-async function getPreShipmentCandidates(db: ReturnType<typeof getDb>): Promise<Order[]> {
-  return db.selectFrom("orders").selectAll().where("order_status", "in", ["ON_HOLD", "READY_TO_SHIP", "BATCHED"]).execute();
-}
-
-// Orders that already have a shipment row but no tracking number yet —
-// e.g. a manual "mark as shipped" placeholder sitting in Shipped/Tracking
-// waiting for a real label. A match here fills that row in rather than
-// creating a new one (see linkOrderToTracker). Missing this group was the
-// real bug behind "Refresh tracking" reporting "Checked 0" on a Shipped
-// tab that visibly had a trackerless row — resyncTrackedShipments only
-// ever looks at shipments that already have a tracker, and the old
-// searchForNewLabels only ever looked at pre-shipment orders, so a blank
-// Shipped row fell through both.
-async function getBlankShippedCandidates(db: ReturnType<typeof getDb>): Promise<Order[]> {
-  return db
-    .selectFrom("orders")
-    .innerJoin("shipments", "shipments.order_id", "orders.id")
-    .selectAll("orders")
-    .where("shipments.tracking_number", "is", null)
-    .execute();
-}
+// How many pages of 100 recently-purchased EasyPost shipments a manual
+// sync will page through looking for a match, at most. Found via a real
+// production case: this EasyPost account is shared with an unrelated,
+// much higher-volume operation (see the EasyPost shipment-visibility
+// investigation elsewhere in this doc), so a real Smart Cremation label
+// bought 10 days before staff got around to marking the order shipped
+// locally had already been pushed to roughly the 900th-most-recent
+// shipment — invisible to a single page. 10 pages (1000 shipments) is a
+// deliberate bound, not exhaustive: a manual, user-initiated click can
+// afford a few seconds and several EasyPost calls, but not an unbounded
+// crawl of the whole account history.
+const MAX_SEARCH_PAGES = 10;
 
 /**
  * Actively lists recently-purchased EasyPost shipments and attempts the
@@ -293,49 +282,71 @@ async function getBlankShippedCandidates(db: ReturnType<typeof getDb>): Promise<
  * its candidate order list from the caller so each button can scope it
  * appropriately: "Sync now" passes both pre-shipment and blank-shipped
  * orders, "Refresh tracking" passes only the blank-shipped ones already
- * visible on the Shipped tab it lives on.
+ * visible on the Shipped tab it lives on. Pages through up to
+ * MAX_SEARCH_PAGES pages, stopping early once every candidate has been
+ * matched or EasyPost reports no more pages.
  */
 async function searchForNewLabels(
   db: ReturnType<typeof getDb>,
   apiKey: string,
   userId: string,
   candidates: Order[],
-): Promise<{ checked: number; newCount: number; updatedCount: number; listError?: string }> {
+  sourceLabel: "Sync now" | "Refresh tracking",
+): Promise<{ checked: number; newCount: number; updatedCount: number; listError?: string; pageLimitReached?: boolean }> {
   const knownTrackers = await db.selectFrom("shipments").select("provider_tracker_id").where("provider_tracker_id", "is not", null).execute();
   const knownTrackerIds = new Set(knownTrackers.map((r) => r.provider_tracker_id));
 
   let newCount = 0;
   let updatedCount = 0;
-  let recentShipments: Awaited<ReturnType<typeof listPurchasedShipments>>["shipments"] = [];
-  try {
-    ({ shipments: recentShipments } = await listPurchasedShipments(apiKey, 100));
-  } catch (err) {
-    const message = err instanceof EasyPostError ? JSON.stringify(err.body) : "Could not reach EasyPost.";
-    return { checked: 0, newCount, updatedCount, listError: message };
-  }
+  let checked = 0;
+  let remainingCandidates = candidates;
+  let beforeId: string | undefined;
+  let page = 0;
 
-  for (const epShipment of recentShipments) {
-    const tracker = epShipment.tracker;
-    if (!tracker || knownTrackerIds.has(tracker.id) || !epShipment.to_address) continue;
-
-    const matchedOrder = matchOrderForRecipient(candidates, epShipment.to_address);
-    if (!matchedOrder) continue;
-
-    const linked = await linkOrderToTracker(
-      db,
-      matchedOrder,
-      tracker,
-      { eventId: null, eventType: "manual_sync", eventTime: new Date().toISOString() },
-      { userId, reason: "Found via manual 'Sync now' — matched by recipient name + delivery address." },
-    );
-    if (linked) {
-      knownTrackerIds.add(tracker.id);
-      if (linked.wasNew) newCount++;
-      else updatedCount++;
+  for (; page < MAX_SEARCH_PAGES && remainingCandidates.length > 0; page++) {
+    let recentShipments: Awaited<ReturnType<typeof listPurchasedShipments>>["shipments"];
+    let hasMore: boolean;
+    try {
+      ({ shipments: recentShipments, has_more: hasMore } = await listPurchasedShipments(apiKey, 100, beforeId));
+    } catch (err) {
+      const message = err instanceof EasyPostError ? JSON.stringify(err.body) : "Could not reach EasyPost.";
+      return { checked, newCount, updatedCount, listError: message };
     }
+    if (recentShipments.length === 0) break;
+    checked += recentShipments.length;
+
+    for (const epShipment of recentShipments) {
+      const tracker = epShipment.tracker;
+      if (!tracker || knownTrackerIds.has(tracker.id) || !epShipment.to_address) continue;
+
+      const matchedOrder = matchOrderForRecipient(remainingCandidates, epShipment.to_address);
+      if (!matchedOrder) continue;
+
+      const linked = await linkOrderToTracker(
+        db,
+        matchedOrder,
+        tracker,
+        { eventId: null, eventType: "manual_sync", eventTime: new Date().toISOString() },
+        { userId, reason: `Found via manual '${sourceLabel}' — matched by recipient name + delivery address.` },
+      );
+      if (linked) {
+        knownTrackerIds.add(tracker.id);
+        remainingCandidates = remainingCandidates.filter((c) => c.id !== matchedOrder.id);
+        if (linked.wasNew) newCount++;
+        else updatedCount++;
+      }
+    }
+
+    beforeId = recentShipments[recentShipments.length - 1]!.id;
+    if (!hasMore) break;
   }
 
-  return { checked: recentShipments.length, newCount, updatedCount };
+  // Not every candidate got resolved and the page budget (not EasyPost
+  // running out of pages) is why the loop stopped — surfaced to the
+  // caller/UI rather than silently reporting "0 new" as if the search
+  // were exhaustive.
+  const pageLimitReached = page >= MAX_SEARCH_PAGES && remainingCandidates.length > 0;
+  return { checked, newCount, updatedCount, pageLimitReached };
 }
 
 // Manual "Sync now" — an on-demand pull complementing the real-time
@@ -365,12 +376,12 @@ shipmentsDashboardRoutes.post("/sync-now", async (c) => {
   ]);
   const candidateById = new Map<string, Order>();
   for (const o of [...preShipment, ...blankShipped]) candidateById.set(o.id, o);
-  const search = await searchForNewLabels(db, apiKey, user.id, Array.from(candidateById.values()));
+  const search = await searchForNewLabels(db, apiKey, user.id, Array.from(candidateById.values()), "Sync now");
 
   await upsertJobRun(db, "manual_easypost_sync", {
     status: search.listError ? "ERROR" : "SUCCESS",
     error: search.listError,
-    detail: `Checked ${tracked.checked} tracked shipment(s) + ${search.checked} recent EasyPost label(s) — ${search.newCount} new, ${tracked.updated + search.updatedCount} updated.`,
+    detail: `Checked ${tracked.checked} tracked shipment(s) + ${search.checked} recent EasyPost label(s) — ${search.newCount} new, ${tracked.updated + search.updatedCount} updated.${search.pageLimitReached ? " (stopped at the search limit — some orders may not have been checked.)" : ""}`,
   });
 
   return c.json({
@@ -380,6 +391,7 @@ shipmentsDashboardRoutes.post("/sync-now", async (c) => {
     checkedTracked: tracked.checked,
     checkedRecent: search.checked,
     listError: search.listError,
+    pageLimitReached: search.pageLimitReached,
   });
 });
 
@@ -400,12 +412,12 @@ shipmentsDashboardRoutes.post("/refresh-tracking", async (c) => {
   const user = c.get("user");
 
   const [tracked, blankShipped] = await Promise.all([resyncTrackedShipments(db, apiKey), getBlankShippedCandidates(db)]);
-  const search = await searchForNewLabels(db, apiKey, user.id, blankShipped);
+  const search = await searchForNewLabels(db, apiKey, user.id, blankShipped, "Refresh tracking");
 
   await upsertJobRun(db, "manual_easypost_sync", {
     status: search.listError ? "ERROR" : "SUCCESS",
     error: search.listError,
-    detail: `Checked ${tracked.checked} tracked shipment(s) + ${search.checked} recent EasyPost label(s) — ${tracked.updated + search.updatedCount} updated.`,
+    detail: `Checked ${tracked.checked} tracked shipment(s) + ${search.checked} recent EasyPost label(s) — ${tracked.updated + search.updatedCount} updated.${search.pageLimitReached ? " (stopped at the search limit — some orders may not have been checked.)" : ""}`,
   });
 
   return c.json({
@@ -414,6 +426,7 @@ shipmentsDashboardRoutes.post("/refresh-tracking", async (c) => {
     checkedTracked: tracked.checked,
     checkedRecent: search.checked,
     listError: search.listError,
+    pageLimitReached: search.pageLimitReached,
   });
 });
 

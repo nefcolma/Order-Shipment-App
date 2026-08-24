@@ -108,8 +108,9 @@ export interface ListShipmentsResult {
 // every recently-purchased label, which is what the manual "Sync now"
 // action's active-search pass needs, without a getShipment round-trip
 // per candidate.
-export function listPurchasedShipments(apiKey: string, pageSize = 100): Promise<ListShipmentsResult> {
-  return request<ListShipmentsResult>(apiKey, "GET", `/shipments?purchased=true&page_size=${pageSize}`);
+export function listPurchasedShipments(apiKey: string, pageSize = 100, beforeId?: string): Promise<ListShipmentsResult> {
+  const beforeParam = beforeId ? `&before_id=${encodeURIComponent(beforeId)}` : "";
+  return request<ListShipmentsResult>(apiKey, "GET", `/shipments?purchased=true&page_size=${pageSize}${beforeParam}`);
 }
 
 export interface CreateWebhookResult {
