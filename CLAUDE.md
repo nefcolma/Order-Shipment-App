@@ -130,6 +130,24 @@ Desktop — never commit them to the repo (private, contain real PII).
   runtime limits like this against real Workers, not just local dev, before
   they're load-bearing. Fixed by lowering `PBKDF2_ITERATIONS` in
   `worker/lib/passwords.ts` to 100,000 (the actual ceiling).
+- **This machine has more than one Cloudflare-connected project on different
+  accounts** (this app on `neftali@colma.com`; an unrelated "Inversiones"
+  project on `josias.martin@hotmail.com`) sharing one global Wrangler OAuth
+  session — a `wrangler deploy` from here once silently succeeded against
+  the *wrong* account because whichever project last ran `wrangler login`
+  wins for every directory. Fixed (2026-08-24) using Wrangler 4's
+  per-directory named auth profiles: `npx wrangler auth create shipment`
+  (real interactive OAuth login, run by the user — an agent can't complete
+  this step) then `npx wrangler auth activate shipment` bound the profile
+  to this exact folder; `npx wrangler d1 list --profile shipment` (showing
+  the real `order-shipment-db`) was the read-only way to confirm the right
+  account *before* activating. `account_id` (`7eec16d3425b7746f801bcb25bacf285`)
+  is now also pinned directly in `wrangler.jsonc`, so a deploy from this
+  folder can never silently resolve to a different account again even if
+  the active-profile bookkeeping ever gets confused. Note: `wrangler whoami
+  --profile <name>` is rejected ("only works on the currently active
+  profile") — that flag only works with commands that make real API calls
+  (`d1 list`, `deploy --dry-run`, etc.), not identity-check commands.
 
 ## Repo / deploy status
 
