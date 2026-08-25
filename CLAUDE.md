@@ -1645,3 +1645,76 @@ other pages (Home, CET Uploads) still render at their natural height
 with no stretching or scroll regressions; confirmed the same fill
 behavior on the Smart Access mirror. `npx tsc --noEmit`, `npx vitest run`
 (75 tests), and `npm run build` all clean.
+
+## User saw the old layout after the fix above shipped — root-caused as a stale browser cache, not a bad deploy (2026-08-25)
+
+User pushed back with a fresh screenshot (dated the next day) appearing to
+show the same small-table bug the fix above had just resolved, concluding
+"no llegó el último commit" (the last commit didn't make it). Verified
+methodically rather than re-guessing: `git log` (local matched
+`origin/main`), `wrangler deployments list` (the fix's version was live
+at 100%, deployed under the correct `neftali@colma.com` account), and —
+the decisive check — fetching `/` and the CSS asset directly with
+cache-busting query params showed the exact fixed rules
+(`.page-fill{flex:1;min-height:0}`, `.sheet-body{flex:1;...}`) being
+served, byte-for-byte matching the local build. Also live-verified
+visually via Smart Access in real production (the same compiled SPA
+bundle every route shares) — the table correctly filled the screen.
+Conclusion: the deploy was genuinely correct; what the user saw was
+their own browser serving a cached `index.html` from before the fix,
+still pointing at the old (pre-fix) JS/CSS bundle hashes — plausible
+because Vite's content-hashed asset filenames only change when the
+compiled bytes change, so a stale `index.html` is the one artifact that
+can make an otherwise-correct deploy look unfixed in one specific
+browser. `index.html` itself is served `Cache-Control: public,
+max-age=0, must-revalidate` (correct — should force revalidation on
+every load), so a plain reload *should* already avoid this; recommended
+an Incognito/Private window as the most bulletproof way to rule out any
+browser-side staleness (cache, service worker — none exists in this app
+— or back/forward-cache) when a deployed fix doesn't visually match
+what curl confirms is being served.
+
+## Sidebar collapse becomes a real icon rail with an avatar, not a full hide (2026-08-25)
+
+Follow-up in the same message: the collapsed sidebar (built two turns
+ago) fully removed the `<aside>` and showed only a small floating
+re-expand button — functional, but not what the user actually asked for
+when they referenced the ChatGPT icon-rail screenshot. Rebuilt properly:
+
+- New `src/components/icons.tsx` — a small set of hand-drawn inline SVG
+  icons (Home, Shipments Dashboard, Report History, Smart Charges, CET
+  Uploads/upload arrow, Anomalies/warning triangle, Hold Rules/shield,
+  Users, Audit Log/clipboard, Settings/gear, Logout, and a "view only"
+  eye mark for Smart Access) — no icon library added, consistent with
+  this project's zero-extra-dependency pattern; shared directly between
+  the staff `Layout.tsx` and `SmartAccessLayout.tsx` since icons are
+  static, stateless presentation (same precedent as `StatusBadge` already
+  being shared across both realms).
+- The sidebar itself never disappears now — `.sidebar-collapsed` just
+  shrinks it to a 3.75rem icon rail (`Layout.tsx` / `SmartAccessLayout.tsx`)
+  with every nav link still present as an icon + `title` tooltip, so
+  nothing becomes unreachable while collapsed. The old floating
+  `.sidebar-expand-btn` is gone — the same toggle button that lives in
+  `.sidebar-brand-row` when expanded now also renders in the collapsed
+  rail (flipped to `»`).
+- Collapsed footer swaps the full name/email/role block for a small
+  circular avatar showing the account owner's initials (`getInitials()`
+  in `Layout.tsx` — single letter for a one-word name, matching the
+  user's own "N" example; first+last initials for a multi-word name),
+  plus icon-only Account Settings/Log Out buttons. Smart Access has no
+  individual identity to abbreviate, so its collapsed footer shows a
+  muted "view only" eye icon instead of an avatar — same rail layout,
+  different content, per the standing cross-realm parity rule (mirrored
+  in the same pass, not as a follow-up).
+
+Verified locally: expanded view shows every icon next to its label
+(9 items for an ADMIN test account, including the Hold Rules/Users/Audit
+Log section); collapsing renders a clean icon-only rail with a divider
+before the ADMIN icons and a real "FW" avatar (test account "Filter Test
+Worker") at the bottom; clicking an icon while collapsed navigates
+correctly and the rail stays collapsed across the navigation (state
+persists via the existing `localStorage` key); confirmed the same rail +
+muted view-only mark on the Smart Access mirror. `npx tsc --noEmit`,
+`npx vitest run` (75 tests), and `npm run build` all clean. Deployed to
+production and confirmed via cache-busted fetch that the new
+`.sidebar-avatar`/`.sidebar-collapsed` CSS rules are live.

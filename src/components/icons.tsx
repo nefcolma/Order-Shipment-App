@@ -1,0 +1,141 @@
+// Minimal inline SVG icons for the sidebar nav — kept dependency-free
+// (no icon library installed in this project) per the functional-first UI
+// approach. Every icon uses currentColor and a shared 20x20 viewBox so
+// they inherit the surrounding link's color/size consistently.
+import type { SVGProps } from "react";
+
+function Svg(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      width="1.1rem"
+      height="1.1rem"
+      style={{ flexShrink: 0 }}
+      {...props}
+    />
+  );
+}
+
+export function HomeIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M3.5 9.5 10 4l6.5 5.5" />
+      <path d="M5.5 8.5V16h9V8.5" />
+    </Svg>
+  );
+}
+
+export function ShipmentsIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M3.5 6.5 10 3l6.5 3.5v7L10 17l-6.5-3.5z" />
+      <path d="M3.5 6.5 10 10l6.5-3.5" />
+      <path d="M10 10v7" />
+    </Svg>
+  );
+}
+
+export function ReportHistoryIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M6 3h5.5L15 6.5V17H6z" />
+      <path d="M11.5 3v3.5H15" />
+      <path d="M8 10.5h4M8 13.5h4" />
+    </Svg>
+  );
+}
+
+export function SmartChargesIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <circle cx="10" cy="10" r="6.75" />
+      <path d="M10 6.25v7.5" />
+      <path d="M12.3 8.1c0-1-1-1.6-2.3-1.6s-2.3.6-2.3 1.5.7 1.2 2.3 1.5c1.6.3 2.3.6 2.3 1.6S11.3 12.6 10 12.6c-1.1 0-2-.5-2.3-1.3" />
+    </Svg>
+  );
+}
+
+export function UploadIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M4 13v2.5A1.5 1.5 0 0 0 5.5 17h9a1.5 1.5 0 0 0 1.5-1.5V13" />
+      <path d="M10 12.5V3.5" />
+      <path d="M6.5 7 10 3.5 13.5 7" />
+    </Svg>
+  );
+}
+
+export function AnomaliesIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M10 3.5 17 16H3z" />
+      <path d="M10 8.5v3.25" />
+      <path d="M10 14.1v.05" />
+    </Svg>
+  );
+}
+
+export function HoldRulesIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M10 3 16 5.5v4c0 3.6-2.4 6-6 7.5-3.6-1.5-6-3.9-6-7.5v-4z" />
+      <path d="M7.75 10 9.25 11.5 12.5 8.25" />
+    </Svg>
+  );
+}
+
+export function UsersIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <circle cx="7.5" cy="7" r="2.25" />
+      <path d="M3 16v-.75C3 12.9 4.9 11 7.25 11h.5c2.35 0 4.25 1.9 4.25 4.25V16" />
+      <circle cx="13.75" cy="7.5" r="1.85" />
+      <path d="M13 11.15c1.95.25 3.5 1.9 3.5 3.9V16" />
+    </Svg>
+  );
+}
+
+export function AuditLogIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M7 3.5h6a1 1 0 0 1 1 1V16a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1z" />
+      <path d="M8.25 3v-.25a1.5 1.5 0 0 1 1.5-1.5h.5a1.5 1.5 0 0 1 1.5 1.5V3" />
+      <path d="M8 8h4M8 10.75h4M8 13.5h2.5" />
+    </Svg>
+  );
+}
+
+export function SettingsIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <circle cx="10" cy="10" r="2.5" />
+      <path d="M10 3v1.6M10 15.4V17M17 10h-1.6M4.6 10H3M14.7 5.3l-1.1 1.1M6.4 13.6l-1.1 1.1M14.7 14.7l-1.1-1.1M6.4 6.4 5.3 5.3" />
+    </Svg>
+  );
+}
+
+export function LogoutIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M8.5 17H4.5A1.5 1.5 0 0 1 3 15.5v-11A1.5 1.5 0 0 1 4.5 3h4" />
+      <path d="M12.5 13.5 17 10l-4.5-3.5" />
+      <path d="M17 10H8" />
+    </Svg>
+  );
+}
+
+// Read-only realm marker used in place of a personal avatar (Smart Access
+// has no individual identity to abbreviate).
+export function ViewOnlyIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M2.5 10S5.5 4.5 10 4.5 17.5 10 17.5 10 14.5 15.5 10 15.5 2.5 10 2.5 10z" />
+      <circle cx="10" cy="10" r="2.25" />
+    </Svg>
+  );
+}
