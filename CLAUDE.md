@@ -1976,3 +1976,93 @@ likely `For_Shipping`'s current 492 rows, since `old`'s 645-row snapshot
 from 7/15/26 appears to be an earlier, superseded export) and whether an
 intentionally *incomplete* order record (no beneficiary breakdown, since
 this source doesn't have one) would be acceptable for those specifically.
+
+## Built: purpose-built Masterlist backfill importer (2026-08-25)
+
+Confirmed explicitly ("es la única fuente que existe, constrúyelo") after
+the investigation above — planned via `EnterPlanMode`/`ExitPlanMode`
+given the scale and number of real design decisions involved, then built
+and verified end-to-end against synthetic data (never the real file,
+which stays in Downloads and is never committed).
+
+- **Scope**: only `For_Shipping`, `Shipped`, and `RemovedCancelled` are
+  imported — `Tracking` (redundant with `Shipped`'s own Tracking Number/
+  Status), `old` (a stale superseded snapshot), and every other sheet
+  (internal notes, exact duplicates) are ignored entirely.
+- **New, separate pipeline** — `worker/lib/masterlistImport.ts`
+  (parsing/mapping, pure and unit-tested in `masterlistImport.test.ts`)
+  + `worker/routes/masterlistImport.ts`, mounted at its own
+  `/api/v1/masterlist-import` prefix (deliberately *not* nested under
+  `/api/v1/imports`, even though it reuses that router's
+  `import_batches`/`import_issues` tables — see the routing-collision
+  lesson already in this doc's Milestone 5 notes). ADMIN-only. Reuses
+  `parseCetDate` (`cetParser.ts`) for dates and `normalizeEasyPostStatus`
+  (`shipmentStatus.ts`) for the `Shipped` sheet's status vocabulary,
+  rather than reimplementing either.
+- **Category**: detected per row from a literal `Legacy_` prefix on
+  either name field (stripped before storage — the app's own display
+  logic re-adds it for `category: LEGACY`, so storing it un-stripped
+  would double it up).
+- **Order Number precision**: read via `raw: true` so numeric cells come
+  through as exact JS numbers (`Math.round(v).toString()`), never through
+  the lossy scientific-notation *display* string — confirmed against 8+
+  real cells before writing any import code (see the investigation note
+  above). ZIP gets the same treatment plus zero-padding, since a numeric
+  ZIP cell can drop a real leading zero.
+- **Status is always read per-row**, never assumed from which sheet a row
+  came from — confirmed necessary since most of the real
+  `RemovedCancelled` sheet's rows are actually `Awaiting Shipment`, not
+  cancelled (see the investigation note above); a unit test
+  (`"reads order_status from the row's own Status column, not from which
+  sheet it came from"`) locks this in.
+- **Scale — preview once, commit in resumable chunks**: `POST
+  /masterlist-import/preview` parses all 3 sheets, runs both dedup passes
+  (cross-sheet priority `Shipped` > `RemovedCancelled` > `For_Shipping`,
+  then against-existing-`orders` via the same chunked `IN`-query pattern
+  `worker/routes/imports.ts` already uses), and stores the prepared
+  row list as JSON in R2 keyed to a new `import_batches` row — nothing is
+  written to `orders` yet. `POST /:batchId/commit-chunk` inserts ~500
+  rows per call via `runAtomicBatch` (atomic *within* a chunk, not across
+  the whole import — a deliberate tradeoff at ~66k-row scale) and is
+  idempotent/resumable: it derives "how many already committed" from a
+  live `COUNT(*) FROM orders WHERE source_import_batch_id = ...` rather
+  than any in-memory or request-scoped state, so a dropped connection or
+  a repeated call just continues from where it left off instead of
+  restarting or double-inserting. The frontend
+  (`src/pages/admin/MasterlistImportPage.tsx`, new Admin nav entry) loops
+  this call with a visible progress count until `done: true`.
+- **Known, narrow visibility gap** (not fixed — flagging rather than
+  silently leaving it undiscovered): an order with *neither* a tracking
+  number *nor* a recognized status becomes `HISTORICAL_UNRECONCILED`
+  with no `shipments` row at all, and none of the Shipments Dashboard's 4
+  tabs currently query for that combination — `For Shipping` only shows
+  ON_HOLD/READY_TO_SHIP/BATCHED, `Shipped`/`Tracking` require a real
+  `shipments` row, `Removed/Cancelled` requires `CANCELED` or
+  `RETURN_TO_SENDER`. Such an order still exists in the database (and in
+  Home's aggregate counts) but won't appear in any dashboard tab. Caught
+  via the unit tests' own "blank tracking number" case, confirmed this is
+  a pre-existing gap in the 4-tab design (not something this import
+  introduces) rather than a bug in the import itself — a 5th "Historical"
+  tab isn't built, since it wasn't asked for.
+
+Verified against a synthetic file (never the real one) covering every
+mapping rule: a plain Smart row, a `Legacy_` row, a `RemovedCancelled` row
+correctly *not* becoming CANCELED, a genuinely cancelled row, a delivered
+Shipped row with a real tracking number, a blank-tracking Shipped row, a
+numeric Order Number/ZIP cell, and a cross-sheet duplicate. Ran the full
+real pipeline against local D1 (not just unit tests): `preview` →
+`commit-chunk` (real inserted rows spot-checked directly in D1, matching
+every expected `category`/`order_status`/`shipments` row exactly) →
+re-`preview` the same file confirmed `newRowCount: 0` (full idempotency)
+→ confirmed live in the browser that every backfilled order renders
+correctly in its expected Shipments Dashboard tab (For Shipping, Shipped,
+Removed/Cancelled) with the correct Bill To - Name reordering and
+`Legacy_` display prefix. All synthetic test data deleted afterward.
+`npx tsc --noEmit`, `npx vitest run` (88 tests), and `npm run build` all
+clean.
+
+**Not yet done**: the real ~66,000-row commit against the real file and
+real production D1 — per the plan, that's a deliberate hand-off, not
+something to run unilaterally (see "What I will and won't do myself" in
+the approved plan). Next step is walking through the real file's preview
+together before anyone clicks the real commit button.

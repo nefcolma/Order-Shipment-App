@@ -16,6 +16,7 @@ import AccountSettingsPage from "./pages/AccountSettingsPage";
 import HoldRulesPage from "./pages/admin/HoldRulesPage";
 import UsersPage from "./pages/admin/UsersPage";
 import AuditLogPage from "./pages/admin/AuditLogPage";
+import MasterlistImportPage from "./pages/admin/MasterlistImportPage";
 import TrackPage from "./pages/portal/TrackPage";
 import SmartAccessLoginPage from "./pages/smart-access/SmartAccessLoginPage";
 import SmartAccessHomePage from "./pages/smart-access/SmartAccessHomePage";
@@ -109,6 +110,14 @@ export default function App() {
               element={
                 <RequireAdmin>
                   <AuditLogPage />
+                </RequireAdmin>
+              }
+            />
+            <Route
+              path="/admin/masterlist-import"
+              element={
+                <RequireAdmin>
+                  <MasterlistImportPage />
                 </RequireAdmin>
               }
             />

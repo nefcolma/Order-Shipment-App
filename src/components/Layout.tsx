@@ -28,6 +28,7 @@ const ADMIN_NAV_ITEMS = [
   { to: "/admin/hold-rules", label: "Hold Rules", icon: HoldRulesIcon },
   { to: "/admin/users", label: "Users", icon: UsersIcon },
   { to: "/admin/audit-log", label: "Audit Log", icon: AuditLogIcon },
+  { to: "/admin/masterlist-import", label: "Masterlist Backfill", icon: UploadIcon },
 ];
 
 const COLLAPSE_STORAGE_KEY = "osa_sidebar_collapsed";

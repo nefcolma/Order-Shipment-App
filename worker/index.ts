@@ -5,6 +5,7 @@ import { holdRulesRoutes } from "./routes/admin/holdRules";
 import { usersRoutes } from "./routes/admin/users";
 import { auditLogRoutes } from "./routes/auditLog";
 import { importsRoutes } from "./routes/imports";
+import { masterlistImportRoutes } from "./routes/masterlistImport";
 import { ordersRoutes } from "./routes/orders";
 import { shippingBatchesRoutes } from "./routes/shippingBatches";
 import { shipmentsRoutes } from "./routes/shipments";
@@ -34,6 +35,11 @@ app.route("/api/v1/admin/hold-rules", holdRulesRoutes);
 app.route("/api/v1/admin/users", usersRoutes);
 app.route("/api/v1/audit-log", auditLogRoutes);
 app.route("/api/v1/imports", importsRoutes);
+// Its own dedicated prefix, not nested under /api/v1/imports — mounting an
+// auth-gated sub-router under a path another router already owns is the
+// exact Hono pitfall documented in CLAUDE.md's Milestone 5 notes (a
+// webhook route once inherited a sibling's requireAuth this same way).
+app.route("/api/v1/masterlist-import", masterlistImportRoutes);
 app.route("/api/v1/orders", ordersRoutes);
 app.route("/api/v1/shipping-batches", shippingBatchesRoutes);
 app.route("/api/v1/shipments", shipmentsRoutes);
