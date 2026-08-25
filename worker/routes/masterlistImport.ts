@@ -15,15 +15,20 @@ import { requireAuth, requireRole, type AppEnv } from "../middleware/auth";
  * matching the existing HISTORICAL_BACKFILL-mode restriction on the CET
  * importer — this always runs in that mode.
  *
- * At real-world scale (~66k rows) this can't be parsed/deduped/inserted in
- * one request without risking a Worker CPU-time timeout, so it's split:
- * POST /preview does the (potentially slow but I/O-bound, not CPU-bound)
- * parsing + dedup once and stores the prepared row list to R2; POST
- * /:batchId/commit-chunk inserts ~500 rows per call and is safe to call
+ * At real-world scale (~65k rows) this can't be inserted in one request, so
+ * commit is split: POST /preview parses the whole file once (fast — a real
+ * 8.7MB/29-sheet file parses in ~3s once XLSX.read is scoped to just the 3
+ * target sheets) and writes the deduped row list to R2 as multiple ~5k-row
+ * chunk files rather than one giant blob — a real run produced a ~97MB
+ * single JSON plan, well past a Worker isolate's memory budget to hold at
+ * once, and (the actual cause of the first production 503) commit-chunk was
+ * re-downloading and re-parsing that entire 97MB blob on every single
+ * ~500-row commit call. POST /:batchId/commit-chunk now fetches only the one
+ * relevant storage chunk per call, inserts ~500 rows, and is safe to call
  * repeatedly until it reports `done`, since the already-committed count is
- * derived from a live COUNT(*) against `orders` rather than kept in
- * memory — a dropped connection just means resuming from where it left
- * off, not restarting.
+ * derived from a live COUNT(*) against `orders` rather than kept in memory —
+ * a dropped connection just means resuming from where it left off, not
+ * restarting.
  */
 export const masterlistImportRoutes = new Hono<AppEnv>();
 masterlistImportRoutes.use("*", requireAuth, requireRole("ADMIN"));
@@ -31,11 +36,16 @@ masterlistImportRoutes.use("*", requireAuth, requireRole("ADMIN"));
 const ALLOWED_EXTENSIONS = [".xlsx"];
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const COMMIT_CHUNK_SIZE = 500;
+// Plan rows are stored in R2 as multiple ~5k-row files instead of one giant
+// blob (a real ~65k-row file produced a ~97MB single JSON string — comfortably
+// over a Worker isolate's memory budget to hold at once, and commit-chunk was
+// re-downloading and re-parsing that entire blob on every single ~500-row
+// commit call). Kept a clean multiple of COMMIT_CHUNK_SIZE so a commit chunk
+// never has to span two storage chunks.
+const STORAGE_CHUNK_SIZE = 5000;
 
-interface MappedRow extends MappedRow {}
-
-function planStorageKey(batchId: string): string {
-  return buildStorageKey("masterlist-uploads", batchId, "plan.json");
+function planChunkStorageKey(batchId: string, chunkIndex: number): string {
+  return buildStorageKey("masterlist-uploads", batchId, `plan-chunk-${chunkIndex}.json`);
 }
 
 masterlistImportRoutes.post("/preview", async (c) => {
@@ -70,28 +80,29 @@ masterlistImportRoutes.post("/preview", async (c) => {
     return c.json({ error: code, message }, 400);
   }
 
-  // Against-existing dedup, chunked the same way the CET importer does it.
-  const existingContractNumbers = new Set<string>();
-  for (const group of chunk(
-    parseResult.rows.map((r) => r.contractNumber),
-    200,
-  )) {
-    if (group.length === 0) continue;
-    const existing = await db.selectFrom("orders").select("contract_number").where("contract_number", "in", group).execute();
-    for (const e of existing) existingContractNumbers.add(e.contract_number);
-  }
+  // Against-existing dedup: at this app's scale, "orders" is always far
+  // smaller than an incoming file (even after this backfill it stays in the
+  // tens of thousands), so pulling every existing contract_number once and
+  // checking membership in JS is both simpler and far fewer round trips than
+  // chunking the file's own rows into hundreds of "IN (...)" queries.
+  const existingRows = await db.selectFrom("orders").select("contract_number").execute();
+  const existingContractNumbers = new Set(existingRows.map((r) => r.contract_number));
 
   const newRows: MappedRow[] = parseResult.rows.filter((r) => !existingContractNumbers.has(r.contractNumber));
   const existingDuplicateCount = parseResult.rows.length - newRows.length;
 
   const storageKey = buildStorageKey("masterlist-uploads", importBatchId, filename);
   await uploadFile(c.env.FILES, storageKey, buffer);
-  await uploadFile(
-    c.env.FILES,
-    planStorageKey(importBatchId),
-    new TextEncoder().encode(JSON.stringify(newRows)),
-    "application/json",
-  );
+
+  const planChunks = chunk(newRows, STORAGE_CHUNK_SIZE);
+  for (let i = 0; i < planChunks.length; i++) {
+    await uploadFile(
+      c.env.FILES,
+      planChunkStorageKey(importBatchId, i),
+      new TextEncoder().encode(JSON.stringify(planChunks[i])),
+      "application/json",
+    );
+  }
 
   await db
     .insertInto("import_batches")
@@ -153,22 +164,27 @@ masterlistImportRoutes.post("/:batchId/commit-chunk", async (c) => {
     return c.json({ error: "NOT_COMMITTABLE", message: `This batch is ${batch.status} and cannot be committed.` }, 409);
   }
 
-  const planObj = await downloadFile(c.env.FILES, planStorageKey(batchId));
-  if (!planObj) return c.json({ error: "PLAN_MISSING", message: "The prepared row list for this batch is missing." }, 500);
-  const plan: MappedRow[] = JSON.parse(await planObj.text());
-
   const { count: alreadyCommitted } = await db
     .selectFrom("orders")
     .select(({ fn }) => fn.countAll<number>().as("count"))
     .where("source_import_batch_id", "=", batchId)
     .executeTakeFirstOrThrow();
 
-  if (alreadyCommitted >= plan.length) {
-    if (batch.status === "VALIDATING") await finalizeBatch(db, batchId, plan.length, batch.duplicate_rows);
-    return c.json({ committed: alreadyCommitted, total: plan.length, done: true });
+  const totalRows = batch.total_rows;
+  if (alreadyCommitted >= totalRows) {
+    if (batch.status === "VALIDATING") await finalizeBatch(db, batchId, totalRows, batch.duplicate_rows);
+    return c.json({ committed: alreadyCommitted, total: totalRows, done: true });
   }
 
-  const rowsThisChunk = plan.slice(alreadyCommitted, alreadyCommitted + COMMIT_CHUNK_SIZE);
+  // Only the one ~5k-row storage chunk this call actually needs is fetched —
+  // never the full plan (see STORAGE_CHUNK_SIZE's comment above).
+  const storageChunkIndex = Math.floor(alreadyCommitted / STORAGE_CHUNK_SIZE);
+  const offsetWithinChunk = alreadyCommitted % STORAGE_CHUNK_SIZE;
+  const planChunkObj = await downloadFile(c.env.FILES, planChunkStorageKey(batchId, storageChunkIndex));
+  if (!planChunkObj) return c.json({ error: "PLAN_MISSING", message: "The prepared row list for this batch is missing." }, 500);
+  const planChunkRows: MappedRow[] = JSON.parse(await planChunkObj.text());
+
+  const rowsThisChunk = planChunkRows.slice(offsetWithinChunk, offsetWithinChunk + COMMIT_CHUNK_SIZE);
   const nowIso = new Date().toISOString();
   const orderIdByContract = new Map<string, string>();
 
@@ -215,12 +231,12 @@ masterlistImportRoutes.post("/:batchId/commit-chunk", async (c) => {
   }
 
   const newCommitted = alreadyCommitted + rowsThisChunk.length;
-  const done = newCommitted >= plan.length;
+  const done = newCommitted >= totalRows;
 
   await db.updateTable("import_batches").set({ imported_rows: newCommitted }).where("id", "=", batchId).execute();
-  if (done) await finalizeBatch(db, batchId, plan.length, batch.duplicate_rows, c);
+  if (done) await finalizeBatch(db, batchId, totalRows, batch.duplicate_rows, c);
 
-  return c.json({ committed: newCommitted, total: plan.length, done });
+  return c.json({ committed: newCommitted, total: totalRows, done });
 });
 
 async function finalizeBatch(

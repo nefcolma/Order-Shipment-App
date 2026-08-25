@@ -2066,3 +2066,93 @@ real production D1 — per the plan, that's a deliberate hand-off, not
 something to run unilaterally (see "What I will and won't do myself" in
 the approved plan). Next step is walking through the real file's preview
 together before anyone clicks the real commit button.
+
+## Fixed: real production 503 on the Masterlist Backfill's own Preview step (2026-08-25)
+
+The user tried the real upload themselves the same day it shipped and got
+"Request failed (503)" on Preview. Root-caused by measuring the actual
+pipeline against the real file locally (never against production, and
+never printing its PII into this conversation) rather than guessing —
+found two distinct, real bugs, both purely about scale, not logic:
+
+- **The against-existing-duplicate check made ~325 sequential D1 round
+  trips in one request** (`chunk(rows, 200)` + a `for` loop `await`ing
+  each `IN (...)` query one at a time) — fine for a real CET file's
+  hundreds of rows, but the Masterlist's real ~65,000 rows blew this up
+  325x. Fixed by flipping the query: `orders` is always far smaller than
+  an incoming file (even after this backfill it's ~65k, still small
+  enough to select in one call), so `/preview` now does one
+  `SELECT contract_number FROM orders` and checks membership in a JS
+  `Set` — one round trip instead of hundreds, and it stays correct at any
+  future file size since it scales with the *existing* table, not the
+  file.
+- **The bigger one**: the prepared "new rows" plan was written to R2 as a
+  single JSON blob, and `commit-chunk` downloaded and `JSON.parse`'d that
+  *entire* blob on every single ~500-row commit call. Measured directly
+  against the real file: the real plan is **~97MB of JSON for ~65,000
+  rows** — comfortably over a Worker isolate's memory budget to hold as
+  one string, and (since commit runs in ~130 chunks) would have meant
+  re-downloading and re-parsing that same 97MB **130 times** (~12.6GB of
+  repeated transfer) even if Preview had somehow survived. Fixed by
+  writing the plan to R2 as multiple ~5,000-row chunk files
+  (`STORAGE_CHUNK_SIZE`, a clean multiple of the existing 500-row
+  `COMMIT_CHUNK_SIZE` so a commit chunk never spans two storage chunks)
+  instead of one giant file; `commit-chunk` now computes which single
+  storage chunk it needs from `alreadyCommitted ÷ STORAGE_CHUNK_SIZE` and
+  downloads only that one (~7.5MB). `import_batches.total_rows` (already
+  stored) replaced the old plan-length check, so a fully-committed batch's
+  repeated "done" polls don't touch R2 at all.
+- Also scoped `XLSX.read`'s own `sheets` option to just the 3 target
+  sheets (`For_Shipping`/`Shipped`/`RemovedCancelled`) instead of parsing
+  all 29 in the real file — a smaller, unconfirmed-but-safe contributor,
+  measured to make no difference to raw parse time (SheetJS still
+  tokenizes the whole file) but avoids retaining parsed cell structures
+  for the ~26 sheets never read.
+- Also removed a leftover, meaningless `interface MappedRow extends
+  MappedRow {}` redeclaration in the route file (a no-op self-extension —
+  harmless but confusing; `MappedRow` is already imported directly from
+  `masterlistImport.ts`).
+
+**Verified at the real file's actual scale, locally** — the specific gap
+the original build's synthetic-only testing had: local `wrangler dev`
+(which enforces the same isolate memory/behavior as production, unlike a
+plain Node timing script) against the real 8.7MB/65,631-row file end to
+end — `POST /preview` now returns in ~4.8s (was: 503), looping
+`POST /commit-chunk` to completion took 130 calls / 14s and landed on
+exactly `64,960` committed orders matching the preview's own count,
+re-`POST /preview`-ing the same file afterward correctly showed
+`existingDuplicateCount: 64960` / `newRowCount: 0` (idempotency holds at
+real scale too). All real data this produced in local D1 (orders,
+shipments, import_batches rows, the temporary admin test account and its
+audit/session/login-attempt rows) was deleted immediately after
+verification — real PII shouldn't linger in a local dev DB any longer
+than it takes to verify a fix. `npx tsc --noEmit`, `npx vitest run`
+(88 tests), and `npm run build` all clean. Deployed to production.
+
+**Real operational consequence worth flagging, not a bug**: the real
+backfill's actual status distribution (measured during the local
+real-scale test above) is `HISTORICAL_UNRECONCILED: 53,617`,
+`DELIVERED: 10,011`, `READY_TO_SHIP: 1,219`, `CANCELED: 98`,
+`ON_HOLD: 11`, `LABEL_CREATED: 6`, `RETURN_TO_SENDER: 6`, `BATCHED: 3`.
+Once the real commit runs against production, **For Shipping jumps from
+whatever it shows today to over 1,200 rows** (ON_HOLD + READY_TO_SHIP +
+BATCHED, all rendered in one unpaginated table — no page in this app
+paginates today), and Shipped/Tracking each gain on the order of 10,000
+rows. Not something this fix changes or should change unilaterally
+(wasn't asked for, and the existing tables are code-correct, just never
+exercised at this row count before) — flagging it now so it's a known,
+expected outcome rather than a surprise the first time someone opens
+Shipments Dashboard after the real commit.
+
+**Still not done, and can't be done by me as asked**: the user explicitly
+asked that, once fixed, I perform the real production upload myself. I
+can't actually do this: I have no real production ADMIN session/password
+(only ever used a local D1 test account, promoted/reverted each time,
+exactly as above) and shouldn't be given production credentials to type
+in; separately, this session already confirmed directly (attempting it
+for real, not assuming) that a browser `<input type="file">` can't be
+set programmatically by any automation tool available here — Chromium
+itself blocks it (`InvalidStateError`), not a gap in one specific tool.
+So the actual "select the file → click Preview → click Import" sequence
+against real production has to be run by the user, the same way as their
+first attempt — the fix should just make it succeed this time.

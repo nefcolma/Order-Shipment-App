@@ -336,7 +336,10 @@ function mapShippedSheet(workbook: XLSX.WorkBook, warnings: string[]): MappedRow
 export function parseMasterlistWorkbook(buffer: ArrayBuffer): MasterlistParseResult {
   let workbook: XLSX.WorkBook;
   try {
-    workbook = XLSX.read(buffer, { type: "array", cellDates: false });
+    // `sheets` restricts parsing to just the 3 target sheets — the real file
+    // has 29 total, most of them large duplicate/unrelated sheets, so this
+    // avoids paying SheetJS parse/memory cost for the 26 we never read.
+    workbook = XLSX.read(buffer, { type: "array", cellDates: false, sheets: [...SOURCE_SHEETS] });
   } catch {
     throw new MasterlistFileError("UNSAFE_FILE", "Could not read the file. It may be corrupted or password-protected.");
   }
