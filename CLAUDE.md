@@ -1579,3 +1579,51 @@ confirmed all 4 individual `.../reports/:id/download` endpoints return
 (no ZIP endpoint reachable anymore); reverted the test order and deleted
 the synthetic test batch afterward. `npx tsc --noEmit`, `npx vitest run`
 (75 tests), and `npm run build` all clean.
+
+## Fixed: table frame wasn't actually filling the screen (the density pass above didn't do what was asked) (2026-08-24)
+
+User pushed back with a screenshot (drawing a red box down to the bottom
+of their browser window) — the row-density/`max-height` change above
+made the *text* smaller but didn't make the table *frame* bigger, which
+was the actual ask. Root-caused by inspecting real computed styles in
+the browser rather than guessing again: `.sheet-body`'s `max-height:
+calc(100vh - 17rem)` was a correct ceiling, but `max-height` only caps
+growth — it does nothing to force the box to actually *be* that tall.
+With few rows, the box just shrank to its `min-height: 20rem` floor
+(320px), leaving a large dead gap below it; the fixed 17rem/20rem guesses
+were also fragile against real per-tab header height differences (Shipped
+has 3 buttons + banners, For Shipping has 1, etc.).
+
+Fixed with a real fill layout instead of guessed pixel math:
+- `.app-shell` is now `height: 100vh; overflow: hidden` (was
+  `min-height`), and `.main-content` is now itself a full-height flex
+  column (`height: 100vh; overflow-y: auto`) — main-content becomes its
+  own independent scroll container, so the *document* never scrolls
+  anymore (the sidebar's existing `position: sticky` from the earlier
+  scroll fix becomes unnecessary but harmless to leave in place).
+- New `.page-fill` modifier class (`flex: 1; min-height: 0`), added
+  alongside `stack` on the Shipments Dashboard's root `<div>` in both
+  `ShipmentsDashboardPage.tsx` and `SmartAccessShipmentsDashboardPage.tsx`
+  only — every other page keeps its plain `.stack` and its natural
+  content height inside main-content's scroll area, unaffected.
+- `.sheet` and `.sheet-body` are now `flex: 1; min-height: 0` (removed
+  the `max-height`/`min-height` pixel guesses entirely) — inside a
+  `.page-fill` ancestor this makes the whole table frame stretch to
+  absorb exactly whatever vertical space is left after the page's own
+  header/filters/banners, regardless of how many rows exist: a 3-row tab
+  now shows a big frame with empty space below the rows (matching a
+  normal spreadsheet), and a long tab scrolls *inside* the frame instead
+  of the page growing past the viewport.
+- `.sheet`/`.sheet-body` are confirmed used nowhere else in the codebase,
+  so this rule change carries no risk of an unrelated regression.
+
+Verified against local D1: inspected real computed styles before and
+after (`sheet-body` offsetHeight went from a fixed 320px regardless of
+viewport to correctly filling to within ~24px of the window bottom on a
+1920×1040 viewport); confirmed a 3-row For Shipping tab now fills the
+full frame instead of leaving a large gap; confirmed a 7-row Shipped tab
+does the same, matching the user's drawn reference exactly; confirmed
+other pages (Home, CET Uploads) still render at their natural height
+with no stretching or scroll regressions; confirmed the same fill
+behavior on the Smart Access mirror. `npx tsc --noEmit`, `npx vitest run`
+(75 tests), and `npm run build` all clean.

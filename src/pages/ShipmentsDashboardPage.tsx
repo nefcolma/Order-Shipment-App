@@ -412,7 +412,7 @@ export default function ShipmentsDashboardPage() {
   }
 
   return (
-    <div className="stack">
+    <div className="stack page-fill">
       <div className="page-header">
         <div>
           <h1>Shipments Dashboard</h1>
