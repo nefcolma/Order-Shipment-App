@@ -1894,3 +1894,85 @@ number afterward; confirmed "Bill To - Name" now reads "Dean Grouptest" /
 test tracking-number/carrier values reverted to blank afterward.
 `npx tsc --noEmit`, `npx vitest run` (80 tests), and `npm run build` all
 clean.
+
+## Audit Log gets an Event type filter + search (2026-08-25)
+
+Simple addition: `GET /audit-log` (`worker/routes/auditLog.ts`) already
+accepted an `entity_type` query param, unused by the frontend. Bumped the
+fetch to the backend's max `limit=500` (was 200) and added, client-side
+over that same loaded set: an "Event type" dropdown (the 9 real
+`entity_type` values used anywhere in `worker/**/*.ts`'s `recordAudit()`
+calls — ANOMALY, HOLD_RULE, IMPORT_BATCH, ORDER, SHIPMENT,
+SHIPPING_BATCH, SMART_ACCESS, SMART_CHARGE, USER — kept as an explicit
+list so the dropdown always shows every category even when none of it
+appears in the current window) plus a free-text search matching
+action/reason/entity_id, with an "N of M shown" count. Split the old
+single "Entity" column into its own "Event type" column (matching the
+new filter dimension) and a plain truncated-id "Entity" column.
+
+Verified locally (promoted the test worker account to ADMIN temporarily,
+reverted after): filtering to "Smart Access" correctly narrowed 83 → 5
+rows, all `SMART_ACCESS_LOGIN_SUCCESS`; searching "combined" correctly
+matched the tracking-number-sync entries from the work above by both
+action name and reason text. `npx tsc --noEmit`, `npx vitest run`
+(80 tests), and `npm run build` all clean.
+
+## Investigated: importing the real "Smart Shipment Masterlist.xlsx" via the CET pipeline — not viable as-is (2026-08-25)
+
+User asked whether uploading their full internal tracking workbook (the
+same file used purely as *UI inspiration* for the Shipments Dashboard —
+see "Shipments Dashboard (2026-08-20)" above) through the existing CET
+import would backfill missing data without creating duplicates.
+Inspected the real file directly (structure/headers only — sheet names
+and the first few rows of each sheet, never dumping actual PII data rows
+into any conversation or committing the file) rather than guessing from
+memory. Findings, concretely:
+
+- **29 sheets total**, roughly half of them exact duplicates of another
+  sheet (`Sheet35` / `Sheet35 (1)`, `return` / `return (1)`, `03.16.2026`
+  / `(1)`, `scratch` / `(1)`, `hold request` / `(1)`, `Sheet12` / `(1)`,
+  `for checking -no ` / `(1)`, `PRODUCT REPLACEMENTmissing` / `(1)`,
+  `CLAIM REQUEST- UPSFEDEX` / `(1)`, `SUMMARY- DAILY` / `(1)`) plus
+  several that are unrelated internal workflows with no order data at all
+  (`PRODUCT REPLACEMENTmissing`, `CLAIM REQUEST- UPSFEDEX`,
+  `SUMMARY- DAILY`, `hold request`, `scratch`, `with address correction
+  fee - c`) — none of this is a real "one row = one order" dataset ready
+  for bulk import.
+- **The order-shaped sheets (`For_Shipping`, `Shipped`, `Tracking`,
+  `RemovedCancelled`, `old`) are downstream status exports, not source
+  data**: they carry `Bill To - Name`/dates/address/status/tracking, but
+  none of the CET's actually-required fields — no Beneficiary name
+  breakdown, no Sales Status/Need codes, no Sale Entry date distinct from
+  Order Date, no Secondary Address column. The required-field validator
+  (Milestone 2, unchanged and correct) would reject this shape outright,
+  the same "Missing required column(s)" error already documented above
+  for this same file family — column-mapping alone can't fix a *missing*
+  field, only a *renamed* one.
+- **Category (Smart vs Legacy) isn't a column here** — it only exists
+  baked into the name text as a literal `Legacy_` prefix
+  (`"Legacy_James F Keuer"`), with Smart and Legacy rows mixed in the
+  same continuous list. The CET import requires one category selection
+  for the *entire file* (confirmed, Milestone 4.5) — fundamentally
+  incompatible with a file that mixes both per-row.
+- **Order Number is corrupted in-sheet**: many values are stored as
+  Excel scientific notation (`"8.505E+12"`, `"3.83362E+11"`) rather than
+  the exact digit string — the file's own author evidently typed/pasted
+  these without formatting the column as text, the exact failure mode
+  `cetParser.ts`'s `raw: false` parsing was built to avoid on the *real*
+  CET files. Reusing these values risks importing wrong or truncated
+  Contract Numbers.
+- Some sheets carry stored Excel formula errors (`"#REF!"` literally
+  present as a cell value in `Sheet12`), and `Shipped`'s reported row
+  count (65,184) is almost certainly inflated by formatted-but-empty
+  Excel range bloat, not real data.
+
+**Conclusion given to the user**: uploading this file through the
+existing CET import isn't viable — it would either be rejected outright
+by required-field validation, or (if that were loosened) would risk
+wrong categories and corrupted Contract Numbers. Not yet built: any
+alternative backfill path — that depends on the user's answer about
+which specific rows they actually consider "missing from the app" (most
+likely `For_Shipping`'s current 492 rows, since `old`'s 645-row snapshot
+from 7/15/26 appears to be an earlier, superseded export) and whether an
+intentionally *incomplete* order record (no beneficiary breakdown, since
+this source doesn't have one) would be acceptable for those specifically.
