@@ -79,16 +79,49 @@ shippingBatchesRoutes.post("/", async (c) => {
   const eligibleOrders = allEligibleOrders.filter((o): o is Order & { category: OrderCategory } => o.category !== null);
 
   if (eligibleOrders.length === 0) {
-    return c.json(
-      {
-        error: "NO_ELIGIBLE_ORDERS",
-        message:
-          uncategorized.length > 0
-            ? `There are no categorized READY_TO_SHIP orders right now (${uncategorized.length} order(s) are missing a Smart/Legacy category and were skipped).`
-            : "There are no unbatched READY_TO_SHIP orders right now.",
-      },
-      422,
-    );
+    if (uncategorized.length > 0) {
+      // A real, actionable problem (orders exist but can't be placed in
+      // any bucket) — worth surfacing as an error rather than silently
+      // reusing an old report, since staff need to go fix the category.
+      return c.json(
+        {
+          error: "NO_ELIGIBLE_ORDERS",
+          message: `There are no categorized READY_TO_SHIP orders right now (${uncategorized.length} order(s) are missing a Smart/Legacy category and were skipped).`,
+        },
+        422,
+      );
+    }
+
+    // Nothing new to batch — per explicit user instruction, clicking
+    // "Generate & download reports" should still produce a downloadable
+    // file every time, not a bare error. Re-serve the most recent
+    // non-voided batch's already-generated reports instead: no new
+    // `shipping_batches` row is created (so Report History doesn't get a
+    // duplicate/empty entry), and the response carries `reused: true` so
+    // the frontend can show an honest "this isn't new" notice instead of
+    // implying a fresh report was just generated.
+    const lastBatch = await db
+      .selectFrom("shipping_batches")
+      .selectAll()
+      .where("voided_at", "is", null)
+      .orderBy("generated_at", "desc")
+      .executeTakeFirst();
+
+    if (!lastBatch) {
+      return c.json(
+        {
+          error: "NO_ELIGIBLE_ORDERS",
+          message: "There are no unbatched READY_TO_SHIP orders right now, and no previous report exists to re-download.",
+        },
+        422,
+      );
+    }
+
+    return c.json({
+      ...lastBatch,
+      reused: true,
+      reusedMessage: "This report was generated previously — it doesn't include new orders.",
+    });
   }
 
   const businessDate = currentCentralDateKey();

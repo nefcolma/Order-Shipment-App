@@ -297,7 +297,7 @@ export default function ShipmentsDashboardPage() {
     setGenerateError(null);
     setGenerateNotice(null);
     try {
-      const batch = await api.post<{ id: string }>("/shipping-batches", {});
+      const batch = await api.post<{ id: string; reused?: boolean; reusedMessage?: string }>("/shipping-batches", {});
       const detail = await api.get<{ business_date: string; batch_number: string; reports: { id: string; template_key: string }[] }>(
         `/shipping-batches/${batch.id}`,
       );
@@ -306,7 +306,9 @@ export default function ShipmentsDashboardPage() {
       } else {
         downloadReportsIndividually(batch.id, detail.reports, detail.business_date);
         setGenerateNotice(
-          `Downloading ${detail.reports.length} report file(s), dated ${detail.business_date}. If your browser asks to allow multiple downloads, choose Allow.`,
+          batch.reused
+            ? (batch.reusedMessage ?? "This report was generated previously — it doesn't include new orders.")
+            : `Downloading ${detail.reports.length} report file(s), dated ${detail.business_date}. If your browser asks to allow multiple downloads, choose Allow.`,
         );
       }
       load();
@@ -441,7 +443,7 @@ export default function ShipmentsDashboardPage() {
               {syncing ? "Refreshing…" : "Refresh tracking"}
             </button>
           )}
-          {(activeTab === "for-shipping" || activeTab === "tracking") && (
+          {activeTab === "tracking" && (
             <button type="button" className="btn" onClick={handleSyncNow} disabled={syncing}>
               {syncing ? "Syncing…" : "Sync now"}
             </button>
@@ -469,6 +471,29 @@ export default function ShipmentsDashboardPage() {
         onSearchChange={setSearchQuery}
       />
 
+      {activeTab === "for-shipping" && (
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <div className="row">
+            {selectedIds.size > 0 && (
+              <>
+                <span className="ui-label">{selectedIds.size} order(s) selected</span>
+                {markError && <span style={{ color: "var(--color-danger)", fontSize: "0.85rem" }}>{markError}</span>}
+              </>
+            )}
+          </div>
+          <div className="row">
+            {selectedIds.size > 0 && (
+              <button type="button" className="btn btn-primary" onClick={handleShipSelected} disabled={marking}>
+                {marking ? "Shipping…" : "Ship Today's Orders"}
+              </button>
+            )}
+            <button type="button" className="btn" onClick={handleSyncNow} disabled={syncing}>
+              {syncing ? "Syncing…" : "Sync now"}
+            </button>
+          </div>
+        </div>
+      )}
+
       {SYNC_TABS.includes(activeTab) && syncError && <div className="banner banner-error">{syncError}</div>}
       {SYNC_TABS.includes(activeTab) && syncNotice && <div className="banner banner-success">{syncNotice}</div>}
       {activeTab === "shipped" && generateError && <div className="banner banner-error">{generateError}</div>}
@@ -489,9 +514,6 @@ export default function ShipmentsDashboardPage() {
                 selectedIds={selectedIds}
                 onToggle={toggleSelected}
                 onToggleAll={toggleSelectAll}
-                onShipSelected={handleShipSelected}
-                marking={marking}
-                markError={markError}
                 onStatusChanged={load}
               />
             )}
@@ -700,18 +722,12 @@ function ForShippingTable({
   selectedIds,
   onToggle,
   onToggleAll,
-  onShipSelected,
-  marking,
-  markError,
   onStatusChanged,
 }: {
   rows: ForShippingRow[] | null;
   selectedIds: Set<string>;
   onToggle: (id: string) => void;
   onToggleAll: () => void;
-  onShipSelected: () => void;
-  marking: boolean;
-  markError: string | null;
   onStatusChanged: () => void;
 }) {
   if (!rows) return <Loading />;
@@ -720,17 +736,6 @@ function ForShippingTable({
   const allSelected = shippable.length > 0 && shippable.every((r) => selectedIds.has(r.id));
   return (
     <div className="stack" style={{ padding: "0.75rem 0 0" }}>
-      {selectedIds.size > 0 && (
-        <div className="row" style={{ justifyContent: "space-between", padding: "0 0.75rem" }}>
-          <span className="ui-label">{selectedIds.size} order(s) selected</span>
-          <div className="row">
-            {markError && <span style={{ color: "var(--color-danger)", fontSize: "0.85rem" }}>{markError}</span>}
-            <button type="button" className="btn btn-primary" onClick={onShipSelected} disabled={marking}>
-              {marking ? "Shipping…" : "Ship Today's Orders"}
-            </button>
-          </div>
-        </div>
-      )}
       <table className="data-table">
         <thead>
           <tr>

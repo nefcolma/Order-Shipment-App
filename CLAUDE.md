@@ -1763,3 +1763,50 @@ needed a few seconds to propagate through Cloudflare's edge cache before
 `curl` reflected the new asset hash — worth remembering as a *second*,
 separate source of apparent staleness right after a deploy, distinct
 from the browser-cache issue diagnosed two turns ago).
+
+## "Generate & download reports" always downloads something now; "Ship Today's Orders" moved out of the table (2026-08-25)
+
+Same-day follow-up, two explicit corrections.
+
+- **Report reuse instead of an error when nothing's new**: direct
+  instruction — clicking "Generate & download reports" must always
+  produce a file, even when there are 0 newly-eligible orders; but a
+  repeat click with nothing new must **not** create a new `shipping_batches`
+  row (so Report History doesn't fill up with duplicate/empty entries).
+  `POST /shipping-batches` (`worker/routes/shippingBatches.ts`) now
+  branches on *why* zero orders are eligible: orders that exist but are
+  missing a category still 422 (a real, actionable problem — silently
+  reusing an old report would hide it) but the plain "nothing new"
+  case now looks up the most recent **non-voided** batch and re-returns
+  it — same `id`/`reports`, no insert — tagged `reused: true` plus a
+  `reusedMessage`. If there's no previous batch at all (never generated
+  once), it still 422s, since there's nothing to fall back to.
+  `handleGenerateAndDownload` (`ShipmentsDashboardPage.tsx`) downloads
+  the returned batch's reports exactly as before either way, but shows
+  the `reusedMessage` — "This report was generated previously — it
+  doesn't include new orders." — instead of the normal "Downloading N
+  report file(s)..." notice when `reused` is true. Confirmed via curl
+  against local D1: `shipping_batches` row count stayed at 5 across the
+  reused call.
+- **"Ship Today's Orders" relocated**: was rendered *inside*
+  `ForShippingTable`, directly above the `<table>`, only appearing once
+  ≥1 row was checked. Per explicit instruction, it now lives in a new row
+  between `FiltersBar` and the sheet — next to "Sync now" (which moved
+  down from the top `.page-header` for the For Shipping tab specifically;
+  it stays in the top header for the Tracking tab, unaffected) — so
+  neither button sits at the very top of the page anymore. The selection
+  count and any mark-shipped error moved down into this same row.
+  `ForShippingTable` no longer takes `onShipSelected`/`marking`/
+  `markError` props — those are now owned entirely by the parent.
+  Smart Access has no Generate/Sync/Ship-Today buttons at all (read-only,
+  no mutations), so nothing to mirror for either change.
+
+Verified locally: `POST /shipping-batches` via curl returned the reused
+batch with the exact `reusedMessage` and left the batch count unchanged;
+clicking "Generate & download reports" in the browser (0 real eligible
+orders) showed the green "This report was generated previously..."
+banner and downloaded the old batch's files; unchecking/checking a For
+Shipping row shows "Ship Today's Orders" appear next to "Sync now" in the
+new row, never inside the table, and the top page-header is empty for
+that tab until then. `npx tsc --noEmit`, `npx vitest run` (75 tests), and
+`npm run build` all clean.
