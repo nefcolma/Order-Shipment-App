@@ -859,16 +859,21 @@ function ShippedTable({ rows, onChanged }: { rows: ShippedRow[] | null; onChange
     setSaving(true);
     setRowError(null);
     try {
-      const res = await api.patch<{ easypostRegistered: boolean; easypostError: string | null }>(
+      const res = await api.patch<{ easypostRegistered: boolean; easypostError: string | null; syncedCombinedCount: number }>(
         `/shipments/${shipmentId}/tracking-number`,
         { tracking_number: trackingInput.trim(), carrier: carrierInput.trim() || undefined },
       );
       setEditingOrderId(null);
       setTrackingInput("");
       setCarrierInput("");
+      const notes: string[] = [];
       if (!res.easypostRegistered) {
-        setRowWarning("Tracking number saved, but EasyPost couldn't register it — status won't update automatically for this shipment.");
+        notes.push("Tracking number saved, but EasyPost couldn't register it — status won't update automatically for this shipment.");
       }
+      if (res.syncedCombinedCount > 0) {
+        notes.push(`Also applied to ${res.syncedCombinedCount} combined order(s) shipping in the same package.`);
+      }
+      setRowWarning(notes.length > 0 ? notes.join(" ") : null);
       onChanged();
     } catch (err) {
       setRowError(err instanceof ApiError ? err.message : "Could not save the tracking number.");
@@ -924,9 +929,7 @@ function ShippedTable({ rows, onChanged }: { rows: ShippedRow[] | null; onChange
               <td><EditableRemarks orderId={r.orderId} value={r.special_comments} /></td>
               <td>{r.carrier ?? "—"}</td>
               <td>
-                {r.tracking_number ? (
-                  r.tracking_number
-                ) : editingOrderId === r.orderId ? (
+                {editingOrderId === r.orderId ? (
                   <div className="row" style={{ flexWrap: "nowrap", gap: "0.35rem" }}>
                     <input
                       autoFocus
@@ -941,7 +944,7 @@ function ShippedTable({ rows, onChanged }: { rows: ShippedRow[] | null; onChange
                       onChange={(e) => setCarrierInput(e.target.value)}
                       style={{ width: "6rem", padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
                     />
-                    <button type="button" className="btn btn-primary" disabled={saving} onClick={() => submitTrackingNumber(r.shipmentId)}>
+                    <button type="button" className="btn btn-primary" disabled={saving || !trackingInput.trim()} onClick={() => submitTrackingNumber(r.shipmentId)}>
                       {saving ? "…" : "Save"}
                     </button>
                     <button type="button" className="btn" onClick={() => setEditingOrderId(null)}>
@@ -952,14 +955,15 @@ function ShippedTable({ rows, onChanged }: { rows: ShippedRow[] | null; onChange
                   <button
                     type="button"
                     className="btn"
+                    title={r.tracking_number ? "Click to edit the tracking number" : undefined}
                     onClick={() => {
                       setEditingOrderId(r.orderId);
-                      setTrackingInput("");
-                      setCarrierInput("");
+                      setTrackingInput(r.tracking_number ?? "");
+                      setCarrierInput(r.carrier ?? "");
                       setRowError(null);
                     }}
                   >
-                    Add tracking number
+                    {r.tracking_number ?? "Add tracking number"}
                   </button>
                 )}
                 {editingOrderId === r.orderId && rowError && (

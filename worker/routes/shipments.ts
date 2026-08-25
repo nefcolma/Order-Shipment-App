@@ -1,9 +1,13 @@
 import { Hono } from "hono";
+import type { Kysely } from "kysely";
 import { getDb } from "../db/client";
 import { recordAudit } from "../lib/audit";
 import { getTracker, createTracker, EasyPostError } from "../lib/easypost";
 import { applyTrackerSnapshot } from "../lib/shipmentSync";
+import { extractLastName } from "../lib/nameParsing";
+import { normalizeAddress } from "../lib/shipmentGrouping";
 import { requireAuth, type AppEnv } from "../middleware/auth";
+import type { Database, Order } from "../db/types";
 
 // Mounted at /api/v1/shipments — see orders.ts for shipment *creation*
 // (POST /api/v1/orders/:orderId/shipments), which lives there so this
@@ -129,44 +133,40 @@ shipmentsRoutes.post("/:shipmentId/dismiss-sync-flag", async (c) => {
 });
 
 /**
- * Fills in a tracking number for a shipment that doesn't have one yet
- * (e.g. one created via the bulk "mark as shipped" flow in
- * worker/routes/orders.ts). Always saves the number first, then — only if
- * EasyPost is configured — tries to register a real tracker for it so this
- * order starts receiving live status updates going forward, exactly like
- * one created the normal way. A rejected/unreachable EasyPost call doesn't
- * fail the request: the number is already saved, so this only returns a
- * soft `easypostRegistered: false` instead of an error.
+ * Saves a tracking number + optional carrier onto one shipment and, only if
+ * EasyPost is configured, tries to register/re-register a real tracker for
+ * it so the order (re)starts receiving live status updates — the exact
+ * same sequence whether this is the first number ever saved or a
+ * correction to an existing one. A rejected/unreachable EasyPost call
+ * never fails the caller: the DB save already succeeded, so this only
+ * returns a soft `easypostRegistered: false`. Always records its own audit
+ * entry, tagged with whichever `auditAction`/`auditReason` the caller
+ * supplies so a combined-shipment propagation (see below) is
+ * distinguishable in the log from a direct edit.
  */
-shipmentsRoutes.patch("/:shipmentId/tracking-number", async (c) => {
-  const db = getDb(c.env.DB);
-  const shipmentId = c.req.param("shipmentId");
-  if (!shipmentId) return c.json({ error: "INVALID_INPUT" }, 400);
-
-  const shipment = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirst();
-  if (!shipment) return c.json({ error: "NOT_FOUND" }, 404);
-  if (shipment.tracking_number) {
-    return c.json({ error: "ALREADY_HAS_TRACKING_NUMBER", message: "This shipment already has a tracking number." }, 409);
-  }
-
-  const body = await c.req.json().catch(() => null);
-  const trackingNumber = typeof body?.tracking_number === "string" ? body.tracking_number.trim() : "";
-  const carrier = typeof body?.carrier === "string" ? body.carrier.trim() : "";
-  if (!trackingNumber) return c.json({ error: "INVALID_INPUT", message: "tracking_number is required." }, 400);
-
+async function applyTrackingNumberToShipment(
+  db: Kysely<Database>,
+  apiKey: string | undefined,
+  shipmentId: string,
+  trackingNumber: string,
+  carrier: string,
+  userId: string,
+  correlationId: string,
+  auditAction: string,
+  auditReason?: string,
+): Promise<{ easypostRegistered: boolean; easypostError: string | null }> {
   await db
     .updateTable("shipments")
     .set({ tracking_number: trackingNumber, carrier: carrier || null, updated_at: new Date().toISOString() })
     .where("id", "=", shipmentId)
     .execute();
 
-  const user = c.get("user");
   let easypostRegistered = false;
   let easypostError: string | null = null;
 
-  if (c.env.EASYPOST_API_KEY) {
+  if (apiKey) {
     try {
-      const tracker = await createTracker(c.env.EASYPOST_API_KEY, trackingNumber, carrier || undefined);
+      const tracker = await createTracker(apiKey, trackingNumber, carrier || undefined);
       await db
         .updateTable("shipments")
         .set({ provider: "EASYPOST", provider_tracker_id: tracker.id, carrier: tracker.carrier })
@@ -181,14 +181,120 @@ shipmentsRoutes.patch("/:shipmentId/tracking-number", async (c) => {
   }
 
   await recordAudit(db, {
-    userId: user.id,
-    action: "SHIPMENT_TRACKING_NUMBER_ADDED_MANUALLY",
+    userId,
+    action: auditAction,
     entityType: "SHIPMENT",
     entityId: shipmentId,
+    reason: auditReason,
     newValues: { trackingNumber, carrier: carrier || null, easypostRegistered },
-    correlationId: c.get("correlationId"),
+    correlationId,
   });
 
+  return { easypostRegistered, easypostError };
+}
+
+/**
+ * Finds other orders that ship *combined* with the given one — same
+ * category, same last name, same normalized delivery address (the exact
+ * rule already proven for the real generated reports' Combined/Individual
+ * column, worker/lib/shipmentGrouping.ts) — and that already have their
+ * own shipments row. A combined shipment is physically one package, so it
+ * can only ever have one real tracking number; this is how the tracking-
+ * number endpoint below finds the sibling shipment(s) to keep in sync
+ * rather than letting them silently drift to different numbers.
+ */
+async function findCombinedSiblingShipments(db: Kysely<Database>, order: Order) {
+  if (!order.category) return [];
+
+  const candidates = await db
+    .selectFrom("orders")
+    .selectAll()
+    .where("id", "!=", order.id)
+    .where("category", "=", order.category)
+    .where("city", "=", order.city)
+    .where("state", "=", order.state)
+    .where("zip", "=", order.zip)
+    .execute();
+
+  const lastName = extractLastName(order);
+  const addressKey = normalizeAddress(order);
+  const siblingOrders = candidates.filter((o) => extractLastName(o) === lastName && normalizeAddress(o) === addressKey);
+  if (siblingOrders.length === 0) return [];
+
+  const siblingShipments = await db
+    .selectFrom("shipments")
+    .selectAll()
+    .where(
+      "order_id",
+      "in",
+      siblingOrders.map((o) => o.id),
+    )
+    .execute();
+
+  return siblingShipments;
+}
+
+/**
+ * Sets (or corrects) a shipment's tracking number — no longer add-only per
+ * explicit user instruction, so this now also allows overwriting an
+ * existing value (audited as EDITED instead of ADDED_MANUALLY so the two
+ * are distinguishable in the log). When the underlying order is part of a
+ * Combined shipment, the same tracking number/carrier is automatically
+ * propagated to every sibling order's own shipment too — a combined
+ * shipment is one physical package, so it cannot correctly have more than
+ * one real tracking number.
+ */
+shipmentsRoutes.patch("/:shipmentId/tracking-number", async (c) => {
+  const db = getDb(c.env.DB);
+  const shipmentId = c.req.param("shipmentId");
+  if (!shipmentId) return c.json({ error: "INVALID_INPUT" }, 400);
+
+  const shipment = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirst();
+  if (!shipment) return c.json({ error: "NOT_FOUND" }, 404);
+
+  const body = await c.req.json().catch(() => null);
+  const trackingNumber = typeof body?.tracking_number === "string" ? body.tracking_number.trim() : "";
+  const carrier = typeof body?.carrier === "string" ? body.carrier.trim() : "";
+  if (!trackingNumber) return c.json({ error: "INVALID_INPUT", message: "tracking_number is required." }, 400);
+
+  const isEdit = Boolean(shipment.tracking_number);
+  const user = c.get("user");
+  const correlationId = c.get("correlationId");
+  const apiKey = c.env.EASYPOST_API_KEY;
+
+  const { easypostRegistered, easypostError } = await applyTrackingNumberToShipment(
+    db,
+    apiKey,
+    shipmentId,
+    trackingNumber,
+    carrier,
+    user.id,
+    correlationId,
+    isEdit ? "SHIPMENT_TRACKING_NUMBER_EDITED" : "SHIPMENT_TRACKING_NUMBER_ADDED_MANUALLY",
+    isEdit ? `Previous value: ${shipment.tracking_number}` : undefined,
+  );
+
+  let syncedCombinedCount = 0;
+  const order = await db.selectFrom("orders").selectAll().where("id", "=", shipment.order_id).executeTakeFirst();
+  if (order) {
+    const siblingShipments = await findCombinedSiblingShipments(db, order);
+    for (const sibling of siblingShipments) {
+      if (sibling.tracking_number === trackingNumber) continue; // already correct
+      await applyTrackingNumberToShipment(
+        db,
+        apiKey,
+        sibling.id,
+        trackingNumber,
+        carrier,
+        user.id,
+        correlationId,
+        "SHIPMENT_TRACKING_NUMBER_SYNCED_FROM_COMBINED_ORDER",
+        `Matched to combined order ${order.contract_number}'s tracking number`,
+      );
+      syncedCombinedCount++;
+    }
+  }
+
   const updated = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirstOrThrow();
-  return c.json({ ...updated, easypostRegistered, easypostError });
+  return c.json({ ...updated, easypostRegistered, easypostError, syncedCombinedCount });
 });

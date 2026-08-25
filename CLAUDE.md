@@ -1810,3 +1810,87 @@ Shipping row shows "Ship Today's Orders" appear next to "Sync now" in the
 new row, never inside the table, and the top page-header is empty for
 that tab until then. `npx tsc --noEmit`, `npx vitest run` (75 tests), and
 `npm run build` all clean.
+
+## Sticky table headers; editable + audited Tracking Number with combined-order sync; "Bill To - Name" reordered to match the real Masterlist (2026-08-25)
+
+Same-day follow-up, three independent requests.
+
+- **Sticky column headers**: `.data-table th` (`src/styles.css`) gained
+  `position: sticky; top: 0` plus an explicit `background` (sticky cells
+  need their own opaque background or scrolled rows show through). Since
+  `.data-table` only ever renders inside `.sheet-body` (`overflow: auto`,
+  from the earlier table-fill work), this needed no JS and applies to
+  every tab on both the staff/worker dashboard and the Smart Access
+  mirror automatically — one shared CSS class, no per-file changes.
+- **Tracking Number is now editable (not just settable-once), and always
+  audited**: `PATCH /shipments/:shipmentId/tracking-number`
+  (`worker/routes/shipments.ts`) no longer 409s when a tracking number
+  already exists — the 409-on-existing-value guard is gone entirely. The
+  save+EasyPost-registration sequence was extracted into
+  `applyTrackingNumberToShipment()` so it can be reused for both the
+  direct edit and the combined-sibling sync below; the audit action name
+  now distinguishes `SHIPMENT_TRACKING_NUMBER_ADDED_MANUALLY` (was blank)
+  from `SHIPMENT_TRACKING_NUMBER_EDITED` (had a prior value — the audit
+  `reason` records what that value was). Frontend
+  (`ShippedTable` in `ShipmentsDashboardPage.tsx`): the tracking-number
+  cell is now always a clickable button — showing the existing number
+  when set, "Add tracking number" when blank — that opens the same inline
+  edit form either way, pre-filled with the current value/carrier on
+  edit. Smart Access's copy of this tab has no such control at all
+  (read-only, no mutations by design) — nothing to mirror here.
+- **Combined orders now automatically keep one shared tracking number**:
+  a real production bug the user found — two orders in a "Combined"
+  shipment (literally one physical package, e.g. "Legacy_Lingel, Nancy
+  Irene" appearing twice) could independently end up with two *different*
+  tracking numbers, since each order's `shipments` row was only ever
+  touched in isolation. New `findCombinedSiblingShipments()`
+  (`worker/routes/shipments.ts`) reuses the exact same grouping rule
+  already proven for the real reports' Combined/Individual column (same
+  category + same `extractLastName()` + same `normalizeAddress()`,
+  `worker/lib/shipmentGrouping.ts`/`nameParsing.ts`) to find sibling
+  orders that are *already shipped*, and the tracking-number endpoint now
+  automatically propagates whatever number/carrier was just saved to
+  every one of them too — via the same `applyTrackingNumberToShipment()`
+  helper (so each sibling gets its own real EasyPost registration attempt
+  and its own audit entry, `SHIPMENT_TRACKING_NUMBER_SYNCED_FROM_COMBINED_ORDER`,
+  naming the source order). The response's new `syncedCombinedCount`
+  drives a frontend notice ("Also applied to N combined order(s) shipping
+  in the same package"). This is unconditional, not a staff choice — a
+  combined shipment is one package by definition, so it cannot correctly
+  have more than one real tracking number.
+- **"Bill To - Name" reordered to "First Middle Last"**: the user pointed
+  at their real Masterlist reference spreadsheet showing "Bill To - Name"
+  values like "Legacy_David Lawrence Henry" — First-Middle-Last, no
+  comma — while this app's own version showed raw `purchaser_name`
+  verbatim, which is stored "Last, First Middle" (e.g. "Rand, Marsha A"
+  → confirmed via `nameParsing.ts`'s existing `extractLastName` comment).
+  New `formatBillToName()` (`worker/lib/nameParsing.ts`, 5 new unit
+  tests in `nameParsing.test.ts`) splits on the first comma only (further
+  commas — a real example has one: `"LeBlanc, Donald Joseph, , Jr."` —
+  become trailing suffix tokens appended after the last name, empty
+  segments skipped) and reassembles as "First Middle Last[ Suffix]"; a
+  name with no comma at all is returned unchanged, since there's no
+  reliable way to identify the surname without the delimiter.
+  `billToName()` in `worker/routes/shipmentsDashboard.ts` now runs the
+  raw name through this before the existing `Legacy_` prefix logic —
+  changed in exactly one place, so both the staff/worker dashboard and
+  the Smart Access mirror (which call the same `build*Payload` functions)
+  picked up the fix with no separate mirroring work.
+
+Verified end-to-end against local D1 with a real combined pair
+(`GROUPTEST0001`/`GROUPTEST0002`, same last name + address): confirmed
+`.data-table th`'s computed style is `position: sticky` with an opaque
+background; PATCHed a tracking number onto one shipment via curl and
+confirmed via direct D1 query that the sibling shipment received the
+identical number with its own `SHIPMENT_TRACKING_NUMBER_SYNCED_FROM_COMBINED_ORDER`
+audit row; PATCHed the same shipment again (now non-blank) and confirmed
+the audit action correctly switched to `SHIPMENT_TRACKING_NUMBER_EDITED`
+with a "Previous value: ..." reason and the sibling stayed in sync;
+confirmed live in the browser that clicking an existing tracking number
+opens the same pre-filled edit form, saving shows "Also applied to 1
+combined order(s)...", and both combined rows display the identical
+number afterward; confirmed "Bill To - Name" now reads "Dean Grouptest" /
+"Jaclyn Grouptest" (was "Grouptest, Dean" / "Grouptest, Jaclyn"). All
+test tracking-number/carrier values reverted to blank afterward.
+`npx tsc --noEmit`, `npx vitest run` (80 tests), and `npm run build` all
+clean.

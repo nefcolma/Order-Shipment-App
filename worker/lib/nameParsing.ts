@@ -31,3 +31,38 @@ export function extractLastName(
   const parts = order.shipping_recipient_name.trim().split(/\s+/);
   return normalizeName(parts[parts.length - 1] ?? "");
 }
+
+/**
+ * Reformats a "Last, First Middle[, ..., Suffix]" purchaser_name (the real
+ * CET/database storage format — see extractLastName above) into the
+ * "First Middle Last[ Suffix]" order confirmed against the user's real
+ * Masterlist reference spreadsheet for its own "Bill To - Name" column
+ * (e.g. "Legacy_David Lawrence Henry" — First "David" + Middle "Lawrence"
+ * + Last "Henry", no comma, "Legacy_" concatenated directly). Only the
+ * segment before the first comma is treated as the last name; any further
+ * comma-separated segments (a trailing ", , Jr." has been seen in real
+ * data) are appended as suffix tokens after the last name, in order,
+ * skipping empty ones. A name with no comma at all (not the documented
+ * format, but handled defensively) is returned unchanged — there's no
+ * reliable way to know which token is the surname without the delimiter.
+ */
+export function formatBillToName(rawName: string): string {
+  const commaIndex = rawName.indexOf(",");
+  if (commaIndex <= 0) return rawName.trim();
+
+  const lastName = rawName.slice(0, commaIndex).trim();
+  const restSegments = rawName
+    .slice(commaIndex + 1)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (restSegments.length === 0) return lastName;
+
+  const [firstMiddle, ...suffixes] = restSegments;
+  return [firstMiddle, lastName, ...suffixes]
+    .filter(Boolean)
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+}

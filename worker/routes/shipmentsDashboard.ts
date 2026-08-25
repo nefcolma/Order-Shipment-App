@@ -3,6 +3,7 @@ import type { Kysely } from "kysely";
 import { getDb } from "../db/client";
 import { currentCentralDateKey } from "../lib/centralTime";
 import { groupOrdersForShipping } from "../lib/shipmentGrouping";
+import { formatBillToName } from "../lib/nameParsing";
 import { matchOrderForRecipient, linkOrderToTracker, getPreShipmentCandidates, getBlankShippedCandidates } from "../lib/shipmentAutoLink";
 import { getTracker, listPurchasedShipments, EasyPostError } from "../lib/easypost";
 import { normalizeEasyPostStatus } from "../lib/shipmentStatus";
@@ -29,8 +30,14 @@ function shipToName(order: Pick<Order, "shipping_recipient_name" | "category">):
   return order.category === "LEGACY" ? `Legacy_${order.shipping_recipient_name}` : order.shipping_recipient_name;
 }
 
+// purchaser_name is stored "Last, First Middle" (see nameParsing.ts) —
+// reformatted to "First Middle Last" to match the real Masterlist
+// reference's own "Bill To - Name" column structure (confirmed against
+// the user's actual spreadsheet), then Legacy_-prefixed the same way
+// every other name field on a Legacy order already is.
 function billToName(category: OrderCategory | null, name: string): string {
-  return category === "LEGACY" ? `Legacy_${name}` : name;
+  const formatted = formatBillToName(name);
+  return category === "LEGACY" ? `Legacy_${formatted}` : formatted;
 }
 
 function toUtcMidnight(dateKey: string): number {
