@@ -76,44 +76,43 @@ function FiltersBar({
   onSearchChange: (v: string) => void;
 }) {
   return (
-    <div className="stack" style={{ gap: "0.6rem" }}>
-      <div className="row" style={{ gap: "1rem", alignItems: "center" }}>
+    <div className="row" style={{ gap: "1rem" }}>
+      <label className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
+        <span className="ui-label">Group</span>
+        <select
+          value={groupFilter}
+          onChange={(e) => onGroupFilterChange(e.target.value as GroupFilter)}
+          style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+        >
+          <option value="ALL">All</option>
+          <option value="SMART">Smart</option>
+          <option value="LEGACY">Legacy</option>
+          <option value="GENERAL">General</option>
+        </select>
+      </label>
+      {showStatusFilter && (
         <label className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
-          <span className="ui-label">Group</span>
+          <span className="ui-label">Status</span>
           <select
-            value={groupFilter}
-            onChange={(e) => onGroupFilterChange(e.target.value as GroupFilter)}
+            value={statusFilter}
+            onChange={(e) => onStatusFilterChange(e.target.value as StatusFilter)}
             style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
           >
             <option value="ALL">All</option>
-            <option value="SMART">Smart</option>
-            <option value="LEGACY">Legacy</option>
-            <option value="GENERAL">General</option>
+            <option value="PRE_TRANSIT">Pre Transit</option>
+            <option value="DELIVERED">Delivered</option>
+            <option value="UNKNOWN">Unknown</option>
           </select>
         </label>
-        {showStatusFilter && (
-          <label className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
-            <span className="ui-label">Status</span>
-            <select
-              value={statusFilter}
-              onChange={(e) => onStatusFilterChange(e.target.value as StatusFilter)}
-              style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
-            >
-              <option value="ALL">All</option>
-              <option value="PRE_TRANSIT">Pre Transit</option>
-              <option value="DELIVERED">Delivered</option>
-              <option value="UNKNOWN">Unknown</option>
-            </select>
-          </label>
-        )}
-      </div>
+      )}
       <input
         type="search"
         value={searchQuery}
         onChange={(e) => onSearchChange(e.target.value)}
         placeholder="Search by Order Number or Tracking Number…"
         style={{
-          width: "100%",
+          flex: "1 1 16rem",
+          minWidth: "14rem",
           maxWidth: "24rem",
           padding: "0.4rem 0.6rem",
           border: "1px solid var(--color-border)",
@@ -259,13 +258,11 @@ export default function SmartAccessShipmentsDashboardPage() {
       <div className="page-header">
         <div>
           <h1>Shipments Dashboard</h1>
-          <p className="ui-label">A live, read-only view of orders across the shipping lifecycle.</p>
-          {todayDateKey && (
-            <p className="ui-label">
-              Date Today: {todayDateKey}
-              {forShippingTotal !== null && ` · Total: ${forShippingTotal}`}
-            </p>
-          )}
+          <p className="ui-label">
+            A live, read-only view of orders across the shipping lifecycle
+            {todayDateKey && ` · Date Today: ${todayDateKey}`}
+            {forShippingTotal !== null && ` · Total: ${forShippingTotal}`}
+          </p>
         </div>
       </div>
 

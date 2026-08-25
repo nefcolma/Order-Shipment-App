@@ -81,44 +81,43 @@ function FiltersBar({
   onSearchChange: (v: string) => void;
 }) {
   return (
-    <div className="stack" style={{ gap: "0.6rem" }}>
-      <div className="row" style={{ gap: "1rem", alignItems: "center" }}>
+    <div className="row" style={{ gap: "1rem" }}>
+      <label className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
+        <span className="ui-label">Group</span>
+        <select
+          value={groupFilter}
+          onChange={(e) => onGroupFilterChange(e.target.value as GroupFilter)}
+          style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+        >
+          <option value="ALL">All</option>
+          <option value="SMART">Smart</option>
+          <option value="LEGACY">Legacy</option>
+          <option value="GENERAL">General</option>
+        </select>
+      </label>
+      {showStatusFilter && (
         <label className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
-          <span className="ui-label">Group</span>
+          <span className="ui-label">Status</span>
           <select
-            value={groupFilter}
-            onChange={(e) => onGroupFilterChange(e.target.value as GroupFilter)}
+            value={statusFilter}
+            onChange={(e) => onStatusFilterChange(e.target.value as StatusFilter)}
             style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
           >
             <option value="ALL">All</option>
-            <option value="SMART">Smart</option>
-            <option value="LEGACY">Legacy</option>
-            <option value="GENERAL">General</option>
+            <option value="PRE_TRANSIT">Pre Transit</option>
+            <option value="DELIVERED">Delivered</option>
+            <option value="UNKNOWN">Unknown</option>
           </select>
         </label>
-        {showStatusFilter && (
-          <label className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
-            <span className="ui-label">Status</span>
-            <select
-              value={statusFilter}
-              onChange={(e) => onStatusFilterChange(e.target.value as StatusFilter)}
-              style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
-            >
-              <option value="ALL">All</option>
-              <option value="PRE_TRANSIT">Pre Transit</option>
-              <option value="DELIVERED">Delivered</option>
-              <option value="UNKNOWN">Unknown</option>
-            </select>
-          </label>
-        )}
-      </div>
+      )}
       <input
         type="search"
         value={searchQuery}
         onChange={(e) => onSearchChange(e.target.value)}
         placeholder="Search by Order Number or Tracking Number…"
         style={{
-          width: "100%",
+          flex: "1 1 16rem",
+          minWidth: "14rem",
           maxWidth: "24rem",
           padding: "0.4rem 0.6rem",
           border: "1px solid var(--color-border)",
@@ -232,6 +231,14 @@ export default function ShipmentsDashboardPage() {
     removedCancelled?.filter(
       (r) => matchesGroupFilter(r.category, groupFilter) && matchesSearch({ orderNumber: r.contract_number }, searchQuery),
     ) ?? null;
+
+  // Mirrors the backend's own eligibility check for POST /shipping-batches
+  // (order_status = READY_TO_SHIP with a category, not already reserved) —
+  // computed from data already on the page rather than a new endpoint, so
+  // staff can see up front whether there's anything to batch instead of
+  // discovering it only after clicking and getting the "no eligible
+  // orders" error (a recurring point of confusion — see CLAUDE.md).
+  const eligibleForBatchCount = (forShipping ?? []).filter((r) => r.order_status === "READY_TO_SHIP" && r.category != null).length;
 
   function setActiveTab(tab: TabKey) {
     setParams((prev) => {
@@ -416,18 +423,17 @@ export default function ShipmentsDashboardPage() {
       <div className="page-header">
         <div>
           <h1>Shipments Dashboard</h1>
-          <p className="ui-label">A live view of orders across the shipping lifecycle.</p>
-          {todayDateKey && (
-            <p className="ui-label">
-              Date Today: {todayDateKey}
-              {forShippingTotal !== null && ` · Total: ${forShippingTotal}`}
-            </p>
-          )}
-          {SYNC_TABS.includes(activeTab) && lastSyncAt && (
-            <p className="ui-label" title={lastSyncDetail ?? undefined}>
-              Last synced: {new Date(lastSyncAt).toLocaleString()}
-            </p>
-          )}
+          <p className="ui-label">
+            A live view of orders across the shipping lifecycle
+            {todayDateKey && ` · Date Today: ${todayDateKey}`}
+            {forShippingTotal !== null && ` · Total: ${forShippingTotal}`}
+            {SYNC_TABS.includes(activeTab) && lastSyncAt && (
+              <>
+                {" · Last synced: "}
+                <span title={lastSyncDetail ?? undefined}>{new Date(lastSyncAt).toLocaleString()}</span>
+              </>
+            )}
+          </p>
         </div>
         <div className="row">
           {activeTab === "shipped" && (
@@ -441,9 +447,14 @@ export default function ShipmentsDashboardPage() {
             </button>
           )}
           {activeTab === "shipped" && (
-            <button type="button" className="btn btn-primary" onClick={handleGenerateAndDownload} disabled={generating}>
-              {generating ? "Generating…" : "Generate & download reports"}
-            </button>
+            <>
+              <span className="ui-label" title="Orders with status 'Awaiting Shipment' that aren't already reserved in a batch">
+                {eligibleForBatchCount} order(s) ready to batch
+              </span>
+              <button type="button" className="btn btn-primary" onClick={handleGenerateAndDownload} disabled={generating}>
+                {generating ? "Generating…" : "Generate & download reports"}
+              </button>
+            </>
           )}
         </div>
       </div>

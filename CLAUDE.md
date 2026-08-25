@@ -1718,3 +1718,48 @@ muted view-only mark on the Smart Access mirror. `npx tsc --noEmit`,
 `npx vitest run` (75 tests), and `npm run build` all clean. Deployed to
 production and confirmed via cache-busted fetch that the new
 `.sidebar-avatar`/`.sidebar-collapsed` CSS rules are live.
+
+## Shipments Dashboard header/filters compacted to 2 lines total; "N order(s) ready to batch" hint (2026-08-25)
+
+Same-day follow-up, two parts.
+
+- **Header and filter density**: the subtitle, "Date Today/Total", and
+  "Last synced" used to each get their own `<p>` (3 lines), and the
+  Group/Status selects sat on their own row above the search box (2 more
+  lines) — 5 lines of chrome before a single table row was visible.
+  Merged the three header lines into one (`· `-joined, "Last synced"'s
+  detail tooltip preserved on an inner `<span>`) and put Group/Status/
+  Search on one flex row (`FiltersBar`'s outer `.stack` became a plain
+  `.row`, matching the existing wrap-on-overflow behavior already used
+  elsewhere) — 5 lines down to 2, with **no font-size change** (explicit
+  user instruction — this is a layout fix, not another density pass).
+  Applied to both the staff Shipments Dashboard and the Smart Access
+  mirror. Verified in production: the same "Shipped" tab that showed 11
+  rows before now shows 16 in the same window size.
+- **"N order(s) ready to batch" hint**, next to "Generate & download
+  reports": this is the third time the "There are no unbatched
+  READY_TO_SHIP orders right now" message has come up as a suspected bug.
+  Checked production directly again — `0` orders currently satisfy the
+  real eligibility condition (`order_status = 'READY_TO_SHIP' AND
+  active_shipping_batch_id IS NULL AND category IS NOT NULL`), confirming
+  the message is accurate, not a bug; the user's own guess ("ya se
+  descargó ese reporte y no se han añadido pedidos nuevos") was exactly
+  right, and their other guess (missing Tracking Number) plays no part in
+  this check at all — Tracking Number is a `shipments`-table field, set
+  *after* a label exists, entirely unrelated to whether an order is
+  eligible to be batched into a report in the first place. Rather than
+  explain this a fourth time, added a live count computed client-side
+  from data already on the page (`forShipping` rows filtered the same way
+  the backend does) so staff can see *before* clicking whether there's
+  anything to batch — no new endpoint needed. Smart Access has no
+  Generate button at all, so nothing to mirror there for this part.
+
+Verified against local D1 and real production: header/filters confirmed
+as single lines in both realms; hint correctly reads "0 order(s) ready to
+batch" locally (matching 0 real eligible orders) and in production.
+`npx tsc --noEmit`, `npx vitest run` (75 tests), and `npm run build` all
+clean. Deployed; confirmed via cache-busted fetch (the deploy itself
+needed a few seconds to propagate through Cloudflare's edge cache before
+`curl` reflected the new asset hash — worth remembering as a *second*,
+separate source of apparent staleness right after a deploy, distinct
+from the browser-cache issue diagnosed two turns ago).
