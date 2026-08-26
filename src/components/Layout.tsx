@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
+import BrandLogos from "./BrandLogos";
 import {
   HomeIcon,
   ShipmentsIcon,
@@ -57,7 +58,7 @@ export default function Layout() {
     <div className="app-shell">
       <aside className={`sidebar${collapsed ? " sidebar-collapsed" : ""}`}>
         <div className="sidebar-brand-row">
-          {!collapsed && <div className="sidebar-brand">Smart Cremation</div>}
+          {!collapsed && <BrandLogos />}
           <button
             type="button"
             className="sidebar-toggle"

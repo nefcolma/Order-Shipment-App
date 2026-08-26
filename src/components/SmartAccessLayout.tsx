@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
 import { useSmartAccess } from "../context/SmartAccessContext";
+import BrandLogos from "./BrandLogos";
 import { HomeIcon, ShipmentsIcon, LogoutIcon, ViewOnlyIcon } from "./icons";
 
 const NAV_ITEMS = [
@@ -34,7 +35,7 @@ export default function SmartAccessLayout() {
     <div className="app-shell">
       <aside className={`sidebar${collapsed ? " sidebar-collapsed" : ""}`}>
         <div className="sidebar-brand-row">
-          {!collapsed && <div className="sidebar-brand">Smart Cremation</div>}
+          {!collapsed && <BrandLogos />}
           <button
             type="button"
             className="sidebar-toggle"

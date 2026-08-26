@@ -1,13 +1,17 @@
-// Same status→color mapping as StatusBadge.tsx (kept separate since badges
-// use a soft background + colored text/border, while a stacked bar segment
-// needs a solid fill) — reusing this app's own accent/warning/success/danger
+// Mostly StatusBadge.tsx's own status→color mapping (kept separate since
+// badges use a soft background + colored text/border, while a stacked bar
+// segment needs a solid fill) — this app's own accent/warning/success
 // palette rather than the unrelated purple/orange/teal from any reference
-// screenshot, so this reads as part of the same product.
+// screenshot, so this reads as part of the same product. BATCHED gets its
+// own muted teal rather than reusing LABEL_CREATED's accent color — the two
+// commonly appear side by side in this exact breakdown and need to be
+// visually distinguishable, not just distinguishable by position.
+const BATCHED_COLOR = "#3d6b6b";
 const STATUS_COLOR: Record<string, string> = {
   ON_HOLD: "var(--color-warning)",
   READY_TO_SHIP: "var(--color-success)",
   DELIVERED: "var(--color-success)",
-  BATCHED: "var(--color-accent)",
+  BATCHED: BATCHED_COLOR,
   LABEL_CREATED: "var(--color-accent)",
   IN_TRANSIT: "var(--color-accent)",
 };
@@ -26,8 +30,8 @@ export default function StatusBreakdownChart({ byStatus }: { byStatus: Record<st
 
   return (
     <div className="stack" style={{ gap: "0.6rem" }}>
-      <div style={{ display: "flex", height: "1.75rem", borderRadius: "var(--radius-md)", overflow: "hidden" }}>
-        {sorted.map(([status, count]) => {
+      <div style={{ display: "flex", height: "1.75rem" }}>
+        {sorted.map(([status, count], i) => {
           const pct = Math.round((count / total) * 100);
           return (
             <div
@@ -40,11 +44,16 @@ export default function StatusBreakdownChart({ byStatus }: { byStatus: Record<st
                 alignItems: "center",
                 justifyContent: "center",
                 color: "white",
-                fontSize: "0.75rem",
+                fontSize: pct >= 12 ? "0.75rem" : "0.65rem",
                 fontWeight: 600,
+                whiteSpace: "nowrap",
+                borderTopLeftRadius: i === 0 ? "var(--radius-md)" : 0,
+                borderBottomLeftRadius: i === 0 ? "var(--radius-md)" : 0,
+                borderTopRightRadius: i === sorted.length - 1 ? "var(--radius-md)" : 0,
+                borderBottomRightRadius: i === sorted.length - 1 ? "var(--radius-md)" : 0,
               }}
             >
-              {pct >= 8 ? `${pct}%` : ""}
+              {pct}%
             </div>
           );
         })}

@@ -139,3 +139,54 @@ export function ViewOnlyIcon(props: SVGProps<SVGSVGElement>) {
     </Svg>
   );
 }
+
+// Dashboard KPI-tile icons, added for the "Shipment status breakdown" /
+// "By state" reference layout — same shared line-art style as the nav icons.
+export function PackageIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M10 3.5 16.5 7 10 10.5 3.5 7z" />
+      <path d="M3.5 7v6.5L10 17l6.5-3.5V7" />
+      <path d="M10 10.5V17" />
+    </Svg>
+  );
+}
+
+export function TruckIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M2.5 6h8v7.5h-8z" />
+      <path d="M10.5 9h3.5l2.5 2.5v2h-6z" />
+      <circle cx="6" cy="14.5" r="1.4" />
+      <circle cx="13.5" cy="14.5" r="1.4" />
+    </Svg>
+  );
+}
+
+export function CalendarIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <rect x="3" y="4.5" width="14" height="12" rx="1.2" />
+      <path d="M3 8h14" />
+      <path d="M6.5 3v3M13.5 3v3" />
+    </Svg>
+  );
+}
+
+export function PieChartIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M10 3.5a6.5 6.5 0 1 0 6.5 6.5H10z" />
+      <path d="M13 3.9A6.5 6.5 0 0 1 16.1 7H10z" />
+    </Svg>
+  );
+}
+
+export function LocationPinIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M10 17s5.5-5.1 5.5-9A5.5 5.5 0 0 0 4.5 8c0 3.9 5.5 9 5.5 9z" />
+      <circle cx="10" cy="8" r="2" />
+    </Svg>
+  );
+}

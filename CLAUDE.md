@@ -2531,3 +2531,70 @@ selected-row action row), with or without a row selected; confirmed
 console errors beyond the expected pre-login 401s. `npm run typecheck`,
 `npx vitest run` (88 tests), and `npm run build` all clean. Deployed to
 production (Version ID `d0c0ea93-ba03-435d-8157-1e4e2158959d`).
+
+## Real logos in the sidebar; By-state chart; dashboard icons; status-chart color/label fix (2026-08-26)
+
+Same-day follow-up, closing out the item left open above (no file path
+for the two logo images) plus three more requests from a screenshot of
+the new "Shipment status breakdown" card.
+
+- **Logos**: user provided the real path (`~/Downloads/Logos/45.png` =
+  "smart cremation", `46.png` = "UPD Urns"). Both files turned out to be
+  1920×1080 canvases with the actual logo content occupying a small
+  region against a **fully transparent** background (confirmed via
+  Pillow's alpha-channel `getbbox()` — a naive white-background trim
+  found nothing, since the "white" was transparency being rendered
+  against a white viewer, not real white pixels; the underlying RGB
+  under that transparent region was actually black). Auto-cropped both
+  to their real content bounds with a small padding
+  (`smart-cremation-logo.png` 1432×231, `upd-urns-logo.png` 967×705) and
+  committed the cropped copies to `src/assets/` — the originals stay in
+  Downloads. New shared `src/components/BrandLogos.tsx` (both logos
+  stacked, height-constrained so the wide wordmark and the more-square
+  urn mark both render at a sane size) replaces the plain-text
+  `sidebar-brand` in both `Layout.tsx` and `SmartAccessLayout.tsx`;
+  hidden while the sidebar is collapsed, same as the text it replaced.
+- **Fixed a real bug in `StatusBreakdownChart.tsx`**: `BATCHED` and
+  `LABEL_CREATED` shared the exact same accent color, so the "chart"
+  looked like one solid block with no visible seam between them, and the
+  inline percentage label was hard-coded to hide below 8% (silently
+  dropping `BATCHED`'s 5% in the user's own real data — visible only via
+  the native title-tooltip, which the user's screenshot showed rendering
+  as an ugly, cut-off dark box). Gave `BATCHED` its own muted-teal color
+  distinct from every other status, and removed the inline-label
+  size gate entirely (small segments now get a smaller font instead of
+  no text) — also replaced parent-level `overflow:hidden` (which would
+  have clipped a small segment's label) with per-segment corner-rounding
+  on just the first/last bars, so a narrow segment's text is never cut
+  off by its neighbors' rounding.
+- **New `src/components/StateBreakdownChart.tsx`**: per-state horizontal
+  stacked bars (Received/Pending/Shipped, reusing the same
+  accent/warning/success semantic colors as everywhere else in this
+  app), each state's bar length scaled relative to the state with the
+  largest total, with a legend row and a total at the end of each row —
+  replaces the "By state" card's plain table. Deliberately skipped a
+  numeric axis-tick scale (the reference screenshot's 0/20/40.../120
+  ruler) to manage scope; the relative bar-length comparison plus exact
+  per-segment/total numbers already convey the same information.
+- **Icons on every Dashboard card**: two new shared components,
+  `src/components/CardTitle.tsx`'s `KpiCardTitle` (colored icon-box,
+  for the 3 top KPI tiles) and `SectionCardTitle` (small inline icon, for
+  the chart/list cards) — plus 5 new hand-drawn icons in
+  `components/icons.tsx` (`PackageIcon`, `TruckIcon`, `CalendarIcon`,
+  `PieChartIcon`, `LocationPinIcon`, same stroke-based style as the
+  existing nav icon set, still zero icon-library dependency).
+  "Top possible errors" reuses the existing `AnomaliesIcon` rather than
+  adding a redundant new one.
+
+All of the above landed in both the staff Dashboard and its Smart Access
+mirror in the same pass, per the standing cross-realm parity rule.
+Verified end-to-end in the browser against local D1, both realms:
+confirmed both real logos render correctly and disappear when the
+sidebar is collapsed; confirmed `BATCHED`/`LABEL_CREATED` now show two
+visibly distinct colors with both percentages readable directly on the
+bar (67%/33% in the real local data); confirmed the new By-state bars
+render with the right per-segment values and total; confirmed every KPI
+tile and section card shows its new icon. No new console errors beyond
+the expected pre-login 401s. `npm run typecheck`, `npx vitest run`
+(88 tests), and `npm run build` all clean. Deployed to production
+(Version ID `8a07d291-aaf4-4745-94ea-d8971a093bdd`).

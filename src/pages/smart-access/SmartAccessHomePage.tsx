@@ -3,6 +3,9 @@ import { Link } from "react-router-dom";
 import { api } from "../../lib/api";
 import StatusBadge from "../../components/StatusBadge";
 import StatusBreakdownChart from "../../components/StatusBreakdownChart";
+import StateBreakdownChart from "../../components/StateBreakdownChart";
+import { KpiCardTitle, SectionCardTitle } from "../../components/CardTitle";
+import { PackageIcon, TruckIcon, CalendarIcon, PieChartIcon, LocationPinIcon, AnomaliesIcon } from "../../components/icons";
 
 interface DashboardData {
   receivedNotShipped: { total: number; oldestAgeDays: number | null; byStatus: Record<string, number> };
@@ -86,8 +89,8 @@ export default function SmartAccessHomePage() {
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(16rem, 1fr))", gap: "1rem" }}>
         <div className="card">
-          <div className="ui-label">Received, not yet shipped</div>
-          <div style={{ fontSize: "2rem", fontWeight: 700 }}>{data.receivedNotShipped.total}</div>
+          <KpiCardTitle icon={PackageIcon} tone="accent">Received, not yet shipped</KpiCardTitle>
+          <div style={{ fontSize: "2rem", fontWeight: 700, marginTop: "0.5rem" }}>{data.receivedNotShipped.total}</div>
           {data.receivedNotShipped.oldestAgeDays !== null && (
             <div className="micro-copy">Oldest: {data.receivedNotShipped.oldestAgeDays}d</div>
           )}
@@ -104,8 +107,8 @@ export default function SmartAccessHomePage() {
         </div>
 
         <div className="card">
-          <div className="ui-label">Awaiting tracking number</div>
-          <div style={{ fontSize: "2rem", fontWeight: 700 }}>{data.awaitingTrackingNumber}</div>
+          <KpiCardTitle icon={TruckIcon} tone="warning">Awaiting tracking number</KpiCardTitle>
+          <div style={{ fontSize: "2rem", fontWeight: 700, marginTop: "0.5rem" }}>{data.awaitingTrackingNumber}</div>
           <div className="micro-copy">Shipments marked as sent but still missing a tracking number.</div>
           <Link to="/smart-access/shipments-dashboard?tab=shipped" className="micro-copy">
             View in Shipments →
@@ -113,8 +116,8 @@ export default function SmartAccessHomePage() {
         </div>
 
         <div className="card">
-          <div className="ui-label">Shipped year-to-date</div>
-          <div style={{ fontSize: "2rem", fontWeight: 700 }}>{data.shippedYtd.total}</div>
+          <KpiCardTitle icon={CalendarIcon} tone="success">Shipped year-to-date</KpiCardTitle>
+          <div style={{ fontSize: "2rem", fontWeight: 700, marginTop: "0.5rem" }}>{data.shippedYtd.total}</div>
           {monthEntries.length > 0 ? (
             <div className="micro-copy">{monthEntries.map(([month, count]) => `${month}: ${count}`).join(" · ")}</div>
           ) : (
@@ -123,40 +126,21 @@ export default function SmartAccessHomePage() {
         </div>
 
         <div className="card">
-          <div className="ui-label">Shipment status breakdown</div>
+          <SectionCardTitle icon={PieChartIcon}>Shipment status breakdown</SectionCardTitle>
           <div style={{ marginTop: "0.5rem" }}>
             <StatusBreakdownChart byStatus={data.receivedNotShipped.byStatus} />
           </div>
         </div>
 
         <div className="card">
-          <div className="ui-label">By state</div>
-          <div className="table-scroll" style={{ marginTop: "0.5rem", border: "none" }}>
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>State</th>
-                  <th>Received</th>
-                  <th>Pending</th>
-                  <th>Shipped</th>
-                </tr>
-              </thead>
-              <tbody>
-                {stateEntries.map(([state, counts]) => (
-                  <tr key={state}>
-                    <td>{state}</td>
-                    <td>{counts.received}</td>
-                    <td>{counts.pending}</td>
-                    <td>{counts.shipped}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <SectionCardTitle icon={LocationPinIcon}>By state</SectionCardTitle>
+          <div style={{ marginTop: "0.5rem" }}>
+            <StateBreakdownChart stateEntries={stateEntries} />
           </div>
         </div>
 
         <div className="card">
-          <div className="ui-label">Top possible errors</div>
+          <SectionCardTitle icon={AnomaliesIcon}>Top possible errors</SectionCardTitle>
           {data.topAnomalies.length === 0 ? (
             <div className="micro-copy" style={{ marginTop: "0.5rem" }}>
               Nothing flagged right now.
