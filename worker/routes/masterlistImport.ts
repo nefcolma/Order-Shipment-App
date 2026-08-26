@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { getDb } from "../db/client";
-import { runAtomicBatch } from "../db/batch";
+import { runAtomicBatch, chunk } from "../db/batch";
 import { recordAudit } from "../lib/audit";
 import type { MappedRow } from "../lib/masterlistImport";
 import { requireAuth, requireRole, type AppEnv } from "../middleware/auth";
@@ -39,6 +39,16 @@ masterlistImportRoutes.use("*", requireAuth, requireRole("ADMIN"));
 
 const MAX_TOTAL_ROWS = 500_000;
 const MAX_CHUNK_ROWS = 1_000;
+// A single D1 batch() call has a real, undocumented-but-observed ceiling on
+// total bound SQL parameters WAY below SQLite's textbook 999-per-statement
+// limit — confirmed directly via wrangler tail against a real production
+// failure: "D1_ERROR: too many SQL variables at offset 367" after roughly
+// 9 rows' worth of a wide ~40-column orders insert (this project already
+// documented a related D1 batch()-parameter quirk once before, for a
+// different code shape — see CLAUDE.md). Each row's order+shipment inserts
+// are sub-batched into small atomic groups instead of one call per HTTP
+// chunk, with real margin below the observed failure point.
+const D1_SUBBATCH_ROWS = 5;
 
 masterlistImportRoutes.post("/start", async (c) => {
   const user = c.get("user");
@@ -111,48 +121,52 @@ masterlistImportRoutes.post("/:batchId/commit-chunk", async (c) => {
   const newRows = rows.filter((r) => !existingSet.has(r.contractNumber));
 
   const nowIso = new Date().toISOString();
-  const orderIdByContract = new Map<string, string>();
 
-  const orderInsertQueries = newRows.map((r) => {
-    const id = crypto.randomUUID();
-    orderIdByContract.set(r.contractNumber, id);
-    return db
-      .insertInto("orders")
-      .values({
-        id,
-        contract_number: r.contractNumber,
-        ...r.order,
-        source_import_batch_id: batchId,
-        source_row_number: r.sourceRowNumber,
-        raw_source_row: JSON.stringify({ sourceSheet: r.sourceSheet, ...r.rawSourceRow }),
-      })
-      .compile();
-  });
-
-  const shipmentInsertQueries = newRows
-    .filter((r) => r.shipment)
-    .map((r) =>
-      db
+  // Sub-batched into small atomic groups (see D1_SUBBATCH_ROWS above) rather
+  // than one runAtomicBatch call for the whole chunk. A group that fails
+  // leaves earlier groups in this call already committed — safe, since a
+  // client retry of the same HTTP chunk re-runs the existence check above
+  // and only re-attempts rows that aren't there yet.
+  for (const group of chunk(newRows, D1_SUBBATCH_ROWS)) {
+    const orderIdByContract = new Map<string, string>();
+    const queries = group.flatMap((r) => {
+      const id = crypto.randomUUID();
+      orderIdByContract.set(r.contractNumber, id);
+      const orderQuery = db
+        .insertInto("orders")
+        .values({
+          id,
+          contract_number: r.contractNumber,
+          ...r.order,
+          source_import_batch_id: batchId,
+          source_row_number: r.sourceRowNumber,
+          raw_source_row: JSON.stringify({ sourceSheet: r.sourceSheet, ...r.rawSourceRow }),
+        })
+        .compile();
+      if (!r.shipment) return [orderQuery];
+      const shipmentQuery = db
         .insertInto("shipments")
         .values({
           id: crypto.randomUUID(),
-          order_id: orderIdByContract.get(r.contractNumber)!,
+          order_id: id,
           provider: "MANUAL",
-          tracking_number: r.shipment!.tracking_number,
-          normalized_status: r.shipment!.normalized_status,
-          label_created_at: r.shipment!.label_created_at,
+          tracking_number: r.shipment.tracking_number,
+          normalized_status: r.shipment.normalized_status,
+          label_created_at: r.shipment.label_created_at,
           last_synced_at: nowIso,
         })
-        .compile(),
-    );
+        .compile();
+      return [orderQuery, shipmentQuery];
+    });
 
-  try {
-    await runAtomicBatch(c.env.DB, [...orderInsertQueries, ...shipmentInsertQueries]);
-  } catch (err) {
-    return c.json(
-      { error: "CHUNK_FAILED", message: err instanceof Error ? err.message : "Could not commit this chunk. It's safe to retry." },
-      500,
-    );
+    try {
+      await runAtomicBatch(c.env.DB, queries);
+    } catch (err) {
+      return c.json(
+        { error: "CHUNK_FAILED", message: err instanceof Error ? err.message : "Could not commit this chunk. It's safe to retry." },
+        500,
+      );
+    }
   }
 
   return c.json({ created: newRows.length, skippedExisting: rows.length - newRows.length });

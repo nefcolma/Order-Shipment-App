@@ -6,8 +6,11 @@ import { parseMasterlistWorkbook, MasterlistFileError, type MasterlistParseResul
 // caps a single Worker request at 10ms of CPU time (confirmed via a real
 // production 503 + `wrangler tail`). Parsing now happens entirely here in
 // the browser (no such limit) — only small pre-parsed batches are sent to
-// the server, so each commit-chunk call stays cheap regardless of file size.
-const CHUNK_SIZE = 200;
+// the server. Also kept modest so the server's own internal D1 sub-batching
+// (worker/routes/masterlistImport.ts's D1_SUBBATCH_ROWS, working around a
+// real D1 batch()-parameter ceiling hit at this file's actual scale) stays
+// comfortably under the Free plan's 50-subrequest-per-request cap too.
+const CHUNK_SIZE = 100;
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 
 interface ImportProgress {

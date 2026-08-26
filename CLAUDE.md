@@ -2290,3 +2290,69 @@ be scripted). What's different now is *why* the next attempt should
 actually succeed — the server no longer does any CPU-heavy work at all
 for this feature, so the specific failure mode that hit twice in a row
 (Worker CPU limit) can't recur regardless of file size.
+
+## Third bug in the same feature: D1 batch() has a real parameter ceiling far below SQLite's documented 999 — fixed with internal sub-batching (2026-08-26)
+
+The user retried against real production with client-side parsing live
+and got a *third*, different failure this time: Preview now worked
+correctly (client-side parse of the real 65,631-row file completed
+instantly, showing the exact expected counts), but clicking Import hit
+`"Something went wrong."` — the generic fallback from `worker/index.ts`'s
+`app.onError()` handler. `wrangler tail` against the real retry (same
+method as the CPU-limit diagnosis) showed the real, specific error:
+`D1_ERROR: too many SQL variables at offset 367: SQLITE_ERROR`.
+
+This is a variant of a D1 quirk this project had already hit once before
+(see the `kysely-d1`/`d1.batch()` note further up this doc) — but that
+earlier instance was specifically about chunked multi-row
+`INSERT ... VALUES (...), (...)` shapes; the masterlist commit-chunk
+route was never doing that (always one `.values({...row...})` statement
+per row). The real cause here was simpler and more general: **`orders`
+has ~40 columns, and the route was batching up to 200 rows' worth of
+order+shipment inserts (~8,000+ bound parameters) into a single
+`d1.batch()` call** — D1's real per-batch parameter ceiling is
+apparently far below SQLite's textbook 999-per-statement limit (the
+failure landed around parameter #367, roughly 9 rows in) — confirming
+that limit is closer to "total across the whole batch array," not
+per-statement, and is considerably tighter than the classic SQLite
+number suggests.
+
+Fixed by sub-batching inside `/commit-chunk`
+(`worker/routes/masterlistImport.ts`): rows are grouped into small
+`D1_SUBBATCH_ROWS = 5`-row groups (each group's order+shipment inserts
+built together and passed to one `runAtomicBatch` call), looped
+sequentially instead of one `runAtomicBatch` call for the whole HTTP
+chunk. A group that fails leaves earlier groups in the same request
+already committed — safe, since a client retry of the same HTTP chunk
+re-runs the top-of-function existence check and only re-attempts rows
+that aren't there yet, unchanged from the idempotency design already in
+place. Also reduced the frontend's `CHUNK_SIZE` (`MasterlistImportPage.tsx`)
+from 200 to 100 rows per HTTP request, purely as extra margin against the
+Free plan's 50-subrequest-per-request cap now that each HTTP chunk does
+many more small D1 calls internally (100 rows ÷ 5 = 20 sub-batches + 1
+existence check = 21 D1 operations per request, comfortably under 50).
+
+**User feedback while this was still broken**: proposed replacing the
+single automatic Import button with 3 manual "load" buttons, each
+importing a third of the file, reasoning that smaller pieces might avoid
+the error. Addressed directly rather than implemented as asked — see the
+response in-conversation: the real mechanism (D1's per-*batch-call*
+parameter ceiling, not overall file/request size) is what needed fixing,
+and it's now fixed transparently inside every chunk regardless of how
+many chunks there are or who triggers them, so restructuring the UI into
+multiple manual buttons wouldn't address the actual cause and would just
+mean 3x more manual clicking for the same underlying (now-fixed) risk.
+The original single-click automatic design (with a real progress bar)
+the user already chose earlier stays as-is.
+
+**Verified against real data before redeploying** — extracted an actual
+300-row slice from the real file (150 rows with a shipment, 150 without,
+interleaved for a realistic mix — not just synthetic placeholder data)
+via a throwaway script, split into 3 HTTP chunks of 100 to match the new
+frontend chunk size, and ran the full `start` → `commit-chunk` ×3 →
+`finish` sequence against local D1: all 3 chunks succeeded
+(`created: 100` each), `finish` reported `created: 300, duplicateRows: 0`,
+and a direct D1 query confirmed exactly 300 orders and 150 shipments
+landed correctly. `npm run typecheck` and `npx vitest run` (88 tests)
+both clean. All test data deleted afterward. Deployed to production
+(Version ID `a28cae59-6e05-4eeb-88cd-7789a693f52a`).
