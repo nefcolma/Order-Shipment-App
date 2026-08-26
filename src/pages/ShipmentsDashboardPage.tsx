@@ -3,12 +3,11 @@ import { useSearchParams } from "react-router-dom";
 import { api, ApiError } from "../lib/api";
 import StatusBadge from "../components/StatusBadge";
 
-type TabKey = "for-shipping" | "shipped" | "tracking" | "removed-cancelled";
+type TabKey = "for-shipping" | "shipped" | "removed-cancelled";
 
 const TABS: { key: TabKey; label: string }[] = [
   { key: "for-shipping", label: "For Shipping" },
   { key: "shipped", label: "Shipped" },
-  { key: "tracking", label: "Tracking" },
   { key: "removed-cancelled", label: "Removed/Cancelled" },
 ];
 
@@ -160,17 +159,6 @@ interface ShippedRow extends CommonOrderFields {
   sync_flag: SyncFlag;
 }
 
-// Deliberately just 3 fields — "Tracking" is the simplified view; the full
-// detail (address, carrier, remarks, etc.) lives in the Shipped tab.
-interface TrackingRow {
-  shipmentId: string;
-  orderNumber: string;
-  category: "SMART" | "LEGACY" | null;
-  trackingReference: string | null;
-  status: string;
-  sync_flag: SyncFlag;
-}
-
 interface RemovedCancelledRow extends CommonOrderFields {
   id: string;
   contract_number: string;
@@ -191,7 +179,6 @@ export default function ShipmentsDashboardPage() {
   const [todayDateKey, setTodayDateKey] = useState<string | null>(null);
   const [forShippingTotal, setForShippingTotal] = useState<number | null>(null);
   const [shipped, setShipped] = useState<ShippedRow[] | null>(null);
-  const [tracking, setTracking] = useState<TrackingRow[] | null>(null);
   const [removedCancelled, setRemovedCancelled] = useState<RemovedCancelledRow[] | null>(null);
   const [error, setError] = useState(false);
   const [generating, setGenerating] = useState(false);
@@ -220,13 +207,6 @@ export default function ShipmentsDashboardPage() {
         matchesStatusFilter(r.normalized_status, statusFilter) &&
         matchesSearch({ orderNumber: r.contract_number, trackingNumber: r.tracking_number }, searchQuery),
     ) ?? null;
-  const filteredTracking =
-    tracking?.filter(
-      (r) =>
-        matchesGroupFilter(r.category, groupFilter) &&
-        matchesStatusFilter(r.status, statusFilter) &&
-        matchesSearch({ orderNumber: r.orderNumber, trackingNumber: r.trackingReference }, searchQuery),
-    ) ?? null;
   const filteredRemovedCancelled =
     removedCancelled?.filter(
       (r) => matchesGroupFilter(r.category, groupFilter) && matchesSearch({ orderNumber: r.contract_number }, searchQuery),
@@ -253,16 +233,14 @@ export default function ShipmentsDashboardPage() {
     Promise.all([
       api.get<ForShippingResponse>("/shipments-dashboard/for-shipping"),
       api.get<ShippedRow[]>("/shipments-dashboard/shipped"),
-      api.get<TrackingRow[]>("/shipments-dashboard/tracking"),
       api.get<RemovedCancelledRow[]>("/shipments-dashboard/removed-cancelled"),
       api.get<{ lastRunAt: string | null; lastDetail: string | null }>("/shipments-dashboard/sync-status"),
     ])
-      .then(([fs, sh, tr, rc, sync]) => {
+      .then(([fs, sh, rc, sync]) => {
         setForShipping(fs.orders);
         setTodayDateKey(fs.todayDateKey);
         setForShippingTotal(fs.total);
         setShipped(sh);
-        setTracking(tr);
         setRemovedCancelled(rc);
         setLastSyncAt(sync.lastRunAt);
         setLastSyncDetail(sync.lastDetail);
@@ -358,43 +336,13 @@ export default function ShipmentsDashboardPage() {
     }
   }
 
-  const SYNC_TABS: TabKey[] = ["for-shipping", "shipped", "tracking"];
-
-  // Pulls fresh data directly from EasyPost on demand — a manual backstop
-  // for staff who don't want to wait on the webhook or the periodic
-  // reconciliation Cron. Resyncs shipments already being tracked and
-  // actively searches for labels bought outside this app (see
-  // worker/routes/shipmentsDashboard.ts POST /sync-now). The summary
-  // reports what was CHECKED, not just what changed, so a "nothing
-  // changed" result still proves the sync actually ran.
-  async function handleSyncNow() {
-    setSyncing(true);
-    setSyncError(null);
-    setSyncNotice(null);
-    try {
-      const res = await api.post<{
-        newCount: number;
-        updatedCount: number;
-        checkedTracked: number;
-        checkedRecent: number;
-        listError?: string;
-        pageLimitReached?: boolean;
-      }>("/shipments-dashboard/sync-now", {});
-      setSyncNotice(
-        `Checked ${res.checkedTracked} tracked shipment(s) + ${res.checkedRecent} recent EasyPost label(s) — ${res.newCount} new, ${res.updatedCount} updated.` +
-          (res.pageLimitReached ? " Stopped after checking the 1,000 most recent EasyPost labels — some orders may still be further back." : ""),
-      );
-      if (res.listError) setSyncError(`Resynced known shipments, but couldn't search for new labels: ${res.listError}`);
-      load();
-    } catch (err) {
-      setSyncError(err instanceof ApiError ? err.message : "Could not sync with EasyPost.");
-    } finally {
-      setSyncing(false);
-    }
-  }
-
-  // Shipped-only counterpart: only re-checks shipments already shown
-  // there (no active search — Shipped has nothing unlinked left to find).
+  const SYNC_TABS: TabKey[] = ["shipped"];
+  // Only re-checks shipments already shown on the Shipped tab (no active
+  // search for brand-new labels among still-pre-shipment orders — that
+  // broader search used to live behind "Sync now", removed per explicit
+  // instruction; worker/routes/shipmentsDashboard.ts's own /sync-now
+  // endpoint is untouched and still callable if that capability is ever
+  // needed back).
   async function handleRefreshTracking() {
     setSyncing(true);
     setSyncError(null);
@@ -424,7 +372,7 @@ export default function ShipmentsDashboardPage() {
     <div className="stack page-fill">
       <div className="page-header">
         <div>
-          <h1>Shipments Dashboard</h1>
+          <h1>Shipments</h1>
           <p className="ui-label">
             A live view of orders across the shipping lifecycle
             {todayDateKey && ` · Date Today: ${todayDateKey}`}
@@ -441,11 +389,6 @@ export default function ShipmentsDashboardPage() {
           {activeTab === "shipped" && (
             <button type="button" className="btn" onClick={handleRefreshTracking} disabled={syncing}>
               {syncing ? "Refreshing…" : "Refresh tracking"}
-            </button>
-          )}
-          {activeTab === "tracking" && (
-            <button type="button" className="btn" onClick={handleSyncNow} disabled={syncing}>
-              {syncing ? "Syncing…" : "Sync now"}
             </button>
           )}
           {activeTab === "shipped" && (
@@ -466,7 +409,7 @@ export default function ShipmentsDashboardPage() {
         onGroupFilterChange={setGroupFilter}
         statusFilter={statusFilter}
         onStatusFilterChange={setStatusFilter}
-        showStatusFilter={activeTab === "shipped" || activeTab === "tracking"}
+        showStatusFilter={activeTab === "shipped"}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
       />
@@ -487,9 +430,6 @@ export default function ShipmentsDashboardPage() {
                 {marking ? "Shipping…" : "Ship Today's Orders"}
               </button>
             )}
-            <button type="button" className="btn" onClick={handleSyncNow} disabled={syncing}>
-              {syncing ? "Syncing…" : "Sync now"}
-            </button>
           </div>
         </div>
       )}
@@ -518,7 +458,6 @@ export default function ShipmentsDashboardPage() {
               />
             )}
             {activeTab === "shipped" && <ShippedTable rows={filteredShipped} onChanged={load} />}
-            {activeTab === "tracking" && <TrackingTable rows={filteredTracking} onChanged={load} />}
             {activeTab === "removed-cancelled" && <RemovedCancelledTable rows={filteredRemovedCancelled} />}
           </div>
           <div className="sheet-tabs">
@@ -976,34 +915,6 @@ function ShippedTable({ rows, onChanged }: { rows: ShippedRow[] | null; onChange
         </tbody>
       </table>
     </div>
-  );
-}
-
-function TrackingTable({ rows, onChanged }: { rows: TrackingRow[] | null; onChanged: () => void }) {
-  if (!rows) return <Loading />;
-  if (rows.length === 0) return <div className="empty-state">No tracked shipments yet.</div>;
-  return (
-    <table className="data-table">
-      <thead>
-        <tr>
-          <th>Order Number</th>
-          <th>Tracking Reference</th>
-          <th>Status</th>
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map((r) => (
-          <tr key={r.shipmentId}>
-            <td>
-              {r.sync_flag && <SyncFlagBadge shipmentId={r.shipmentId} flag={r.sync_flag} onDismissed={onChanged} />}
-              {r.orderNumber}
-            </td>
-            <td>{r.trackingReference ?? "—"}</td>
-            <td><StatusBadge status={r.status} /></td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
   );
 }
 

@@ -2458,3 +2458,76 @@ numbers (31,253 → 10,267) are known — this is exactly the kind of
 irreversible, real-production-data action this project's own standing
 practice treats as requiring a fresh confirmation at the moment of
 action, not just the earlier general agreement to eventually do it.
+
+**Update, same day**: explicit go-ahead received. Deleted directly in
+production D1 (bypassing the standard `DELETE /imports/:importId`
+endpoint's shipment-block guard on purpose, since it refuses the whole
+batch if any single order has a shipment): 31,253 orders, 7,663
+shipments, and all 3 abandoned `import_batches` rows (the main one plus
+two empty ones from earlier failed attempts) — confirmed a fresh
+`orders`/`shipments`/`shipping_batch_orders`/`import_issues` read
+immediately before deleting (nothing had changed since the earlier
+check), and a post-delete read confirming 0 remaining orders under any
+of the 3 batch ids and 144 real orders left untouched. Recorded a
+summary `MASTERLIST_IMPORT_BATCH_CLEANUP_DELETED` audit_log entry
+(counts + reason, not a full per-row dump — 31,253 rows of JSON would be
+~47MB, impractical for one column, and unnecessary here since the real
+source of truth is the original file, about to be re-imported anyway)
+attributed to the real admin account. Ready for the real 2026-only
+import to be tried fresh.
+
+## Sidebar rename, chart, and Tracking-tab/Sync-now removal (2026-08-26)
+
+Same day, a batch of small UI requests before the user re-tries the
+2026-only import: sidebar "Home" → "Dashboard" and "Shipments Dashboard"
+→ "Shipments" (route paths unchanged, only the visible labels/`<h1>`s/
+in-page "View in Shipments →" links), the Tracking tab removed entirely
+from Shipments (`ShipmentsDashboardPage.tsx` + its Smart Access mirror —
+`TrackingRow`/`TrackingTable` deleted, `SYNC_TABS` now just `["shipped"]`,
+`showStatusFilter` now just `activeTab === "shipped"`), and the For
+Shipping tab's "Sync now" button removed per explicit instruction. Since
+Sync now's *only* two call sites were For Shipping and the
+now-deleted Tracking tab, `handleSyncNow` itself is gone too — flagged
+directly to the user that this isn't quite a like-for-like swap (Sync
+now actively searches pre-shipment orders for newly-purchased outside
+labels; Refresh tracking only re-checks shipments already on the Shipped
+tab), but removed exactly as asked since it was a direct instruction,
+not a judgment call. The backend `POST /shipments-dashboard/sync-now`
+endpoint itself is untouched and still callable — same "remove the
+frontend surface, leave the backend endpoint" precedent already
+established for the old standalone Orders page.
+
+New shared `src/components/StatusBreakdownChart.tsx` — a plain
+CSS flexbox stacked bar + legend table (no charting library added,
+consistent with this project's zero-extra-dependency icon/badge
+precedent), colored via the *same* semantic CSS variables `StatusBadge`
+already uses per status (warning/success/accent/muted) rather than the
+unrelated palette in the reference screenshot the user shared, so it
+reads as part of this app rather than a pasted-in foreign widget. Reads
+`receivedNotShipped.byStatus` — data the `/dashboard` endpoint already
+returned, previously only shown as tiny inline badge+count pairs on the
+KPI tile; the new "Shipment status breakdown" card is additive, not a
+replacement of that tile. Added to both the staff Home/Dashboard page
+and its Smart Access mirror in the same pass, per the standing
+cross-realm parity rule.
+
+**Not done in this pass**: replacing the sidebar's "Smart Cremation" text
+with the two logo images the user attached — no file path was available
+for either (pasted/attached images in chat aren't written to disk in
+this environment, confirmed by searching common temp/paste locations
+directly rather than assuming) — asked the user for the actual file
+path(s) rather than approximating the logos as hand-drawn SVG, since
+brand-identity accuracy matters more here than for the small hand-drawn
+icon set already in `components/icons.tsx`.
+
+Verified end-to-end in the browser (not just typecheck/build) against
+local D1, both realms: confirmed the new "Shipment status breakdown"
+card renders correctly with real data on both staff Dashboard and Smart
+Access Dashboard; confirmed Shipments' tab strip is now For Shipping/
+Shipped/Removed-Cancelled (no Tracking) on both realms; confirmed no
+"Sync now" button renders anywhere (top header or the For Shipping
+selected-row action row), with or without a row selected; confirmed
+"Refresh tracking" still renders normally on Shipped, unaffected. No new
+console errors beyond the expected pre-login 401s. `npm run typecheck`,
+`npx vitest run` (88 tests), and `npm run build` all clean. Deployed to
+production (Version ID `d0c0ea93-ba03-435d-8157-1e4e2158959d`).

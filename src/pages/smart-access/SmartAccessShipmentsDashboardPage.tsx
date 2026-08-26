@@ -3,12 +3,11 @@ import { useSearchParams } from "react-router-dom";
 import { api } from "../../lib/api";
 import StatusBadge from "../../components/StatusBadge";
 
-type TabKey = "for-shipping" | "shipped" | "tracking" | "removed-cancelled";
+type TabKey = "for-shipping" | "shipped" | "removed-cancelled";
 
 const TABS: { key: TabKey; label: string }[] = [
   { key: "for-shipping", label: "For Shipping" },
   { key: "shipped", label: "Shipped" },
-  { key: "tracking", label: "Tracking" },
   { key: "removed-cancelled", label: "Removed/Cancelled" },
 ];
 
@@ -146,13 +145,6 @@ interface ShippedRow extends CommonOrderFields {
   sync_flag: "NEW" | "UPDATED" | null;
 }
 
-interface TrackingRow {
-  orderNumber: string;
-  category: "SMART" | "LEGACY" | null;
-  trackingReference: string | null;
-  status: string;
-}
-
 interface RemovedCancelledRow extends CommonOrderFields {
   id: string;
   contract_number: string;
@@ -196,7 +188,6 @@ export default function SmartAccessShipmentsDashboardPage() {
   const [todayDateKey, setTodayDateKey] = useState<string | null>(null);
   const [forShippingTotal, setForShippingTotal] = useState<number | null>(null);
   const [shipped, setShipped] = useState<ShippedRow[] | null>(null);
-  const [tracking, setTracking] = useState<TrackingRow[] | null>(null);
   const [removedCancelled, setRemovedCancelled] = useState<RemovedCancelledRow[] | null>(null);
   const [error, setError] = useState(false);
   const [groupFilter, setGroupFilter] = useState<GroupFilter>("ALL");
@@ -213,13 +204,6 @@ export default function SmartAccessShipmentsDashboardPage() {
         matchesGroupFilter(r.category, groupFilter) &&
         matchesStatusFilter(r.normalized_status, statusFilter) &&
         matchesSearch({ orderNumber: r.contract_number, trackingNumber: r.tracking_number }, searchQuery),
-    ) ?? null;
-  const filteredTracking =
-    tracking?.filter(
-      (r) =>
-        matchesGroupFilter(r.category, groupFilter) &&
-        matchesStatusFilter(r.status, statusFilter) &&
-        matchesSearch({ orderNumber: r.orderNumber, trackingNumber: r.trackingReference }, searchQuery),
     ) ?? null;
   const filteredRemovedCancelled =
     removedCancelled?.filter(
@@ -239,15 +223,13 @@ export default function SmartAccessShipmentsDashboardPage() {
     Promise.all([
       api.get<{ todayDateKey: string; total: number; orders: ForShippingRow[] }>("/smart-access/data/shipments-dashboard/for-shipping"),
       api.get<ShippedRow[]>("/smart-access/data/shipments-dashboard/shipped"),
-      api.get<TrackingRow[]>("/smart-access/data/shipments-dashboard/tracking"),
       api.get<RemovedCancelledRow[]>("/smart-access/data/shipments-dashboard/removed-cancelled"),
     ])
-      .then(([fs, sh, tr, rc]) => {
+      .then(([fs, sh, rc]) => {
         setForShipping(fs.orders);
         setTodayDateKey(fs.todayDateKey);
         setForShippingTotal(fs.total);
         setShipped(sh);
-        setTracking(tr);
         setRemovedCancelled(rc);
       })
       .catch(() => setError(true));
@@ -257,7 +239,7 @@ export default function SmartAccessShipmentsDashboardPage() {
     <div className="stack page-fill">
       <div className="page-header">
         <div>
-          <h1>Shipments Dashboard</h1>
+          <h1>Shipments</h1>
           <p className="ui-label">
             A live, read-only view of orders across the shipping lifecycle
             {todayDateKey && ` · Date Today: ${todayDateKey}`}
@@ -271,7 +253,7 @@ export default function SmartAccessShipmentsDashboardPage() {
         onGroupFilterChange={setGroupFilter}
         statusFilter={statusFilter}
         onStatusFilterChange={setStatusFilter}
-        showStatusFilter={activeTab === "shipped" || activeTab === "tracking"}
+        showStatusFilter={activeTab === "shipped"}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
       />
@@ -283,7 +265,6 @@ export default function SmartAccessShipmentsDashboardPage() {
           <div className="sheet-body">
             {activeTab === "for-shipping" && <ForShippingTable rows={filteredForShipping} />}
             {activeTab === "shipped" && <ShippedTable rows={filteredShipped} />}
-            {activeTab === "tracking" && <TrackingTable rows={filteredTracking} />}
             {activeTab === "removed-cancelled" && <RemovedCancelledTable rows={filteredRemovedCancelled} />}
           </div>
           <div className="sheet-tabs">
@@ -413,31 +394,6 @@ function ShippedTable({ rows }: { rows: ShippedRow[] | null }) {
             <td>{r.carrier ?? "—"}</td>
             <td>{r.tracking_number ?? "—"}</td>
             <td><StatusBadge status={r.normalized_status} /></td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
-  );
-}
-
-function TrackingTable({ rows }: { rows: TrackingRow[] | null }) {
-  if (!rows) return <Loading />;
-  if (rows.length === 0) return <div className="empty-state">No tracked shipments yet.</div>;
-  return (
-    <table className="data-table">
-      <thead>
-        <tr>
-          <th>Order Number</th>
-          <th>Tracking Reference</th>
-          <th>Status</th>
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map((r) => (
-          <tr key={r.orderNumber}>
-            <td>{r.orderNumber}</td>
-            <td>{r.trackingReference ?? "—"}</td>
-            <td><StatusBadge status={r.status} /></td>
           </tr>
         ))}
       </tbody>

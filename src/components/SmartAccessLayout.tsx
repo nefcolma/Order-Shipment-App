@@ -4,8 +4,8 @@ import { useSmartAccess } from "../context/SmartAccessContext";
 import { HomeIcon, ShipmentsIcon, LogoutIcon, ViewOnlyIcon } from "./icons";
 
 const NAV_ITEMS = [
-  { to: "/smart-access/home", label: "Home", icon: HomeIcon },
-  { to: "/smart-access/shipments-dashboard", label: "Shipments Dashboard", icon: ShipmentsIcon },
+  { to: "/smart-access/home", label: "Dashboard", icon: HomeIcon },
+  { to: "/smart-access/shipments-dashboard", label: "Shipments", icon: ShipmentsIcon },
 ];
 
 const COLLAPSE_STORAGE_KEY = "osa_smart_access_sidebar_collapsed";

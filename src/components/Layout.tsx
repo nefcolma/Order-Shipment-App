@@ -16,8 +16,8 @@ import {
 } from "./icons";
 
 const NAV_ITEMS = [
-  { to: "/home", label: "Home", icon: HomeIcon },
-  { to: "/shipments-dashboard", label: "Shipments Dashboard", icon: ShipmentsIcon },
+  { to: "/home", label: "Dashboard", icon: HomeIcon },
+  { to: "/shipments-dashboard", label: "Shipments", icon: ShipmentsIcon },
   { to: "/report-history", label: "Report History", icon: ReportHistoryIcon },
   { to: "/smart-charges", label: "Smart Charges", icon: SmartChargesIcon },
   { to: "/imports", label: "CET Uploads", icon: UploadIcon },

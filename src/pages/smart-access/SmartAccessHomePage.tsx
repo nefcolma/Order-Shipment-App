@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../../lib/api";
 import StatusBadge from "../../components/StatusBadge";
+import StatusBreakdownChart from "../../components/StatusBreakdownChart";
 
 interface DashboardData {
   receivedNotShipped: { total: number; oldestAgeDays: number | null; byStatus: Record<string, number> };
@@ -78,7 +79,7 @@ export default function SmartAccessHomePage() {
     <div className="stack">
       <div className="page-header">
         <div>
-          <h1>Home</h1>
+          <h1>Dashboard</h1>
           <p className="ui-label">Operational overview (read-only).</p>
         </div>
       </div>
@@ -98,7 +99,7 @@ export default function SmartAccessHomePage() {
             ))}
           </div>
           <Link to="/smart-access/shipments-dashboard?tab=for-shipping" className="micro-copy">
-            View in Shipments Dashboard →
+            View in Shipments →
           </Link>
         </div>
 
@@ -107,7 +108,7 @@ export default function SmartAccessHomePage() {
           <div style={{ fontSize: "2rem", fontWeight: 700 }}>{data.awaitingTrackingNumber}</div>
           <div className="micro-copy">Shipments marked as sent but still missing a tracking number.</div>
           <Link to="/smart-access/shipments-dashboard?tab=shipped" className="micro-copy">
-            View in Shipments Dashboard →
+            View in Shipments →
           </Link>
         </div>
 
@@ -119,6 +120,13 @@ export default function SmartAccessHomePage() {
           ) : (
             <div className="micro-copy">No shipments recorded yet.</div>
           )}
+        </div>
+
+        <div className="card">
+          <div className="ui-label">Shipment status breakdown</div>
+          <div style={{ marginTop: "0.5rem" }}>
+            <StatusBreakdownChart byStatus={data.receivedNotShipped.byStatus} />
+          </div>
         </div>
 
         <div className="card">

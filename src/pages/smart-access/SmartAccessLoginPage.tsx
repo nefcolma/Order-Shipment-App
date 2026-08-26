@@ -28,7 +28,7 @@ export default function SmartAccessLoginPage() {
     <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--color-bg)" }}>
       <div className="card" style={{ width: "24rem" }}>
         <h1 style={{ fontSize: "1.5rem", marginBottom: "0.25rem" }}>Smart Access</h1>
-        <p className="ui-label" style={{ marginBottom: "1.5rem" }}>Read-only view of Home and Shipments Dashboard.</p>
+        <p className="ui-label" style={{ marginBottom: "1.5rem" }}>Read-only view of Dashboard and Shipments.</p>
 
         {error && <div className="banner banner-error">{error}</div>}
 
