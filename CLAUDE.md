@@ -2660,3 +2660,45 @@ real-world effect once the user refreshes: "Received, not yet shipped"
 should jump from 132 to 688, and "By state" should show up to 23 states
 instead of 7 — concrete numbers to check against, not just "should look
 different."
+
+## "By state" groups non-primary states into "Others"; the two chart cards get their own wider row (2026-08-26)
+
+Same-day follow-up after the fix above: the user saw the newly-widened
+"By state" breakdown and flagged real cities from states like MI, OH, NY
+outside the business's actual 7-state sales footprint (FL, AZ, NV, OR,
+WA, TX, CA — per the real CET file naming convention). Investigated with
+real, read-only data before concluding anything — sampled several
+non-primary-state orders directly (state/city/status only, no PII beyond
+that): every one had a real, valid city matching its state (Novi/Saint
+Clair Shores MI, Alexandria VA, Horseheads NY, etc.), all `DELIVERED`,
+`state_raw` matching `state` exactly — confirming this is **not** an
+import mapping bug, just real historical orders where the physical urn
+was mailed to a family member living outside the business's primary
+sales states (small in scale: dozens total vs. thousands per primary
+state). Presented this finding to the user rather than silently
+"fixing" data that turned out to be genuine.
+
+Per the user's explicit choice (keep the real historical rows, but
+declutter the chart): `StateBreakdownChart.tsx` now has a
+`PRIMARY_STATES` constant (`CA, TX, FL, AZ, WA, NV, OR`) and collapses
+every other state into one trailing "Others" row (summed
+received/pending/shipped), always sorted last regardless of its own
+magnitude — the standard long-tail convention, and avoids the "Others"
+row landing confusingly in the middle of the real per-state ranking on
+a day it happens to be sizeable.
+
+**Layout**: per explicit request, "Shipment status breakdown" and "By
+state" moved out of the main 4-column KPI grid into their own row
+(`repeat(auto-fit, minmax(22rem, 1fr))`, 2 cards instead of 4-per-row),
+roughly doubling each chart's width so the now-denser per-state bars
+stay legible; "Top possible errors" moved into the KPI row in their old
+slot. Applied to both the staff Dashboard and the Smart Access mirror in
+the same pass, per the standing parity rule.
+
+Verified locally with a synthetic non-primary-state order (`GA`) mixed
+into real seed data: confirmed it correctly aggregated into a single
+"Others: 1" row rather than appearing as its own line, and confirmed the
+new 2-column chart row renders visibly wider than the original 4-column
+placement, in both realms. `npm run typecheck`, `npx vitest run`
+(88 tests), `npm run build` all clean. Deployed to production (Version ID
+`0f4f1805-a2b6-4e62-905e-3ebe12ed4f73`).

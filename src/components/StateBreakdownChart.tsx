@@ -12,18 +12,41 @@ const SERIES: { key: "pending" | "shipped" | "other"; label: string; color: stri
   { key: "other", label: "Other", color: "var(--color-text-muted)" },
 ];
 
+// The 7 states this business actually operates/sells in (per the real CET
+// file naming convention documented in CLAUDE.md: "SMART FILE_FL, AZ, NV,
+// OR, WA, TX, & CA"). Orders shipped to a recipient in any other state —
+// confirmed real, legitimately-delivered historical orders, not a data or
+// import bug (2026-08-26) — are combined into one "Others" row so the
+// chart stays focused on the real sales footprint instead of a long tail
+// of one-off shipping destinations.
+const PRIMARY_STATES = new Set(["CA", "TX", "FL", "AZ", "WA", "NV", "OR"]);
+const OTHERS_LABEL = "Others";
+
 interface StateCounts {
   received: number;
   pending: number;
   shipped: number;
 }
 
-/** Per-state horizontal stacked bars (Pending/Shipped/Other, out of each state's real total), each bar's length scaled relative to the state with the largest total. Shared by the staff Home page and its Smart Access mirror. */
-export default function StateBreakdownChart({ stateEntries }: { stateEntries: [string, StateCounts][] }) {
-  if (stateEntries.length === 0) {
+function groupOthers(stateEntries: [string, StateCounts][]): [string, StateCounts][] {
+  const primary = stateEntries.filter(([state]) => PRIMARY_STATES.has(state));
+  const rest = stateEntries.filter(([state]) => !PRIMARY_STATES.has(state));
+  primary.sort(([, a], [, b]) => b.received - a.received);
+  if (rest.length === 0) return primary;
+  const others = rest.reduce(
+    (acc, [, c]) => ({ received: acc.received + c.received, pending: acc.pending + c.pending, shipped: acc.shipped + c.shipped }),
+    { received: 0, pending: 0, shipped: 0 },
+  );
+  return [...primary, [OTHERS_LABEL, others]];
+}
+
+/** Per-state horizontal stacked bars (Pending/Shipped/Other, out of each state's real total), each bar's length scaled relative to the state with the largest total. Non-primary states are combined into one "Others" row. Shared by the staff Home page and its Smart Access mirror. */
+export default function StateBreakdownChart({ stateEntries: rawStateEntries }: { stateEntries: [string, StateCounts][] }) {
+  if (rawStateEntries.length === 0) {
     return <div className="micro-copy">No orders yet.</div>;
   }
 
+  const stateEntries = groupOthers(rawStateEntries);
   const maxTotal = Math.max(...stateEntries.map(([, c]) => c.received), 1);
 
   return (
@@ -47,7 +70,7 @@ export default function StateBreakdownChart({ stateEntries }: { stateEntries: [s
           };
           return (
             <div key={state} className="row" style={{ gap: "0.5rem", alignItems: "center", flexWrap: "nowrap" }}>
-              <span style={{ width: "2rem", fontSize: "0.8rem", fontWeight: 600, flexShrink: 0 }}>{state}</span>
+              <span style={{ width: "3.5rem", fontSize: "0.8rem", fontWeight: 600, flexShrink: 0 }}>{state}</span>
               <div style={{ flex: 1, display: "flex", height: "1.4rem" }}>
                 {total === 0
                   ? null

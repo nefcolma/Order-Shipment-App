@@ -126,20 +126,6 @@ export default function SmartAccessHomePage() {
         </div>
 
         <div className="card">
-          <SectionCardTitle icon={PieChartIcon}>Shipment status breakdown</SectionCardTitle>
-          <div style={{ marginTop: "0.5rem" }}>
-            <StatusBreakdownChart byStatus={data.receivedNotShipped.byStatus} />
-          </div>
-        </div>
-
-        <div className="card">
-          <SectionCardTitle icon={LocationPinIcon}>By state</SectionCardTitle>
-          <div style={{ marginTop: "0.5rem" }}>
-            <StateBreakdownChart stateEntries={stateEntries} />
-          </div>
-        </div>
-
-        <div className="card">
           <SectionCardTitle icon={AnomaliesIcon}>Top possible errors</SectionCardTitle>
           {data.topAnomalies.length === 0 ? (
             <div className="micro-copy" style={{ marginTop: "0.5rem" }}>
@@ -160,6 +146,24 @@ export default function SmartAccessHomePage() {
               ))}
             </div>
           )}
+        </div>
+      </div>
+
+      {/* Mirrors the staff Dashboard's own layout change — the two chart
+          sections get their own wider row so their numbers stay legible. */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(22rem, 1fr))", gap: "1rem" }}>
+        <div className="card">
+          <SectionCardTitle icon={PieChartIcon}>Shipment status breakdown</SectionCardTitle>
+          <div style={{ marginTop: "0.5rem" }}>
+            <StatusBreakdownChart byStatus={data.receivedNotShipped.byStatus} />
+          </div>
+        </div>
+
+        <div className="card">
+          <SectionCardTitle icon={LocationPinIcon}>By state</SectionCardTitle>
+          <div style={{ marginTop: "0.5rem" }}>
+            <StateBreakdownChart stateEntries={stateEntries} />
+          </div>
         </div>
       </div>
 

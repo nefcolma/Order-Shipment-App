@@ -131,20 +131,6 @@ export default function HomePage() {
         </div>
 
         <div className="card">
-          <SectionCardTitle icon={PieChartIcon}>Shipment status breakdown</SectionCardTitle>
-          <div style={{ marginTop: "0.5rem" }}>
-            <StatusBreakdownChart byStatus={data.receivedNotShipped.byStatus} />
-          </div>
-        </div>
-
-        <div className="card">
-          <SectionCardTitle icon={LocationPinIcon}>By state</SectionCardTitle>
-          <div style={{ marginTop: "0.5rem" }}>
-            <StateBreakdownChart stateEntries={stateEntries} />
-          </div>
-        </div>
-
-        <div className="card">
           <div className="row" style={{ justifyContent: "space-between" }}>
             <SectionCardTitle icon={AnomaliesIcon}>Top possible errors</SectionCardTitle>
             <Link to="/anomalies" className="micro-copy">
@@ -170,6 +156,26 @@ export default function HomePage() {
               ))}
             </div>
           )}
+        </div>
+      </div>
+
+      {/* The two chart sections get their own wider row (each ~half width
+          instead of ~quarter) so their numbers are easier to read — per
+          explicit user request after the By-state chart got noticeably
+          busier once historical-backfill states were included. */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(22rem, 1fr))", gap: "1rem" }}>
+        <div className="card">
+          <SectionCardTitle icon={PieChartIcon}>Shipment status breakdown</SectionCardTitle>
+          <div style={{ marginTop: "0.5rem" }}>
+            <StatusBreakdownChart byStatus={data.receivedNotShipped.byStatus} />
+          </div>
+        </div>
+
+        <div className="card">
+          <SectionCardTitle icon={LocationPinIcon}>By state</SectionCardTitle>
+          <div style={{ marginTop: "0.5rem" }}>
+            <StateBreakdownChart stateEntries={stateEntries} />
+          </div>
         </div>
       </div>
 
