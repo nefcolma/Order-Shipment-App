@@ -2398,3 +2398,63 @@ rather than either restarting blind or duplicating anything.
 real full-file import was still in progress against production when
 this was written; picking back up once it either finishes or hits
 another real failure to diagnose.
+
+## Scope narrowed to 2026-only, mid-import (2026-08-26)
+
+While the real full-file import was still running (had reached 31,253
+real orders committed, 7,663 with a real shipment attached), the user
+said the business need changed: only orders placed in 2026 are actually
+needed going forward, not the full historical file. Before touching
+anything, checked production D1 directly (read-only) since the CET
+Uploads page's "Imported" column read 0 for the in-progress batch (this
+new design only updates that column at `/finish`, never reached yet) —
+confirmed the real state was 31,253 orders / 7,663 shipments already
+committed under that batch id, not 0. Also caught and corrected a real
+misunderstanding: the user asked whether "Delete" would remove data from
+"Supabase" — this project has never used Supabase, only Cloudflare D1.
+
+**The standard `DELETE /api/v1/imports/:importId` (`worker/routes/
+imports.ts`) cannot clean this up at all**: it refuses to delete a batch
+if *any* single order in it already has a `shipments` row (409
+`ORDERS_ALREADY_SHIPPED`) — correct, deliberate protection for the
+normal CET-import case, but since 7,663 of these 31,253 orders have one,
+clicking the button would do nothing. Actually clearing this batch to
+start over requires deleting directly in D1, bypassing that guard on
+purpose — flagged clearly to the user as a real, irreversible action on
+real production data before doing it, and NOT attempted before the new
+2026-only filter was built and verified (user explicitly asked for that
+order: filter first, then delete — since deleting first would leave the
+app with neither the old backfill nor a working replacement if the
+filter build hit a snag).
+
+**2026-only filter**: added directly in `src/pages/admin/
+MasterlistImportPage.tsx` (not in the shared `worker/lib/
+masterlistImport.ts` — parsing stays a pure, unopinionated library
+function; the year scope is this specific import run's business
+decision) — after `parseMasterlistWorkbook()` returns, rows are filtered
+to `order.sale_date` starting with `"2026-"` before anything else uses
+them (preview counts, sample table, the import loop). A null/unparseable
+`sale_date` is excluded rather than guessed into either bucket (measured
+against the real file: 0 rows actually hit this case). `TARGET_YEAR` is
+a hardcoded `"2026"` constant, not "current year" — this is a one-time,
+already-scoped backfill, not a rule that should silently point at a
+different year if the tool is ever opened again later. Preview now shows
+both the filtered and true total counts side by side so the reduction is
+visible, not silent.
+
+**Measured against the real file** (never printing PII, same discipline
+as every other check against this file): of 64,960 total deduped rows,
+**10,267 have `sale_date` in 2026** — real year breakdown: 2022: 5,694 /
+2023: 16,184 / 2024: 15,405 / 2025: 17,408 / 2026: 10,267 (plus 2 stray
+rows from 2010/2021). `npm run typecheck`, `npx vitest run` (88 tests),
+`npm run build` all clean. Deployed to production (Version ID
+`a015cba0-3f8c-4b05-a6de-35ce80a1bacc`).
+
+**Not yet done**: the actual cleanup delete (31,253 orders / 7,663
+shipments from the abandoned full-file batch) and the real 2026-only
+import. Per the user's own requested order, waiting for their explicit
+go-ahead on the delete specifically, now that the real before/after
+numbers (31,253 → 10,267) are known — this is exactly the kind of
+irreversible, real-production-data action this project's own standing
+practice treats as requiring a fresh confirmation at the moment of
+action, not just the earlier general agreement to eventually do it.

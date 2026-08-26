@@ -22,6 +22,13 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
+// Scope narrowed after the real full-file backfill (2026-08-26): only orders
+// placed in this year are needed, not the file's full history. Filtered by
+// Order Date (order.sale_date) — a null/unparseable date is excluded rather
+// than guessed into either bucket. Hardcoded (not "current year") since this
+// is a one-time backfill for a specific, already-decided scope, not a rule
+// that should silently drift to a different year if ever run again later.
+const TARGET_YEAR = "2026";
 
 interface ImportProgress {
   processed: number;
@@ -63,6 +70,7 @@ export default function MasterlistImportPage() {
   const [parsing, setParsing] = useState(false);
   const [parseResult, setParseResult] = useState<MasterlistParseResult | null>(null);
   const [parseError, setParseError] = useState<string | null>(null);
+  const [fullRowCount, setFullRowCount] = useState<number | null>(null);
 
   const [importing, setImporting] = useState(false);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
@@ -91,7 +99,10 @@ export default function MasterlistImportPage() {
     totalsRef.current = { created: 0, skippedExisting: 0 };
     try {
       const buffer = await file.arrayBuffer();
-      const result = parseMasterlistWorkbook(buffer);
+      const fullResult = parseMasterlistWorkbook(buffer);
+      const yearRows = fullResult.rows.filter((r) => r.order.sale_date?.startsWith(`${TARGET_YEAR}-`));
+      const result: MasterlistParseResult = { ...fullResult, rows: yearRows };
+      setFullRowCount(fullResult.rows.length);
       setParseResult(result);
     } catch (err) {
       setParseError(err instanceof MasterlistFileError || err instanceof Error ? err.message : "Could not read this file.");
@@ -174,8 +185,8 @@ export default function MasterlistImportPage() {
           <h1>Masterlist Backfill</h1>
           <p className="ui-label">
             One-time import from the real "Smart Shipment Masterlist.xlsx" tracking workbook — adds orders missing from
-            this app without duplicating anything already here. The file is read in your browser; nothing large is
-            uploaded to the server.
+            this app without duplicating anything already here. Only orders placed in {TARGET_YEAR} are included. The
+            file is read in your browser; nothing large is uploaded to the server.
           </p>
         </div>
       </div>
@@ -205,6 +216,12 @@ export default function MasterlistImportPage() {
             <span className="ui-label">Duplicated across sheets (skipped): {parseResult.droppedCrossSheetDuplicates}</span>
             <span className="ui-label">Already in this app: checked during import</span>
           </div>
+          {fullRowCount !== null && (
+            <p className="ui-label">
+              Filtered to {TARGET_YEAR} orders only: {parseResult.rows.length} of {fullRowCount} total (all years,
+              after cross-sheet duplicates removed).
+            </p>
+          )}
           <p style={{ fontWeight: 600 }}>{parseResult.rows.length} order(s) will be checked and imported if new.</p>
 
           {parseResult.warnings.length > 0 && (
