@@ -2156,3 +2156,137 @@ itself blocks it (`InvalidStateError`), not a gap in one specific tool.
 So the actual "select the file → click Preview → click Import" sequence
 against real production has to be run by the user, the same way as their
 first attempt — the fix should just make it succeed this time.
+
+## The 503 fix above wasn't enough — real root cause is the Cloudflare Free plan's 10ms CPU limit; redesigned to parse client-side (2026-08-25)
+
+The user retried against real production with the fix above deployed and
+got the *exact same* "Request failed (503)" — proof the D1/R2 round-trip
+fixes, while real and worth keeping, weren't the actual cause. Diagnosed
+this time with real evidence instead of another guess: ran `wrangler
+tail` against production while asking the user to click Preview again,
+which captured the real error directly —
+`POST .../masterlist-import/preview - Exceeded CPU Limit` /
+`Error: Worker exceeded CPU time limit.` Confirmed against Cloudflare's
+own current docs (fetched live, not from memory) that **this Cloudflare
+account is on the Free plan**, which caps a single Worker invocation at
+**10ms of CPU time** — not the Paid plan's 30s default — and is **not
+configurable at all** on Free (confirmed by trying: `wrangler deploy`
+with `limits.cpu_ms` set in `wrangler.jsonc` was flatly rejected by
+Cloudflare's API: "CPU limits are not supported for the Free plan").
+10ms is roughly 300x smaller than the ~3 real seconds plain Node needed
+just to parse+map the real 65,631-row file — no server-side optimization
+of the parsing code could ever close that gap.
+
+Presented the two real fixes to the user via `AskUserQuestion` (upgrade
+to Workers Paid, $5/month minimum, confirmed via Cloudflare's current
+pricing docs — removes the limit entirely; or move parsing to the
+browser, which has no such limit, at no added cost) — user chose the
+free option. A follow-up round clarified the actual UX: automatic
+single-click with a live progress bar (not manual per-batch clicking,
+which the user's initial proposal was based on confusing the file's real
+~65,631-row total with the ~1,200-row "For Shipping" tab-visibility
+number mentioned as a heads-up in the prior fix).
+
+**Redesign — parsing moves entirely to the browser, the server never
+sees XLSX bytes again:**
+- `worker/lib/masterlistImport.ts`'s `parseMasterlistWorkbook()` (already
+  pure, framework-independent) is now imported *directly* by
+  `src/pages/admin/MasterlistImportPage.tsx` and runs in the browser —
+  Vite/esbuild bundles it into the SPA like any other module. "Preview"
+  no longer hits the server at all: the browser reads the file
+  (`file.arrayBuffer()`), parses+maps+cross-sheet-dedupes it locally, and
+  renders the summary from the in-memory result — instant, and immune to
+  any server-side CPU limit by construction.
+- This surfaced a real, latent type bug the worker-only typecheck had
+  apparently never caught: `worker/tsconfig.json` (used by `npm run
+  typecheck`, distinct from the frontend's own `tsconfig.json` — the
+  ad-hoc `npx tsc --noEmit` used earlier in this session only ran the
+  *frontend* config and silently never checked the worker at all) failed
+  once `masterlistImport.ts` became reachable from `src/`: `shipmentStatus.ts`
+  imported the `EasyPostTracker` type from `easypost.ts`, and TypeScript
+  whole-file-checks an imported file even for a type-only import — pulling
+  in `easypost.ts`'s Basic-Auth-header code (`Buffer.from(...)`), which
+  doesn't exist under the frontend's browser-only `lib`. Fixed by
+  extracting `EasyPostTracker`/`EasyPostTrackingDetail` into a new,
+  Buffer-free `worker/lib/easypostTypes.ts`; `easypost.ts` now re-exports
+  them for backward compatibility with its other existing importers.
+  Also found and fixed two more pre-existing, unrelated typecheck gaps
+  surfaced by finally running the *real* `npm run typecheck` (all 3
+  configs) instead of the ad-hoc single-config command: a `smart_charges`
+  PATCH route typed `is_header` as `number` instead of the schema's
+  `0 | 1`, and two test fixtures (`bulkShippingReport.test.ts`,
+  `customerOrderView.test.ts`) were missing the `invoice_sent`/
+  `sync_flag` columns added by later migrations. All three are real,
+  narrow, one-line fixes — unrelated to this feature but blocking a
+  clean project-wide typecheck, fixed in passing rather than left broken.
+  Also fixed a genuine pre-existing bug in `MappedRow`'s own type: its
+  `order` field's `Omit<NewOrder, ...>` was missing `contract_number`/
+  `source_row_number`/`raw_source_row` from the omit list (those three
+  are supplied as sibling `MappedRow` fields, not inside `order`) — never
+  caught before because, again, the worker typecheck config had
+  apparently never been run clean against this file.
+- **Server-side is now dramatically simpler and never touches XLSX at
+  all**: `POST /masterlist-import/start` takes a few bytes of JSON
+  (filename, a client-computed SHA-256 via `crypto.subtle.digest` —
+  available in browsers too, `totalRows`) and creates the
+  `import_batches` row — no file upload, `storage_location` is a fixed
+  placeholder string since the original file is never sent to the server
+  at all (a deliberate, deliberate trade-off for CPU safety; the CET
+  importer's original-file-retention behavior doesn't apply here).
+  `POST /:batchId/commit-chunk` takes up to 200 already-parsed `MappedRow`
+  objects directly in the request body, checks *only that chunk's own*
+  contract numbers for existence (cheap regardless of total file size,
+  unlike the earlier fix's whole-file check), and inserts the new ones —
+  fully stateless and idempotent, so a client-side retry of the same
+  chunk after any failure just finds its rows already exist and skips
+  them harmlessly. `POST /:batchId/finish` derives the final created/
+  duplicate counts from a live `COUNT(*)` against `orders` (authoritative,
+  never trusts the client's own running total) and marks the batch
+  complete. All R2 plan-chunk storage from the previous fix is gone
+  entirely — nothing to store, since the client holds the parsed array in
+  memory for the life of the import.
+- Chunk size dropped to **200** rows (was 500) — deliberately
+  conservative given how much tighter the real 10ms limit turned out to
+  be than assumed; the client-side loop just makes more, smaller,
+  network-latency-bound requests instead, which costs a few extra
+  minutes of wall clock, not correctness.
+- Frontend: `runImport()` loops `commit-chunk` sequentially from an
+  in-memory index (`useRef`, so it survives re-renders without
+  retriggering effects), accumulating `created`/`skippedExisting` for a
+  live progress bar (`processed/total`, a percentage, and both running
+  counts) — the loading-with-progress UX the user explicitly asked for.
+  A failed chunk shows an error and lets the user click again to resume
+  from the same index (not a full restart) — safe either way because of
+  the per-chunk idempotency above.
+
+**Verified thoroughly, including the one thing the previous fix never
+actually proved — real behavior in a real browser, not just Node**:
+- `npm run typecheck` (all 3 configs), `npx vitest run` (88 tests), and
+  `npm run build` all clean.
+- Server endpoints via curl with synthetic `MappedRow` JSON: `/start` →
+  `/commit-chunk` (2 new rows created) → **retried the identical
+  chunk** (`created: 0, skippedExisting: 2` — proves idempotent resume) →
+  `/finish` (`created: 2, duplicateRows: 0` — matches).
+- **Real in-browser end-to-end test** — the file-input automation
+  limitation documented above (no tool can set `<input type="file">`)
+  was worked around for testing purposes with a different, allowed
+  technique: constructing a `File` via `fetch()` + `DataTransfer` and
+  dispatching a real `change` event, which Chromium *does* permit (unlike
+  directly assigning `.value`). Logged into a real local admin session in
+  the actual Browser pane, injected a tiny synthetic 2-row `.xlsx` this
+  way, clicked the real "Preview" button — client-side parsing correctly
+  produced both rows with the right sheet/category/status/tracking-
+  presence, entirely without a server round trip — then clicked the real
+  "Import" button and got "Done — 2 order(s) imported, 0 already existed
+  and were skipped," confirmed directly in local D1. This is the first
+  time this feature has been proven to actually work as a user would
+  experience it, not just against curl or Node. All test data (orders,
+  batch, temp admin account) deleted afterward.
+- Deployed to production (Version ID `8bcacf8d-2c6b-49e3-8e3c-1a2cffc1532e`).
+
+**Still true, unchanged from the note above**: I can't perform the real
+production upload myself (no real admin credentials; file inputs can't
+be scripted). What's different now is *why* the next attempt should
+actually succeed — the server no longer does any CPU-heavy work at all
+for this feature, so the specific failure mode that hit twice in a row
+(Worker CPU limit) can't recur regardless of file size.

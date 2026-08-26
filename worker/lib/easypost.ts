@@ -1,3 +1,9 @@
+// Re-exported for backward compatibility — the actual definitions live in
+// easypostTypes.ts so they can be imported without this file's Buffer-using
+// runtime code (see that file's header comment).
+import type { EasyPostTrackingDetail, EasyPostTracker } from "./easypostTypes";
+export type { EasyPostTrackingDetail, EasyPostTracker };
+
 const BASE_URL = "https://api.easypost.com/v2";
 
 export class EasyPostError extends Error {
@@ -8,34 +14,6 @@ export class EasyPostError extends Error {
     this.status = status;
     this.body = body;
   }
-}
-
-export interface EasyPostTrackingDetail {
-  object: string;
-  message: string | null;
-  status: string | null;
-  status_detail: string | null;
-  datetime: string | null;
-  tracking_location?: { city: string | null; state: string | null; country: string | null; zip: string | null };
-}
-
-export interface EasyPostTracker {
-  id: string;
-  object: "Tracker";
-  mode: "test" | "production";
-  tracking_code: string;
-  status: string;
-  status_detail: string | null;
-  created_at: string;
-  updated_at: string;
-  signed_by: string | null;
-  weight: number | null;
-  est_delivery_date: string | null;
-  shipment_id: string | null;
-  carrier: string | null;
-  public_url: string | null;
-  tracking_details: EasyPostTrackingDetail[];
-  carrier_detail: Record<string, unknown> | null;
 }
 
 function authHeader(apiKey: string): string {

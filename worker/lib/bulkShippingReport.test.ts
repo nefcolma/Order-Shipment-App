@@ -52,6 +52,7 @@ function makeOrder(overrides: Partial<Order> = {}): Order {
     source_import_batch_id: "batch_1",
     source_row_number: 1,
     raw_source_row: "{}",
+    invoice_sent: null,
     category: "LEGACY",
     active_shipping_batch_id: "sb_1",
     created_at: "2026-08-19T00:00:00.000Z",

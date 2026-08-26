@@ -1,90 +1,141 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { api, ApiError } from "../../lib/api";
+import { parseMasterlistWorkbook, MasterlistFileError, type MasterlistParseResult } from "../../../worker/lib/masterlistImport";
 
-interface PreviewSampleRow {
-  sourceSheet: string;
-  contractNumber: string;
-  billToName: string | null;
-  shipToName: string;
-  category: string;
-  orderStatus: string;
-  hasTrackingNumber: boolean;
+// Kept small on purpose: this account is on Cloudflare's Free plan, which
+// caps a single Worker request at 10ms of CPU time (confirmed via a real
+// production 503 + `wrangler tail`). Parsing now happens entirely here in
+// the browser (no such limit) — only small pre-parsed batches are sent to
+// the server, so each commit-chunk call stays cheap regardless of file size.
+const CHUNK_SIZE = 200;
+const MAX_FILE_BYTES = 25 * 1024 * 1024;
+
+interface ImportProgress {
+  processed: number;
+  total: number;
+  created: number;
+  skippedExisting: number;
 }
 
-interface PreviewResult {
-  importBatchId: string;
-  sheetCounts: { For_Shipping: number; Shipped: number; RemovedCancelled: number };
-  droppedCrossSheetDuplicates: number;
-  existingDuplicateCount: number;
-  newRowCount: number;
-  warnings: string[];
-  sample: PreviewSampleRow[];
+interface FinishResult {
+  created: number;
+  duplicateRows: number;
+  totalRows: number;
+}
+
+async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", buffer);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
 }
 
 /**
  * One-time backfill from the user's real internal tracking workbook
  * ("Smart Shipment Masterlist.xlsx") — a separate tool from CET Uploads,
  * since the source shape is completely different (see
- * worker/lib/masterlistImport.ts and CLAUDE.md). Preview always runs
- * first and never writes anything; committing happens in chunks with a
- * visible progress count, since a real file backs ~66,000 rows and can't
- * be committed in a single request.
+ * worker/lib/masterlistImport.ts and CLAUDE.md).
+ *
+ * Parsing happens right here in the browser (see CHUNK_SIZE's comment) —
+ * "Preview" reads and maps the whole file locally, instantly, with no
+ * server round trip at all. "Import" then streams the already-parsed rows
+ * to the server in small chunks; each chunk checks its own contract
+ * numbers against what already exists and skips duplicates, so a retry
+ * after a dropped connection is always safe. Progress (and the running
+ * created/skipped counts) update live as chunks land, and a failure keeps
+ * whatever succeeded so far and resumes from there rather than restarting.
  */
 export default function MasterlistImportPage() {
   const [file, setFile] = useState<File | null>(null);
-  const [previewing, setPreviewing] = useState(false);
-  const [preview, setPreview] = useState<PreviewResult | null>(null);
-  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [parsing, setParsing] = useState(false);
+  const [parseResult, setParseResult] = useState<MasterlistParseResult | null>(null);
+  const [parseError, setParseError] = useState<string | null>(null);
 
-  const [committing, setCommitting] = useState(false);
-  const [progress, setProgress] = useState<{ committed: number; total: number } | null>(null);
-  const [commitError, setCommitError] = useState<string | null>(null);
-  const [done, setDone] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [progress, setProgress] = useState<ImportProgress | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [finished, setFinished] = useState<FinishResult | null>(null);
+
+  const batchIdRef = useRef<string | null>(null);
+  const nextIndexRef = useRef(0);
+  const totalsRef = useRef({ created: 0, skippedExisting: 0 });
 
   async function handlePreview(e: FormEvent) {
     e.preventDefault();
     if (!file) return;
-    setPreviewing(true);
-    setPreviewError(null);
-    setPreview(null);
-    setDone(false);
+    if (file.size > MAX_FILE_BYTES) {
+      setParseError("File exceeds the maximum allowed size.");
+      return;
+    }
+    setParsing(true);
+    setParseError(null);
+    setParseResult(null);
+    setFinished(null);
+    setImportError(null);
     setProgress(null);
-    setCommitError(null);
+    batchIdRef.current = null;
+    nextIndexRef.current = 0;
+    totalsRef.current = { created: 0, skippedExisting: 0 };
     try {
-      const form = new FormData();
-      form.append("file", file);
-      const res = await api.postForm<PreviewResult>("/masterlist-import/preview", form);
-      setPreview(res);
+      const buffer = await file.arrayBuffer();
+      const result = parseMasterlistWorkbook(buffer);
+      setParseResult(result);
     } catch (err) {
-      setPreviewError(err instanceof ApiError ? err.message : "Could not read this file.");
+      setParseError(err instanceof MasterlistFileError || err instanceof Error ? err.message : "Could not read this file.");
     } finally {
-      setPreviewing(false);
+      setParsing(false);
     }
   }
 
-  async function handleCommit() {
-    if (!preview) return;
-    setCommitting(true);
-    setCommitError(null);
+  async function runImport() {
+    if (!parseResult || !file) return;
+    setImporting(true);
+    setImportError(null);
     try {
-      let isDone = false;
-      while (!isDone) {
-        const res = await api.post<{ committed: number; total: number; done: boolean }>(
-          `/masterlist-import/${preview.importBatchId}/commit-chunk`,
-          {},
-        );
-        setProgress({ committed: res.committed, total: res.total });
-        isDone = res.done;
+      if (!batchIdRef.current) {
+        const buffer = await file.arrayBuffer();
+        const fileHash = await sha256Hex(buffer);
+        const { importBatchId } = await api.post<{ importBatchId: string }>("/masterlist-import/start", {
+          filename: file.name,
+          fileHash,
+          totalRows: parseResult.rows.length,
+        });
+        batchIdRef.current = importBatchId;
       }
-      setDone(true);
+
+      const rows = parseResult.rows;
+      while (nextIndexRef.current < rows.length) {
+        const start = nextIndexRef.current;
+        const slice = rows.slice(start, start + CHUNK_SIZE);
+        const res = await api.post<{ created: number; skippedExisting: number }>(
+          `/masterlist-import/${batchIdRef.current}/commit-chunk`,
+          { rows: slice },
+        );
+        totalsRef.current = {
+          created: totalsRef.current.created + res.created,
+          skippedExisting: totalsRef.current.skippedExisting + res.skippedExisting,
+        };
+        nextIndexRef.current = start + slice.length;
+        setProgress({
+          processed: nextIndexRef.current,
+          total: rows.length,
+          created: totalsRef.current.created,
+          skippedExisting: totalsRef.current.skippedExisting,
+        });
+      }
+
+      const finishRes = await api.post<FinishResult>(`/masterlist-import/${batchIdRef.current}/finish`, {});
+      setFinished(finishRes);
     } catch (err) {
-      setCommitError(
+      setImportError(
         err instanceof ApiError ? err.message : "This chunk failed — it's safe to click Import again, it resumes from where it left off.",
       );
     } finally {
-      setCommitting(false);
+      setImporting(false);
     }
   }
+
+  const pct = progress && progress.total > 0 ? Math.round((progress.processed / progress.total) * 100) : 0;
 
   return (
     <div className="stack">
@@ -93,7 +144,8 @@ export default function MasterlistImportPage() {
           <h1>Masterlist Backfill</h1>
           <p className="ui-label">
             One-time import from the real "Smart Shipment Masterlist.xlsx" tracking workbook — adds orders missing from
-            this app without duplicating anything already here.
+            this app without duplicating anything already here. The file is read in your browser; nothing large is
+            uploaded to the server.
           </p>
         </div>
       </div>
@@ -104,34 +156,34 @@ export default function MasterlistImportPage() {
             <label htmlFor="masterlist-file">Masterlist file (.xlsx)</label>
             <input id="masterlist-file" type="file" accept=".xlsx" required onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
           </div>
-          <button type="submit" className="btn btn-primary" disabled={!file || previewing} style={{ alignSelf: "flex-end" }}>
-            {previewing ? "Reading file…" : "Preview"}
+          <button type="submit" className="btn btn-primary" disabled={!file || parsing} style={{ alignSelf: "flex-end" }}>
+            {parsing ? "Reading file…" : "Preview"}
           </button>
         </form>
-        {previewError && <div className="banner banner-error">{previewError}</div>}
+        {parseError && <div className="banner banner-error">{parseError}</div>}
       </div>
 
-      {preview && (
+      {parseResult && (
         <div className="card stack">
           <h3>Preview</h3>
           <div className="row">
-            <span className="ui-label">For Shipping: {preview.sheetCounts.For_Shipping}</span>
-            <span className="ui-label">Shipped: {preview.sheetCounts.Shipped}</span>
-            <span className="ui-label">Removed/Cancelled: {preview.sheetCounts.RemovedCancelled}</span>
+            <span className="ui-label">For Shipping: {parseResult.sheetCounts.For_Shipping}</span>
+            <span className="ui-label">Shipped: {parseResult.sheetCounts.Shipped}</span>
+            <span className="ui-label">Removed/Cancelled: {parseResult.sheetCounts.RemovedCancelled}</span>
           </div>
           <div className="row">
-            <span className="ui-label">Already in this app (skipped): {preview.existingDuplicateCount}</span>
-            <span className="ui-label">Duplicated across sheets (skipped): {preview.droppedCrossSheetDuplicates}</span>
+            <span className="ui-label">Duplicated across sheets (skipped): {parseResult.droppedCrossSheetDuplicates}</span>
+            <span className="ui-label">Already in this app: checked during import</span>
           </div>
-          <p style={{ fontWeight: 600 }}>{preview.newRowCount} new order(s) will be created.</p>
+          <p style={{ fontWeight: 600 }}>{parseResult.rows.length} order(s) will be checked and imported if new.</p>
 
-          {preview.warnings.length > 0 && (
+          {parseResult.warnings.length > 0 && (
             <div className="banner banner-warning" style={{ whiteSpace: "normal" }}>
-              {preview.warnings.length} warning(s) — e.g.: {preview.warnings.slice(0, 5).join(" · ")}
+              {parseResult.warnings.length} warning(s) — e.g.: {parseResult.warnings.slice(0, 5).join(" · ")}
             </div>
           )}
 
-          {preview.sample.length > 0 && (
+          {parseResult.rows.length > 0 && (
             <div className="table-scroll">
               <table className="data-table">
                 <thead>
@@ -146,15 +198,15 @@ export default function MasterlistImportPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {preview.sample.map((r) => (
+                  {parseResult.rows.slice(0, 10).map((r) => (
                     <tr key={r.contractNumber}>
                       <td>{r.sourceSheet}</td>
                       <td>{r.contractNumber}</td>
-                      <td>{r.billToName ?? "—"}</td>
-                      <td>{r.shipToName}</td>
-                      <td>{r.category}</td>
-                      <td>{r.orderStatus}</td>
-                      <td>{r.hasTrackingNumber ? "Yes" : "—"}</td>
+                      <td>{r.order.purchaser_name ?? "—"}</td>
+                      <td>{r.order.shipping_recipient_name}</td>
+                      <td>{r.order.category}</td>
+                      <td>{r.order.order_status}</td>
+                      <td>{r.shipment ? "Yes" : "—"}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -162,26 +214,41 @@ export default function MasterlistImportPage() {
             </div>
           )}
 
-          {preview.newRowCount === 0 ? (
-            <p className="ui-label">Nothing new to import from this file.</p>
-          ) : done ? (
-            <div className="banner banner-success">Done — {progress?.committed ?? preview.newRowCount} order(s) imported.</div>
+          {parseResult.rows.length === 0 ? (
+            <p className="ui-label">Nothing to import from this file.</p>
+          ) : finished ? (
+            <div className="banner banner-success">
+              Done — {finished.created} order(s) imported, {finished.duplicateRows} already existed and were skipped.
+            </div>
           ) : (
             <div className="stack">
               {progress && (
-                <p className="ui-label">
-                  Importing… {progress.committed} of {progress.total}
-                </p>
+                <div className="stack" style={{ gap: "0.35rem" }}>
+                  <p className="ui-label">
+                    Importing… {progress.processed} of {progress.total} ({pct}%) — {progress.created} created,{" "}
+                    {progress.skippedExisting} already existed
+                  </p>
+                  <div style={{ background: "var(--color-border)", borderRadius: "999px", height: "0.5rem", overflow: "hidden" }}>
+                    <div
+                      style={{
+                        width: `${pct}%`,
+                        height: "100%",
+                        background: "var(--color-accent)",
+                        transition: "width 0.2s ease",
+                      }}
+                    />
+                  </div>
+                </div>
               )}
-              {commitError && <div className="banner banner-error">{commitError}</div>}
+              {importError && <div className="banner banner-error">{importError}</div>}
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={handleCommit}
-                disabled={committing}
+                onClick={runImport}
+                disabled={importing}
                 style={{ alignSelf: "flex-start" }}
               >
-                {committing ? "Importing…" : `Import ${preview.newRowCount} order(s)`}
+                {importing ? "Importing…" : progress ? "Reintentar / continuar" : `Import ${parseResult.rows.length} order(s)`}
               </button>
             </div>
           )}

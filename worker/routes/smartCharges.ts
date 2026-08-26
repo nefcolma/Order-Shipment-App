@@ -65,7 +65,7 @@ smartChargesRoutes.patch("/:id", async (c) => {
   if (!existing) return c.json({ error: "NOT_FOUND" }, 404);
 
   const body = await c.req.json().catch(() => null);
-  const patch: { label?: string; amount?: number | null; is_header?: number } = {};
+  const patch: { label?: string; amount?: number | null; is_header?: 0 | 1 } = {};
   if (typeof body?.label === "string" && body.label.trim()) patch.label = body.label.trim();
   if (body?.amount === null || typeof body?.amount === "number") patch.amount = body.amount;
   if (typeof body?.is_header === "boolean") patch.is_header = body.is_header ? 1 : 0;

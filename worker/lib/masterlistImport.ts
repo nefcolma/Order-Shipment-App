@@ -44,7 +44,7 @@ export interface MappedRow {
   sourceSheet: SourceSheet;
   sourceRowNumber: number;
   contractNumber: string;
-  order: Omit<NewOrder, "id" | "source_import_batch_id" | "created_at" | "updated_at">;
+  order: Omit<NewOrder, "id" | "source_import_batch_id" | "created_at" | "updated_at" | "contract_number" | "source_row_number" | "raw_source_row">;
   shipment: MappedShipment | null;
   rawSourceRow: Record<string, string>;
 }

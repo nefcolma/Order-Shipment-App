@@ -1,5 +1,9 @@
 import type { NormalizedShipmentStatus } from "../db/types";
-import type { EasyPostTracker } from "./easypost";
+// Imported from easypostTypes.ts directly (not ./easypost) so this file
+// stays free of easypost.ts's Buffer-using runtime code — masterlistImport.ts
+// (which this file feeds normalizeEasyPostStatus to) is also loaded
+// client-side in the browser, which has no Buffer global.
+import type { EasyPostTracker } from "./easypostTypes";
 
 /**
  * EasyPost Tracker.status values (per docs.easypost.com/docs/trackers):
