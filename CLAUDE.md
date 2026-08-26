@@ -2598,3 +2598,65 @@ tile and section card shows its new icon. No new console errors beyond
 the expected pre-login 401s. `npm run typecheck`, `npx vitest run`
 (88 tests), and `npm run build` all clean. Deployed to production
 (Version ID `8a07d291-aaf4-4745-94ea-d8971a093bdd`).
+
+## Real 2026 backfill completed; found and fixed a real Dashboard undercount, plus a chart math bug from earlier today (2026-08-26)
+
+The real production Masterlist Backfill finally ran to completion with
+the 2026-only filter: "Done — 10171 order(s) imported, 96 already
+existed and were skipped" — the whole chain of fixes above (client-side
+parsing, D1 sub-batching, smaller chunks, auto-retry) held up for the
+real ~10,267-row run. The user then asked, reasonably, whether the
+Dashboard's unchanged-looking numbers meant they were hardcoded — a fair
+question given a 10,171-row import had just landed. Verified with
+read-only queries against real production D1 rather than guessing:
+
+- **Not hardcoded — a real, stale filter.** `worker/routes/dashboard.ts`'s
+  `buildDashboardPayload` (Areas 1 and 3) filtered `import_mode =
+  'OPERATIONAL'` — written before the Masterlist Backfill importer
+  existed, so every one of the 10,171 newly-imported `HISTORICAL_BACKFILL`
+  orders was silently excluded from the Home/Dashboard summary. Real
+  impact, measured directly: **556 real orders** (553 `READY_TO_SHIP` +
+  3 `ON_HOLD`) invisible from "Received, not yet shipped" (132 shown,
+  688 real), and the "By state" breakdown showing only the 7 states with
+  `OPERATIONAL` orders while the backfill alone spans **23 more**. The
+  actual operational workflow was never broken by this — confirmed
+  `worker/routes/shipmentsDashboard.ts` has no such filter at all, so
+  these 556 orders were already visible and shippable from Shipments →
+  For Shipping the whole time; the gap was specifically the summary
+  dashboard undercounting.
+- **Fix**: widened Areas 1 and 3's filter to
+  `import_mode IN ('OPERATIONAL', 'HISTORICAL_BACKFILL')`. Deliberately
+  left Area 2 ("Shipped year-to-date") and the "Last CET upload"
+  freshness check OPERATIONAL-only — the former tracks the live
+  day-to-day shipping process (and is moot regardless right now, since
+  the Masterlist import never populates `shipments.shipped_at`), the
+  latter specifically means "last daily CET file," a different concept
+  from a one-time historical backfill.
+- **Also fixed a real bug in the "By state" chart I'd built earlier the
+  same day**: `stateBreakdown[state].received` (`worker/routes/
+  dashboard.ts`) is the state's true grand total, incremented for every
+  order regardless of status — `pending`/`shipped` are *subsets* of it,
+  not separate additive categories. `StateBreakdownChart.tsx` summed all
+  three as "total," double-counting every pending/shipped order (only
+  invisible earlier because the local test data happened to have
+  pending == received). Fixed to use `received` directly as the total,
+  with `pending`/`shipped` as sub-segments and a new "Other" segment
+  (`received − pending − shipped`, clamped ≥0) for orders in neither
+  bucket (`HISTORICAL_UNRECONCILED`, `CANCELED` — the dominant status in
+  backfilled data) — legend relabeled from "Received/Pending/Shipped" to
+  "Pending/Shipped/Other" to match what the bar actually shows.
+
+**Verified locally with synthetic data matching the exact real scenario**
+(mixed `OPERATIONAL`/`HISTORICAL_BACKFILL`, including a
+`HISTORICAL_UNRECONCILED` row) rather than just re-reading the code: a
+test state showed `received:4, pending:2, shipped:1` via direct API
+response (2 `READY_TO_SHIP` — one from each import mode, correctly
+combined — 1 `DELIVERED`, 1 `HISTORICAL_UNRECONCILED`), and the browser
+rendered exactly "2 (Pending) · 1 (Shipped) · 1 (Other) = 4" — matching
+by hand-calculation, not just "looks reasonable." `npm run typecheck`,
+`npx vitest run` (88 tests), `npm run build` all clean. Deployed to
+production (Version ID `00f6f98f-4446-4ed7-92e2-07a1bf61b6d9`). Expected
+real-world effect once the user refreshes: "Received, not yet shipped"
+should jump from 132 to 688, and "By state" should show up to 23 states
+instead of 7 — concrete numbers to check against, not just "should look
+different."

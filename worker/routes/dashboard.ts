@@ -19,11 +19,16 @@ export async function buildDashboardPayload(db: Kysely<Database>) {
   const todayKey = currentCentralDateKey();
   const yearStart = `${todayKey.slice(0, 4)}-01-01T00:00:00.000Z`;
 
-  // Area 1: orders received but not shipped (spec §10.1)
+  // Area 1: orders received but not shipped (spec §10.1). Includes
+  // HISTORICAL_BACKFILL orders (the Masterlist Backfill importer) as well
+  // as OPERATIONAL ones — these are real, currently-actionable orders
+  // (mostly READY_TO_SHIP) regardless of which import path brought them
+  // in, and excluding them here made this card silently undercount by
+  // hundreds of real orders once the backfill landed (caught 2026-08-26).
   const notShippedRows = await db
     .selectFrom("orders")
     .select(["order_status", "created_at"])
-    .where("import_mode", "=", "OPERATIONAL")
+    .where("import_mode", "in", ["OPERATIONAL", "HISTORICAL_BACKFILL"])
     .where("order_status", "in", [...PENDING_STATUSES])
     .execute();
 
@@ -35,7 +40,12 @@ export async function buildDashboardPayload(db: Kysely<Database>) {
     if (oldestAgeDays === null || ageDays > oldestAgeDays) oldestAgeDays = ageDays;
   }
 
-  // Area 2: orders shipped year to date (spec §10.2)
+  // Area 2: orders shipped year to date (spec §10.2). Left OPERATIONAL-only
+  // deliberately (unlike Areas 1 and 3 below) — this tracks the live
+  // day-to-day shipping process, and in practice the Masterlist Backfill's
+  // shipment rows don't populate shipped_at at all (only label_created_at/
+  // tracking_number/normalized_status), so widening this filter wouldn't
+  // change anything today regardless.
   const shippedYtdRows = await db
     .selectFrom("shipments")
     .innerJoin("orders", "orders.id", "shipments.order_id")
@@ -51,11 +61,14 @@ export async function buildDashboardPayload(db: Kysely<Database>) {
     monthlyTrend[month] = (monthlyTrend[month] ?? 0) + 1;
   }
 
-  // Area 3: state breakdown (spec §10.3)
+  // Area 3: state breakdown (spec §10.3). Same reasoning as Area 1 above —
+  // includes HISTORICAL_BACKFILL orders too, since excluding them left 23
+  // of the 30 real states in production entirely missing from this
+  // breakdown (only the 7 states with OPERATIONAL orders showed up).
   const stateRows = await db
     .selectFrom("orders")
     .select(["state", "order_status"])
-    .where("import_mode", "=", "OPERATIONAL")
+    .where("import_mode", "in", ["OPERATIONAL", "HISTORICAL_BACKFILL"])
     .execute();
 
   const byState: Record<string, { received: number; pending: number; shipped: number }> = {};
