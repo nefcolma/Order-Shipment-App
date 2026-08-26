@@ -6,11 +6,21 @@ import { parseMasterlistWorkbook, MasterlistFileError, type MasterlistParseResul
 // caps a single Worker request at 10ms of CPU time (confirmed via a real
 // production 503 + `wrangler tail`). Parsing now happens entirely here in
 // the browser (no such limit) — only small pre-parsed batches are sent to
-// the server. Also kept modest so the server's own internal D1 sub-batching
-// (worker/routes/masterlistImport.ts's D1_SUBBATCH_ROWS, working around a
-// real D1 batch()-parameter ceiling hit at this file's actual scale) stays
-// comfortably under the Free plan's 50-subrequest-per-request cap too.
-const CHUNK_SIZE = 100;
+// the server. A chunk's real cost varies with how many of its rows have a
+// shipment (each one is an extra query to build/compile), so even at a
+// fixed row count some chunks land close to the ceiling — confirmed live:
+// a 100-row chunk size hit "Worker exceeded CPU time limit" twice during a
+// real ~65k-row run, on different chunks each time (not deterministic).
+// 25 gives real margin; combined with the auto-retry below, an occasional
+// still-too-hot chunk (e.g. a cold isolate) self-heals without the user
+// needing to click anything.
+const CHUNK_SIZE = 25;
+const CHUNK_RETRY_ATTEMPTS = 3;
+const CHUNK_RETRY_DELAY_MS = 1500;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 
 interface ImportProgress {
@@ -110,10 +120,27 @@ export default function MasterlistImportPage() {
       while (nextIndexRef.current < rows.length) {
         const start = nextIndexRef.current;
         const slice = rows.slice(start, start + CHUNK_SIZE);
-        const res = await api.post<{ created: number; skippedExisting: number }>(
-          `/masterlist-import/${batchIdRef.current}/commit-chunk`,
-          { rows: slice },
-        );
+
+        let res: { created: number; skippedExisting: number } | null = null;
+        let lastErr: unknown = null;
+        for (let attempt = 1; attempt <= CHUNK_RETRY_ATTEMPTS; attempt++) {
+          try {
+            res = await api.post<{ created: number; skippedExisting: number }>(
+              `/masterlist-import/${batchIdRef.current}/commit-chunk`,
+              { rows: slice },
+            );
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (attempt < CHUNK_RETRY_ATTEMPTS) {
+              setImportError(`Chunk hiccup (attempt ${attempt}/${CHUNK_RETRY_ATTEMPTS}) — retrying automatically…`);
+              await sleep(CHUNK_RETRY_DELAY_MS);
+            }
+          }
+        }
+        if (!res) throw lastErr;
+        setImportError(null);
+
         totalsRef.current = {
           created: totalsRef.current.created + res.created,
           skippedExisting: totalsRef.current.skippedExisting + res.skippedExisting,

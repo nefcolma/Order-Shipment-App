@@ -2356,3 +2356,45 @@ and a direct D1 query confirmed exactly 300 orders and 150 shipments
 landed correctly. `npm run typecheck` and `npx vitest run` (88 tests)
 both clean. All test data deleted afterward. Deployed to production
 (Version ID `a28cae59-6e05-4eeb-88cd-7789a693f52a`).
+
+## Fourth issue, same feature: commit-chunk itself occasionally still hits the 10ms CPU ceiling — smaller chunks + client-side auto-retry (2026-08-26)
+
+The real ~65,631-row import ran live against production with the fix
+above and actually worked for a good stretch — got to row 8,200 (13%,
+8,133 created) before hitting `Request failed (503)`. Watched a resumed
+retry live via `wrangler tail` (per-thread monitor, not just a one-off
+check this time) and caught it again: `Worker exceeded CPU time limit`,
+this time on `/commit-chunk` itself, not `/preview`. Not deterministic —
+succeeded ~82 times in a row before failing, then failed again after
+only a partial run on retry. Best explanation: a chunk's real cost
+depends on how many of its rows have a `shipment` (each is an extra
+query to build/compile), so some 100-row windows land closer to the
+ceiling than others purely by chance, and a cold isolate likely adds
+further variance outside this app's control.
+
+Two changes, both in `src/pages/admin/MasterlistImportPage.tsx`:
+- `CHUNK_SIZE` dropped from 100 to **25** — real margin under whatever
+  the actual variable ceiling is, at the cost of ~4x more HTTP requests
+  for the same file (acceptable for a one-time background import with a
+  progress bar).
+- **Client-side auto-retry**: each `commit-chunk` call gets up to 3
+  attempts with a 1.5s delay between them before surfacing an error to
+  the user at all — since the failure mode is transient/isolate-specific
+  rather than deterministic per-chunk, most occurrences should now
+  self-heal without the user needing to click "Reintentar / continuar"
+  at all. That manual button remains as the last resort if all 3
+  automatic attempts fail.
+
+Confirmed the resumable design held up under real, live, partial-failure
+conditions exactly as intended: the user's already-committed ~8,133 real
+orders were never at risk and were correctly left alone (the per-chunk
+existence check skips anything already there) — clicking "Reintentar /
+continuar" (and, after this fix, a full page refresh + re-clicking
+Import from scratch, since the client-held progress index doesn't
+survive a reload) both correctly resume/re-verify from real D1 state
+rather than either restarting blind or duplicating anything.
+`npm run typecheck` clean. Deployed to production (Version ID
+`7c24fe1a-ae82-467c-a8b6-6d74ecd5e1e1`). Not yet confirmed complete — the
+real full-file import was still in progress against production when
+this was written; picking back up once it either finishes or hits
+another real failure to diagnose.
