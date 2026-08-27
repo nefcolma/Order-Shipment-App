@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api, ApiError } from "../lib/api";
 import StatusBadge from "../components/StatusBadge";
+import { PRIMARY_STATES, isPrimaryState, type PrimaryState } from "../lib/primaryStates";
 
 type TabKey = "for-shipping" | "shipped" | "removed-cancelled";
 
@@ -34,6 +35,10 @@ interface CommonOrderFields {
 // OUT_FOR_DELIVERY, RETURN_TO_SENDER, DELIVERY_EXCEPTION, CANCELED).
 type GroupFilter = "ALL" | "SMART" | "LEGACY" | "GENERAL";
 type StatusFilter = "ALL" | "PRE_TRANSIT" | "DELIVERED" | "UNKNOWN";
+// Same 7 primary states + "Others" grouping as the Dashboard's By-state
+// chart (src/lib/primaryStates.ts) — kept as one shared definition so the
+// two can't silently drift apart.
+type StateFilter = "ALL" | PrimaryState | "OTHERS";
 
 function matchesGroupFilter(category: "SMART" | "LEGACY" | null | undefined, filter: GroupFilter): boolean {
   if (filter === "ALL") return true;
@@ -43,6 +48,12 @@ function matchesGroupFilter(category: "SMART" | "LEGACY" | null | undefined, fil
 
 function matchesStatusFilter(status: string | null | undefined, filter: StatusFilter): boolean {
   return filter === "ALL" || status === filter;
+}
+
+function matchesStateFilter(state: string, filter: StateFilter): boolean {
+  if (filter === "ALL") return true;
+  if (filter === "OTHERS") return !isPrimaryState(state);
+  return state === filter;
 }
 
 // Matches against whichever of Order Number / Tracking Number a row
@@ -65,6 +76,8 @@ function matchesSearch(
 function FiltersBar({
   groupFilter,
   onGroupFilterChange,
+  stateFilter,
+  onStateFilterChange,
   statusFilter,
   onStatusFilterChange,
   showStatusFilter,
@@ -73,6 +86,8 @@ function FiltersBar({
 }: {
   groupFilter: GroupFilter;
   onGroupFilterChange: (v: GroupFilter) => void;
+  stateFilter: StateFilter;
+  onStateFilterChange: (v: StateFilter) => void;
   statusFilter: StatusFilter;
   onStatusFilterChange: (v: StatusFilter) => void;
   showStatusFilter: boolean;
@@ -92,6 +107,22 @@ function FiltersBar({
           <option value="SMART">Smart</option>
           <option value="LEGACY">Legacy</option>
           <option value="GENERAL">General</option>
+        </select>
+      </label>
+      <label className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
+        <span className="ui-label">State</span>
+        <select
+          value={stateFilter}
+          onChange={(e) => onStateFilterChange(e.target.value as StateFilter)}
+          style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+        >
+          <option value="ALL">All</option>
+          {PRIMARY_STATES.map((s) => (
+            <option key={s} value={s}>
+              {s}
+            </option>
+          ))}
+          <option value="OTHERS">Others</option>
         </select>
       </label>
       {showStatusFilter && (
@@ -193,23 +224,31 @@ export default function ShipmentsDashboardPage() {
   const [lastSyncAt, setLastSyncAt] = useState<string | null>(null);
   const [lastSyncDetail, setLastSyncDetail] = useState<string | null>(null);
   const [groupFilter, setGroupFilter] = useState<GroupFilter>("ALL");
+  const [stateFilter, setStateFilter] = useState<StateFilter>("ALL");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
   const [searchQuery, setSearchQuery] = useState("");
 
   const filteredForShipping =
     forShipping?.filter(
-      (r) => matchesGroupFilter(r.category, groupFilter) && matchesSearch({ orderNumber: r.contract_number }, searchQuery),
+      (r) =>
+        matchesGroupFilter(r.category, groupFilter) &&
+        matchesStateFilter(r.state, stateFilter) &&
+        matchesSearch({ orderNumber: r.contract_number }, searchQuery),
     ) ?? null;
   const filteredShipped =
     shipped?.filter(
       (r) =>
         matchesGroupFilter(r.category, groupFilter) &&
+        matchesStateFilter(r.state, stateFilter) &&
         matchesStatusFilter(r.normalized_status, statusFilter) &&
         matchesSearch({ orderNumber: r.contract_number, trackingNumber: r.tracking_number }, searchQuery),
     ) ?? null;
   const filteredRemovedCancelled =
     removedCancelled?.filter(
-      (r) => matchesGroupFilter(r.category, groupFilter) && matchesSearch({ orderNumber: r.contract_number }, searchQuery),
+      (r) =>
+        matchesGroupFilter(r.category, groupFilter) &&
+        matchesStateFilter(r.state, stateFilter) &&
+        matchesSearch({ orderNumber: r.contract_number }, searchQuery),
     ) ?? null;
 
   // Mirrors the backend's own eligibility check for POST /shipping-batches
@@ -407,6 +446,8 @@ export default function ShipmentsDashboardPage() {
       <FiltersBar
         groupFilter={groupFilter}
         onGroupFilterChange={setGroupFilter}
+        stateFilter={stateFilter}
+        onStateFilterChange={setStateFilter}
         statusFilter={statusFilter}
         onStatusFilterChange={setStatusFilter}
         showStatusFilter={activeTab === "shipped"}

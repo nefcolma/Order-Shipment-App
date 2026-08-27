@@ -2702,3 +2702,46 @@ new 2-column chart row renders visibly wider than the original 4-column
 placement, in both realms. `npm run typecheck`, `npx vitest run`
 (88 tests), `npm run build` all clean. Deployed to production (Version ID
 `0f4f1805-a2b6-4e62-905e-3ebe12ed4f73`).
+
+## State filter on Shipments; fixed a real number-overflow bug in the By-state chart (2026-08-26)
+
+Same-day follow-up: the user reported "By state" numbers looking cut off
+(a real bug — California's ~74-order "Other" sliver, ~1.9% of its
+~3,900-wide bar, had no room for a 2-character label and was overflowing
+into the total column next to it) and asked for a matching State filter
+on the Shipments page (7 primary states individually + an 8th "Others"
+option, same grouping as the chart).
+
+- **New shared `src/lib/primaryStates.ts`** (`PRIMARY_STATES`,
+  `isPrimaryState()`) — extracted the 7-state list out of
+  `StateBreakdownChart.tsx` so the chart's "Others" grouping and the new
+  Shipments filter's "Others" option can never define "primary state"
+  differently from each other (the exact failure mode — duplicated
+  candidate-query logic drifting apart — that already bit this project
+  twice before with EasyPost auto-linking).
+- **Fixed the overflow**: `StateBreakdownChart.tsx` now computes each
+  segment's *effective* width (its share of the row's own scaled bar
+  width, not just its share of that state's total — a state with a huge
+  total needs a much lower threshold than one with a small total) and
+  hides the inline number below ~4% effective width, relying on the
+  existing hover tooltip instead of rendering text that can't fit.
+  Added `overflow: hidden` per-segment and right-edge corner rounding on
+  the last visible segment (previously only the first segment was
+  rounded) so a narrow tail segment can never visually bleed into its
+  neighbor or the total label.
+- **New "State" filter** on the Shipments page (`ShipmentsDashboardPage.tsx`
+  + its Smart Access mirror): a second dropdown next to "Group" —
+  All / CA / TX / FL / AZ / WA / NV / OR / Others — filtering all 3 tabs
+  (For Shipping, Shipped, Removed/Cancelled) client-side against the
+  `state` field already present on every row (`CommonOrderFields`), so no
+  backend change was needed.
+
+Verified locally with a targeted synthetic scenario matching the real
+shape of the bug (80 California-state orders: 40 pending / 38 shipped /
+2 "other," reproducing a ~2.5% sliver) before deploying: confirmed the
+narrow "Other" segment no longer renders a cut-off/overlapping number
+(count still reachable via its tooltip); confirmed the new State filter
+narrows the Shipments table correctly (`TX` → exactly the 3 real TX test
+rows) in both the staff and Smart Access views. `npm run typecheck`,
+`npx vitest run` (88 tests), `npm run build` all clean. Deployed to
+production (Version ID `26e4f205-9144-47ce-9b80-b5717d318614`).

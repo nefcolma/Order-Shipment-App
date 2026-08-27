@@ -1,3 +1,5 @@
+import { isPrimaryState } from "../lib/primaryStates";
+
 // `received` from the backend (worker/routes/dashboard.ts's Area 3) is the
 // state's real grand total, incremented for every order regardless of
 // status — NOT a separate exclusive bucket alongside pending/shipped. Only
@@ -12,15 +14,12 @@ const SERIES: { key: "pending" | "shipped" | "other"; label: string; color: stri
   { key: "other", label: "Other", color: "var(--color-text-muted)" },
 ];
 
-// The 7 states this business actually operates/sells in (per the real CET
-// file naming convention documented in CLAUDE.md: "SMART FILE_FL, AZ, NV,
-// OR, WA, TX, & CA"). Orders shipped to a recipient in any other state —
-// confirmed real, legitimately-delivered historical orders, not a data or
-// import bug (2026-08-26) — are combined into one "Others" row so the
-// chart stays focused on the real sales footprint instead of a long tail
-// of one-off shipping destinations.
-const PRIMARY_STATES = new Set(["CA", "TX", "FL", "AZ", "WA", "NV", "OR"]);
 const OTHERS_LABEL = "Others";
+// Below this share of the row's own bar width, a segment is too narrow to
+// legibly fit its inline number (it was overflowing into the total column
+// next to it, e.g. a 74-count "Other" sliver on California's ~3,900-wide
+// bar) — hide the label and rely on the hover tooltip instead.
+const MIN_LABEL_PCT = 4;
 
 interface StateCounts {
   received: number;
@@ -29,8 +28,8 @@ interface StateCounts {
 }
 
 function groupOthers(stateEntries: [string, StateCounts][]): [string, StateCounts][] {
-  const primary = stateEntries.filter(([state]) => PRIMARY_STATES.has(state));
-  const rest = stateEntries.filter(([state]) => !PRIMARY_STATES.has(state));
+  const primary = stateEntries.filter(([state]) => isPrimaryState(state));
+  const rest = stateEntries.filter(([state]) => !isPrimaryState(state));
   primary.sort(([, a], [, b]) => b.received - a.received);
   if (rest.length === 0) return primary;
   const others = rest.reduce(
@@ -74,31 +73,37 @@ export default function StateBreakdownChart({ stateEntries: rawStateEntries }: {
               <div style={{ flex: 1, display: "flex", height: "1.4rem" }}>
                 {total === 0
                   ? null
-                  : SERIES.map((s, i) => {
-                      const value = segments[s.key];
-                      if (value === 0) return null;
-                      return (
-                        <div
-                          key={s.key}
-                          title={`${s.label}: ${value}`}
-                          style={{
-                            width: `${(value / total) * barWidthPct}%`,
-                            background: s.color,
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            color: "white",
-                            fontSize: "0.7rem",
-                            fontWeight: 600,
-                            whiteSpace: "nowrap",
-                            borderTopLeftRadius: i === 0 ? "var(--radius-md)" : 0,
-                            borderBottomLeftRadius: i === 0 ? "var(--radius-md)" : 0,
-                          }}
-                        >
-                          {value}
-                        </div>
-                      );
-                    })}
+                  : (() => {
+                      const visible = SERIES.filter((s) => segments[s.key] > 0);
+                      return visible.map((s, i) => {
+                        const value = segments[s.key];
+                        const effectivePct = (value / total) * barWidthPct;
+                        return (
+                          <div
+                            key={s.key}
+                            title={`${s.label}: ${value}`}
+                            style={{
+                              width: `${effectivePct}%`,
+                              background: s.color,
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              overflow: "hidden",
+                              color: "white",
+                              fontSize: "0.7rem",
+                              fontWeight: 600,
+                              whiteSpace: "nowrap",
+                              borderTopLeftRadius: i === 0 ? "var(--radius-md)" : 0,
+                              borderBottomLeftRadius: i === 0 ? "var(--radius-md)" : 0,
+                              borderTopRightRadius: i === visible.length - 1 ? "var(--radius-md)" : 0,
+                              borderBottomRightRadius: i === visible.length - 1 ? "var(--radius-md)" : 0,
+                            }}
+                          >
+                            {effectivePct >= MIN_LABEL_PCT ? value : ""}
+                          </div>
+                        );
+                      });
+                    })()}
               </div>
               <span style={{ width: "2.5rem", textAlign: "right", fontSize: "0.8rem", color: "var(--color-text-muted)", flexShrink: 0 }}>
                 {total}
