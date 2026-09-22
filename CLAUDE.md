@@ -7358,3 +7358,47 @@ requested exception, not a silent edit.
 
 No application code changed — pure production data operation, no
 typecheck/test/build/deploy needed.
+
+## The "Select Today's Orders" fix wasn't enough — the header "select all" checkbox had the exact same gap (2026-09-22, same conversation)
+
+User reported the problem "still" happening with a fresh production
+screenshot: 10 orders selected, all badged "Hold." Before assuming the
+deploy was stale (this project's own well-documented recurring failure
+mode), checked real production data directly: right now there are
+**zero** orders that are both bulk-selectable and badged "Awaiting
+Shipment" — the *only* 10 orders in the entire 530-row For Shipping list
+that aren't blocked by `isBlockedByHold` are the permanently-preserved,
+deeply-overdue historical holds (Carlson/Waddell/Laquey/O'Connor/
+Dominguez/Henry/Loriver/Shah/Weir + one more). That means the fix from
+earlier today was working exactly as built — "Select Today's Orders"
+would correctly select 0 rows in this state — but the screenshot's 10
+selected rows could only have come from the **header "select all"
+checkbox**, which was deliberately left untouched at the time (documented
+as "staff may still have real reasons to select everything at once").
+That reasoning no longer holds up: once every non-blocked row happens to
+be a Hold row, one click on "select all" is functionally identical to the
+original bug.
+
+Fixed by tightening the rule everywhere a *bulk* selection happens, not
+just the "today" shortcut: new shared `isBulkSelectable(order)`
+(`!isBlockedByHold(order) && forShippingDisplayStatus(order) !== "Hold"`)
+replaces the plain `!isBlockedByHold` check in both `toggleSelectAll`
+(the actual select/deselect-all handler) and `ForShippingTable`'s own
+`shippable` (which drives the header checkbox's checked/indeterminate
+display) — the two were already required to agree since one drives what
+the other visualizes. `selectTodaysOrders` now calls the same helper
+instead of repeating its two clauses inline. **Deliberately unchanged**:
+the per-row checkbox's own `disabled` condition still uses bare
+`isBlockedByHold` — an individual, deliberate click on one Hold row's own
+checkbox still works (the 2026-09-21 fix this depends on), only the two
+*bulk* shortcuts (select-all, Select Today's Orders) can no longer sweep
+a Hold row in automatically.
+
+Verified in a real browser against local D1, reproducing the exact real
+shape: a deeply-overdue `ON_HOLD` row (Hold badge, selectable) alongside
+a not-yet-due `ON_HOLD` row (disabled, unaffected) and 4 ordinary
+`Awaiting Shipment` rows — clicking the header checkbox now selects
+exactly those 4, leaving both Hold-related rows unchecked (confirmed via
+both the "N selected" count and a screenshot). `npm run typecheck` (all 3
+configs), `npx vitest run` (141 tests, unchanged), `npm run build` all
+clean. Test data and the temp local account deleted afterward.

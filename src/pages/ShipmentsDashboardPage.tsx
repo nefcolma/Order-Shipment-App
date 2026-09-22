@@ -194,6 +194,18 @@ function isBlockedByHold(order: Pick<ForShippingRow, "order_status" | "daysBefor
   return order.order_status === "ON_HOLD" && order.daysBeforeShipping > 0;
 }
 
+// 2026-09-22: a *bulk* selection (select-all, Select Today's Orders) must
+// never sweep in a Hold-badged row — real production had, at one point,
+// literally zero non-Hold rows left to select, which meant clicking
+// select-all (still `!isBlockedByHold` only, at the time) selected 10
+// deeply-overdue preserved historical holds in one click. Individual,
+// deliberate per-row selection of a Hold row stays possible (its checkbox
+// is only ever disabled by isBlockedByHold, unchanged) — this only tightens
+// the two *bulk* shortcuts.
+function isBulkSelectable(order: ForShippingRow): boolean {
+  return !isBlockedByHold(order) && forShippingDisplayStatus(order) !== "Hold";
+}
+
 interface ForShippingResponse {
   todayDateKey: string;
   total: number;
@@ -509,12 +521,16 @@ export default function ShipmentsDashboardPage() {
 
   // Still-genuinely-on-hold rows are shown for visibility but can't be
   // shipped — shipping something still inside a real, not-yet-due wait
-  // would violate the state hold period this app enforces — so select-all
-  // only ever picks up shippable rows (see isBlockedByHold's own doc
-  // comment for why this isn't just raw order_status !== "ON_HOLD").
+  // would violate the state hold period this app enforces. 2026-09-22:
+  // also excludes Hold-badged rows now (isBulkSelectable, not just
+  // isBlockedByHold) — real production hit a day where literally every
+  // non-blocked row left was one of the deeply-overdue preserved
+  // historical holds, so this one click alone was enough to bulk-select
+  // all of them. A Hold row can still be picked individually by its own
+  // checkbox; it just can't be swept in by this shortcut anymore.
   function toggleSelectAll() {
     setSelectedIds((prev) => {
-      const shippable = (filteredForShipping ?? []).filter((r) => !isBlockedByHold(r));
+      const shippable = (filteredForShipping ?? []).filter(isBulkSelectable);
       if (shippable.length === 0) return prev;
       const allSelected = shippable.every((r) => prev.has(r.id));
       return allSelected ? new Set() : new Set(shippable.map((r) => r.id));
@@ -529,12 +545,10 @@ export default function ShipmentsDashboardPage() {
   // need individual review, not a bulk "ship today" sweep). "Today's
   // orders" now means exactly what it says: badge is "Awaiting Shipment"
   // (never "Hold", overdue or manually re-held) AND daysBeforeShipping is
-  // exactly 0 — not overdue, not future-dated. forShippingDisplayStatus is
-  // the same badge logic the Order Status column itself renders, so this
-  // can never disagree with what's on screen.
+  // exactly 0 — not overdue, not future-dated.
   function selectTodaysOrders() {
     const todays = (filteredForShipping ?? []).filter(
-      (r) => !isBlockedByHold(r) && forShippingDisplayStatus(r) !== "Hold" && r.daysBeforeShipping === 0,
+      (r) => isBulkSelectable(r) && r.daysBeforeShipping === 0,
     );
     setSelectedIds(new Set(todays.map((r) => r.id)));
   }
@@ -1114,7 +1128,10 @@ function ForShippingTable({
   const [openStatusMenuId, setOpenStatusMenuId] = useState<string | null>(null);
   if (!rows) return <Loading />;
   if (rows.length === 0) return <div className="empty-state">No orders waiting to ship.</div>;
-  const shippable = rows.filter((r) => !isBlockedByHold(r));
+  // Matches toggleSelectAll's own definition (isBulkSelectable, not just
+  // isBlockedByHold) so this header checkbox's checked/indeterminate state
+  // can never disagree with what clicking it actually selects.
+  const shippable = rows.filter(isBulkSelectable);
   const allSelected = shippable.length > 0 && shippable.every((r) => selectedIds.has(r.id));
   return (
     <div className="stack" style={{ padding: "0.75rem 0 0" }}>
