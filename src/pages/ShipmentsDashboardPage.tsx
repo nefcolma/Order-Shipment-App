@@ -305,6 +305,13 @@ export default function ShipmentsDashboardPage() {
   const filteredShipped = shipped;
   const filteredRemovedCancelled = removedCancelled;
 
+  // Drives the "no orders ready to select today" legend below — computed
+  // the same way selectTodaysOrders itself decides what to select, so the
+  // message can never disagree with what clicking the button would do.
+  const todaysEligibleCount = (filteredForShipping ?? []).filter(
+    (r) => isBulkSelectable(r) && r.daysBeforeShipping === 0,
+  ).length;
+
   // Search is debounced so typing doesn't fire a request per keystroke;
   // Group/State/Status refetch immediately on change (a single select
   // isn't rapid-fire the way typing is).
@@ -673,6 +680,14 @@ export default function ShipmentsDashboardPage() {
             )}
           </div>
           <div className="row">
+            {filteredForShipping && todaysEligibleCount === 0 && (
+              <span
+                className="ui-label"
+                title="No row is currently badged 'Awaiting Shipment' with Days before shipping = 0 — nothing for this button to select right now."
+              >
+                No orders ready to select today
+              </span>
+            )}
             <button
               type="button"
               className="btn"

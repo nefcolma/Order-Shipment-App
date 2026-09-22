@@ -7402,3 +7402,33 @@ exactly those 4, leaving both Hold-related rows unchecked (confirmed via
 both the "N selected" count and a screenshot). `npm run typecheck` (all 3
 configs), `npx vitest run` (141 tests, unchanged), `npm run build` all
 clean. Test data and the temp local account deleted afterward.
+
+## "No orders ready to select today" legend on For Shipping (2026-09-22, same conversation)
+
+Explicit request: previously, clicking "Select Today's Orders" when
+nothing qualifies (a real, now-common state — see the section above, real
+production currently has 0 rows that are both bulk-selectable and due
+exactly today) did nothing visible at all, since the "N order(s)
+selected" label only renders once `selectedIds.size > 0`. No feedback
+either way left staff unable to tell "the button did nothing because
+there's genuinely nothing to select" from "the click didn't register."
+
+New `todaysEligibleCount` (`src/pages/ShipmentsDashboardPage.tsx`),
+computed the same way `selectTodaysOrders` itself decides what to select
+(`isBulkSelectable(r) && r.daysBeforeShipping === 0`) so the legend can
+never disagree with what the button would actually do. Shown proactively
+next to the button — not just after a click — matching the existing "N
+order(s) ready to batch" / "Reports cover orders shipped today" pattern
+already used on the Shipped tab for the same "tell staff before they
+click" reasoning: "No orders ready to select today" when the count is 0,
+nothing extra rendered otherwise (kept deliberately terse, per the
+request, rather than always showing a running count). Not mirrored to
+Smart Access — no selection UI exists there at all.
+
+Verified in a real browser against local D1: with only pre-existing
+overdue/Hold fixture rows loaded, the legend rendered correctly next to
+"Select Today's Orders"; inserted one real `READY_TO_SHIP` order dated
+exactly today and confirmed the legend disappeared with no other layout
+change. `npm run typecheck` (all 3 configs), `npx vitest run` (141 tests,
+unchanged — pure derived-JSX addition), `npm run build` all clean. Test
+data and the temp local account deleted afterward.
