@@ -1,8 +1,12 @@
 import { useEffect, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../../lib/api";
 import StatusBadge from "../../components/StatusBadge";
-import { PRIMARY_STATES, isPrimaryState, type PrimaryState } from "../../lib/primaryStates";
+import SplitShipmentLegend from "../../components/SplitShipmentLegend";
+import DaysBeforeShipping from "../../components/DaysBeforeShipping";
+import { PRIMARY_STATES, type PrimaryState } from "../../lib/primaryStates";
+import { formatDateMMDDYYYY } from "../../lib/dateFormat";
+import { forShippingDisplayStatus } from "../../lib/forShippingStatus";
 
 type TabKey = "for-shipping" | "shipped" | "removed-cancelled";
 
@@ -13,7 +17,6 @@ const TABS: { key: TabKey; label: string }[] = [
 ];
 
 interface CommonOrderFields {
-  billToName: string;
   shipToName: string;
   primary_street_address: string | null;
   city: string | null;
@@ -37,33 +40,11 @@ type StatusFilter = "ALL" | "PRE_TRANSIT" | "DELIVERED" | "UNKNOWN";
 // chart and the staff Shipments page (src/lib/primaryStates.ts).
 type StateFilter = "ALL" | PrimaryState | "OTHERS";
 
-function matchesGroupFilter(category: "SMART" | "LEGACY" | null | undefined, filter: GroupFilter): boolean {
-  if (filter === "ALL") return true;
-  if (filter === "GENERAL") return category == null;
-  return category === filter;
-}
-
-function matchesStatusFilter(status: string | null | undefined, filter: StatusFilter): boolean {
-  return filter === "ALL" || status === filter;
-}
-
-function matchesStateFilter(state: string, filter: StateFilter): boolean {
-  if (filter === "ALL") return true;
-  if (filter === "OTHERS") return !isPrimaryState(state);
-  return state === filter;
-}
-
-// Matches against whichever of Order Number / Tracking Number a row
-// actually has — kept identical to the staff Shipments Dashboard's helper
-// of the same name.
-function matchesSearch(
-  row: { orderNumber?: string | null; trackingNumber?: string | null },
-  query: string,
-): boolean {
-  const q = query.trim().toLowerCase();
-  if (!q) return true;
-  return (row.orderNumber ?? "").toLowerCase().includes(q) || (row.trackingNumber ?? "").toLowerCase().includes(q);
-}
+// Group/State/Status/Search now travel to the backend as query params
+// instead of being matched client-side here — kept in sync with the same
+// fix on the staff Shipments Dashboard (see worker/routes/
+// shipmentsDashboard.ts's DashboardFilters note: client-side filtering
+// silently broke once total shipments passed the backend's LIST_LIMIT).
 
 // Same Group/Status/search filter bar as the staff Shipments Dashboard —
 // kept in sync per the standing cross-realm parity rule.
@@ -138,7 +119,7 @@ function FiltersBar({
         type="search"
         value={searchQuery}
         onChange={(e) => onSearchChange(e.target.value)}
-        placeholder="Search by Order Number or Tracking Number…"
+        placeholder="Search by name, Order Number, or Tracking Number…"
         style={{
           flex: "1 1 16rem",
           minWidth: "14rem",
@@ -152,6 +133,27 @@ function FiltersBar({
   );
 }
 
+const TAB_LABELS: Record<TabKey, string> = { "for-shipping": "For Shipping", shipped: "Shipped", "removed-cancelled": "Removed/Cancelled" };
+
+/** Mirrors the staff Shipments Dashboard's identical component — shown only when the active tab's own search came back empty but the term matches a real order on a different tab. */
+function LocateHint({ activeTab, searchTerm, result }: { activeTab: TabKey; searchTerm: string; result: { forShipping: boolean; shipped: boolean; removedCancelled: boolean } }) {
+  const otherTabs = (Object.keys(TAB_LABELS) as TabKey[]).filter((key) => key !== activeTab && result[key === "for-shipping" ? "forShipping" : key === "shipped" ? "shipped" : "removedCancelled"]);
+  if (otherTabs.length === 0) return null;
+  return (
+    <div className="banner banner-warning">
+      No match for "{searchTerm}" in {TAB_LABELS[activeTab]} — found in:{" "}
+      {otherTabs.map((key, i) => (
+        <span key={key}>
+          {i > 0 && ", "}
+          <Link to={`/smart-access/shipments-dashboard?tab=${key}`} style={{ fontWeight: 600 }}>
+            {TAB_LABELS[key]}
+          </Link>
+        </span>
+      ))}
+    </div>
+  );
+}
+
 interface ForShippingRow extends CommonOrderFields {
   id: string;
   contract_number: string;
@@ -160,6 +162,9 @@ interface ForShippingRow extends CommonOrderFields {
   order_status: string;
   daysBeforeShipping: number;
   forShippingToday: "Yes" | "Not Yet";
+  isSplitShipment: boolean;
+  hold_override_days: number | null;
+  hold_override_reason: string | null;
 }
 
 interface ShippedRow extends CommonOrderFields {
@@ -172,7 +177,9 @@ interface ShippedRow extends CommonOrderFields {
   normalized_status: string;
   combinedIndividual: "Combined" | "Individual";
   invoice_sent: "YES" | "NO" | null;
+  invoiceNumber: string | null;
   sync_flag: "NEW" | "UPDATED" | null;
+  isSplitShipment: boolean;
 }
 
 interface RemovedCancelledRow extends CommonOrderFields {
@@ -195,11 +202,12 @@ function Loading() {
   );
 }
 
-// The Order Status column shows the same "Hold"/"Awaiting Shipment"
-// terminology as the staff For Shipping tab, just as plain text — no
-// dropdown, since Smart Access is read-only.
-function forShippingStatusLabel(status: string): string {
-  return status === "ON_HOLD" ? "Hold" : "Awaiting Shipment";
+// The Order Status column shows the same computed "Hold"/"Awaiting
+// Shipment" label as the staff For Shipping tab (forShippingDisplayStatus,
+// src/lib/forShippingStatus.ts), just as plain text — no dropdown, since
+// Smart Access is read-only.
+function forShippingStatusLabel(order: ForShippingRow): string {
+  return forShippingDisplayStatus(order);
 }
 
 // Read-only mirror of the staff Shipments Dashboard (same 4 tabs, same
@@ -210,7 +218,9 @@ function forShippingStatusLabel(status: string): string {
 // omitted rather than disabled, so there's no risk of a stray control
 // leaking a write path into a realm gated only by a shared password.
 export default function SmartAccessShipmentsDashboardPage() {
-  const [params, setParams] = useSearchParams();
+  // Tab switching lives in the sidebar dropdown (SidebarNavGroup.tsx),
+  // mirroring the staff version — this page just reads `?tab=`.
+  const [params] = useSearchParams();
   const requestedTab = params.get("tab") as TabKey | null;
   const activeTab: TabKey = TABS.some((t) => t.key === requestedTab) ? (requestedTab as TabKey) : "for-shipping";
 
@@ -224,54 +234,77 @@ export default function SmartAccessShipmentsDashboardPage() {
   const [stateFilter, setStateFilter] = useState<StateFilter>("ALL");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
   const [searchQuery, setSearchQuery] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [locateResult, setLocateResult] = useState<{ forShipping: boolean; shipped: boolean; removedCancelled: boolean } | null>(null);
 
-  const filteredForShipping =
-    forShipping?.filter(
-      (r) =>
-        matchesGroupFilter(r.category, groupFilter) &&
-        matchesStateFilter(r.state, stateFilter) &&
-        matchesSearch({ orderNumber: r.contract_number }, searchQuery),
-    ) ?? null;
-  const filteredShipped =
-    shipped?.filter(
-      (r) =>
-        matchesGroupFilter(r.category, groupFilter) &&
-        matchesStateFilter(r.state, stateFilter) &&
-        matchesStatusFilter(r.normalized_status, statusFilter) &&
-        matchesSearch({ orderNumber: r.contract_number, trackingNumber: r.tracking_number }, searchQuery),
-    ) ?? null;
-  const filteredRemovedCancelled =
-    removedCancelled?.filter(
-      (r) =>
-        matchesGroupFilter(r.category, groupFilter) &&
-        matchesStateFilter(r.state, stateFilter) &&
-        matchesSearch({ orderNumber: r.contract_number }, searchQuery),
-    ) ?? null;
+  // Already filtered server-side (see the staff Shipments Dashboard's
+  // identical fix) — kept these names to avoid touching every call site.
+  const filteredForShipping = forShipping;
+  const filteredShipped = shipped;
+  const filteredRemovedCancelled = removedCancelled;
 
-  function setActiveTab(tab: TabKey) {
-    setParams((prev) => {
-      const next = new URLSearchParams(prev);
-      next.set("tab", tab);
-      return next;
-    });
-  }
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(searchQuery.trim()), 300);
+    return () => clearTimeout(t);
+  }, [searchQuery]);
 
   useEffect(() => {
     setError(false);
+    const common = new URLSearchParams();
+    if (groupFilter !== "ALL") common.set("group", groupFilter);
+    if (stateFilter !== "ALL") common.set("state", stateFilter);
+    if (debouncedSearch) common.set("search", debouncedSearch);
+    const shippedParams = new URLSearchParams(common);
+    if (statusFilter !== "ALL") shippedParams.set("status", statusFilter);
+
+    // Only the visible tab is fetched — same D1 rows_read fix as the staff
+    // page (see migration 0014); For Shipping stays unconditional because
+    // it's the cheap, fully-indexed one and the header's "Total" reads
+    // from it on every tab.
     Promise.all([
-      api.get<{ todayDateKey: string; total: number; orders: ForShippingRow[] }>("/smart-access/data/shipments-dashboard/for-shipping"),
-      api.get<ShippedRow[]>("/smart-access/data/shipments-dashboard/shipped"),
-      api.get<RemovedCancelledRow[]>("/smart-access/data/shipments-dashboard/removed-cancelled"),
+      api.get<{ todayDateKey: string; total: number; orders: ForShippingRow[] }>(
+        `/smart-access/data/shipments-dashboard/for-shipping?${common}`,
+      ),
+      activeTab === "shipped"
+        ? api.get<ShippedRow[]>(`/smart-access/data/shipments-dashboard/shipped?${shippedParams}`)
+        : Promise.resolve(null),
+      activeTab === "removed-cancelled"
+        ? api.get<RemovedCancelledRow[]>(`/smart-access/data/shipments-dashboard/removed-cancelled?${common}`)
+        : Promise.resolve(null),
     ])
       .then(([fs, sh, rc]) => {
         setForShipping(fs.orders);
         setTodayDateKey(fs.todayDateKey);
         setForShippingTotal(fs.total);
-        setShipped(sh);
-        setRemovedCancelled(rc);
+        if (sh) setShipped(sh);
+        if (rc) setRemovedCancelled(rc);
       })
       .catch(() => setError(true));
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, groupFilter, stateFilter, statusFilter, debouncedSearch]);
+
+  // Mirrors the staff Shipments Dashboard's identical fix (2026-09-07):
+  // search is scoped to whichever tab is on screen, so a term matching a
+  // real order on a *different* tab reads as "doesn't exist" here even
+  // though it does. Only fires once the active tab's own search is empty.
+  useEffect(() => {
+    setLocateResult(null);
+    if (!debouncedSearch) return;
+    const currentRows = activeTab === "for-shipping" ? forShipping : activeTab === "shipped" ? shipped : removedCancelled;
+    if (currentRows === null || currentRows.length > 0) return;
+    let cancelled = false;
+    api
+      .get<{ forShipping: boolean; shipped: boolean; removedCancelled: boolean }>(
+        `/smart-access/data/shipments-dashboard/locate?q=${encodeURIComponent(debouncedSearch)}`,
+      )
+      .then((res) => {
+        if (!cancelled) setLocateResult(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, debouncedSearch, forShipping, shipped, removedCancelled]);
 
   return (
     <div className="stack page-fill">
@@ -298,6 +331,8 @@ export default function SmartAccessShipmentsDashboardPage() {
         onSearchChange={setSearchQuery}
       />
 
+      {debouncedSearch && locateResult && <LocateHint activeTab={activeTab} searchTerm={debouncedSearch} result={locateResult} />}
+
       {error && <div className="error-state">Couldn't load the dashboard.</div>}
 
       {!error && (
@@ -306,18 +341,6 @@ export default function SmartAccessShipmentsDashboardPage() {
             {activeTab === "for-shipping" && <ForShippingTable rows={filteredForShipping} />}
             {activeTab === "shipped" && <ShippedTable rows={filteredShipped} />}
             {activeTab === "removed-cancelled" && <RemovedCancelledTable rows={filteredRemovedCancelled} />}
-          </div>
-          <div className="sheet-tabs">
-            {TABS.map((tab) => (
-              <button
-                key={tab.key}
-                type="button"
-                className={`sheet-tab${activeTab === tab.key ? " active" : ""}`}
-                onClick={() => setActiveTab(tab.key)}
-              >
-                {tab.label}
-              </button>
-            ))}
           </div>
         </div>
       )}
@@ -329,21 +352,20 @@ function ForShippingTable({ rows }: { rows: ForShippingRow[] | null }) {
   if (!rows) return <Loading />;
   if (rows.length === 0) return <div className="empty-state">No orders waiting to ship.</div>;
   return (
-    <table className="data-table">
+    <>
+    <table className="data-table sticky-col-ordernum-name">
       <thead>
         <tr>
-          <th>Bill To - Name</th>
+          <th>Order Number</th>
+          <th>Ship To - Name</th>
           <th>Order Date</th>
           <th>Expected Ship Date</th>
           <th>Days before shipping</th>
-          <th>For shipping today?</th>
           <th>Order Status</th>
-          <th>Order Number</th>
           <th>Ship To Address 1</th>
           <th>Ship To City</th>
           <th>Ship To State</th>
           <th>Ship To Country</th>
-          <th>Ship To - Name</th>
           <th>ZIP Code</th>
           <th>Phone Number</th>
           <th>Remarks</th>
@@ -351,19 +373,17 @@ function ForShippingTable({ rows }: { rows: ForShippingRow[] | null }) {
       </thead>
       <tbody>
         {rows.map((r) => (
-          <tr key={r.id}>
-            <td>{r.billToName}</td>
-            <td>{r.sale_date ?? "—"}</td>
-            <td>{r.eligible_ship_at.slice(0, 10)}</td>
-            <td>{r.daysBeforeShipping}</td>
-            <td>{r.forShippingToday}</td>
-            <td>{forShippingStatusLabel(r.order_status)}</td>
+          <tr key={r.id} className={r.isSplitShipment ? "row-split-shipment" : undefined}>
             <td>{r.contract_number}</td>
+            <td>{r.shipToName}</td>
+            <td>{r.sale_date ? formatDateMMDDYYYY(r.sale_date) : "—"}</td>
+            <td>{formatDateMMDDYYYY(r.eligible_ship_at)}</td>
+            <td><DaysBeforeShipping value={r.daysBeforeShipping} /></td>
+            <td>{forShippingStatusLabel(r)}</td>
             <td>{r.primary_street_address ?? "—"}</td>
             <td>{r.city ?? "—"}</td>
             <td>{r.state}</td>
             <td>{r.shipToCountry}</td>
-            <td>{r.shipToName}</td>
             <td>{r.zip ?? "—"}</td>
             <td>{r.primary_phone_raw ?? "—"}</td>
             <td>{r.special_comments ?? "—"}</td>
@@ -371,6 +391,8 @@ function ForShippingTable({ rows }: { rows: ForShippingRow[] | null }) {
         ))}
       </tbody>
     </table>
+    <SplitShipmentLegend show={rows.some((r) => r.isSplitShipment)} />
+    </>
   );
 }
 
@@ -378,19 +400,20 @@ function ShippedTable({ rows }: { rows: ShippedRow[] | null }) {
   if (!rows) return <Loading />;
   if (rows.length === 0) return <div className="empty-state">No shipped orders yet.</div>;
   return (
-    <table className="data-table">
+    <>
+    <table className="data-table sticky-col-ordernum-name">
       <thead>
         <tr>
-          <th>Bill To - Name</th>
+          <th>Order Number</th>
+          <th>Ship To - Name</th>
           <th>Order Date</th>
           <th>Processed Date (Shipping)</th>
-          <th>Order Number</th>
           <th>Ship To Address 1</th>
           <th>Ship To City</th>
           <th>Ship To State</th>
           <th>Ship To Country</th>
-          <th>Ship To - Name</th>
           <th>Invoice</th>
+          <th>Invoice Number</th>
           <th>Combined/Individual</th>
           <th>Remarks</th>
           <th>Carrier</th>
@@ -400,7 +423,7 @@ function ShippedTable({ rows }: { rows: ShippedRow[] | null }) {
       </thead>
       <tbody>
         {rows.map((r) => (
-          <tr key={r.orderId}>
+          <tr key={r.orderId} className={r.isSplitShipment ? "row-split-shipment" : undefined}>
             <td>
               {r.sync_flag && (
                 <span
@@ -418,17 +441,17 @@ function ShippedTable({ rows }: { rows: ShippedRow[] | null }) {
                   {r.sync_flag === "NEW" ? "New" : "Updated"}
                 </span>
               )}
-              {r.billToName}
+              {r.contract_number}
             </td>
-            <td>{r.sale_date ?? "—"}</td>
-            <td>{r.label_created_at ? r.label_created_at.slice(0, 10) : "—"}</td>
-            <td>{r.contract_number}</td>
+            <td>{r.shipToName}</td>
+            <td>{r.sale_date ? formatDateMMDDYYYY(r.sale_date) : "—"}</td>
+            <td>{r.label_created_at ? formatDateMMDDYYYY(r.label_created_at) : "—"}</td>
             <td>{r.primary_street_address ?? "—"}</td>
             <td>{r.city ?? "—"}</td>
             <td>{r.state}</td>
             <td>{r.shipToCountry}</td>
-            <td>{r.shipToName}</td>
             <td>{r.invoice_sent === "YES" ? "Yes" : r.invoice_sent === "NO" ? "No" : "—"}</td>
+            <td>{r.invoiceNumber ?? "—"}</td>
             <td>{r.combinedIndividual}</td>
             <td>{r.special_comments ?? "—"}</td>
             <td>{r.carrier ?? "—"}</td>
@@ -438,6 +461,8 @@ function ShippedTable({ rows }: { rows: ShippedRow[] | null }) {
         ))}
       </tbody>
     </table>
+    <SplitShipmentLegend show={rows.some((r) => r.isSplitShipment)} />
+    </>
   );
 }
 
@@ -445,21 +470,19 @@ function RemovedCancelledTable({ rows }: { rows: RemovedCancelledRow[] | null })
   if (!rows) return <Loading />;
   if (rows.length === 0) return <div className="empty-state">No removed or canceled orders.</div>;
   return (
-    <table className="data-table">
+    <table className="data-table sticky-col-ordernum-name">
       <thead>
         <tr>
-          <th>Bill To - Name</th>
+          <th>Order Number</th>
+          <th>Ship To - Name</th>
           <th>Order Date</th>
           <th>Expected Ship Date</th>
           <th>Days before shipping</th>
-          <th>For shipping today?</th>
           <th>Order Status</th>
-          <th>Order Number</th>
           <th>Ship To Address 1</th>
           <th>Ship To City</th>
           <th>Ship To State</th>
           <th>Ship To Country</th>
-          <th>Ship To - Name</th>
           <th>ZIP Code</th>
           <th>Phone Number</th>
           <th>Remarks</th>
@@ -469,18 +492,16 @@ function RemovedCancelledTable({ rows }: { rows: RemovedCancelledRow[] | null })
       <tbody>
         {rows.map((r) => (
           <tr key={r.id}>
-            <td>{r.billToName}</td>
-            <td>{r.sale_date ?? "—"}</td>
-            <td>{r.eligible_ship_at.slice(0, 10)}</td>
-            <td>{r.daysBeforeShipping}</td>
-            <td>{r.forShippingToday}</td>
-            <td><StatusBadge status={r.order_status} /></td>
             <td>{r.contract_number}</td>
+            <td>{r.shipToName}</td>
+            <td>{r.sale_date ? formatDateMMDDYYYY(r.sale_date) : "—"}</td>
+            <td>{formatDateMMDDYYYY(r.eligible_ship_at)}</td>
+            <td><DaysBeforeShipping value={r.daysBeforeShipping} /></td>
+            <td><StatusBadge status={r.order_status} /></td>
             <td>{r.primary_street_address ?? "—"}</td>
             <td>{r.city ?? "—"}</td>
             <td>{r.state}</td>
             <td>{r.shipToCountry}</td>
-            <td>{r.shipToName}</td>
             <td>{r.zip ?? "—"}</td>
             <td>{r.primary_phone_raw ?? "—"}</td>
             <td>{r.special_comments ?? "—"}</td>

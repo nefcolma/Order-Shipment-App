@@ -6,15 +6,17 @@ import { recordAudit } from "../lib/audit";
 import { parseCetWorkbook, previewCetColumns, CetFileError, type ManualColumnMapping } from "../lib/cetParser";
 import { validateCetRow, type ValidatedOrderInput } from "../lib/cetValidation";
 import { dedupeInFile } from "../lib/dedupe";
-import { pickEffectiveHoldRule, eligibleShipAtInstant } from "../lib/holdEngine";
+import { pickEffectiveHoldRule, computeHoldOutcome, DEFAULT_AUTO_HOLD_BUSINESS_DAYS, type HoldRuleLike } from "../lib/holdEngine";
 import { currentCentralDateKey } from "../lib/centralTime";
+import { ensureActiveHoldRuleForState } from "./admin/holdRules";
 import { requireAuth, requireRole, type AppEnv } from "../middleware/auth";
-import type { NewOrder, NewImportIssue, ImportMode, OrderCategory, OrderStatus } from "../db/types";
+import type { NewOrder, NewImportIssue, ImportMode, OrderCategory } from "../db/types";
 
 export const importsRoutes = new Hono<AppEnv>();
+
 importsRoutes.use("*", requireAuth);
 
-const ALLOWED_EXTENSIONS = [".xlsx", ".csv"];
+const ALLOWED_EXTENSIONS = [".xlsx", ".xls", ".csv"];
 const MAX_FILE_BYTES = 25 * 1024 * 1024; // sanity guard, not a spec-mandated number
 
 type NewImportIssueFields = Omit<NewImportIssue, "id" | "created_at">;
@@ -38,7 +40,7 @@ importsRoutes.post("/cet/detect-columns", async (c) => {
   const ext = filename.slice(filename.lastIndexOf(".")).toLowerCase();
   if (!ALLOWED_EXTENSIONS.includes(ext)) {
     return c.json(
-      { error: "UNSAFE_FILE", message: `File type "${ext}" is not supported. Only .xlsx and .csv are accepted.` },
+      { error: "UNSAFE_FILE", message: `File type "${ext}" is not supported. Only .xlsx, .xls, and .csv are accepted.` },
       400,
     );
   }
@@ -89,7 +91,7 @@ importsRoutes.post("/cet", async (c) => {
   const ext = filename.slice(filename.lastIndexOf(".")).toLowerCase();
   if (!ALLOWED_EXTENSIONS.includes(ext)) {
     return c.json(
-      { error: "UNSAFE_FILE", message: `File type "${ext}" is not supported. Only .xlsx and .csv are accepted.` },
+      { error: "UNSAFE_FILE", message: `File type "${ext}" is not supported. Only .xlsx, .xls, and .csv are accepted.` },
       400,
     );
   }
@@ -100,10 +102,19 @@ importsRoutes.post("/cet", async (c) => {
   const buffer = await file.arrayBuffer();
   const fileHash = await sha256Hex(buffer);
 
+  // Only a genuinely successful prior import counts as "already uploaded"
+  // — a REJECTED (or FAILED) batch imported zero orders, so there's
+  // nothing real to accidentally duplicate by trying the same file again.
+  // 2026-09-01 explicit fix: before this, a file that failed for a reason
+  // unrelated to its own contents (e.g. the NO_HOLD_RULE-blocks-the-whole-
+  // file bug fixed earlier the same week) would permanently register its
+  // hash, so retrying the *identical, still-correct* file after the real
+  // bug was fixed kept hitting this duplicate-file guard for no reason.
   const priorBatch = await db
     .selectFrom("import_batches")
     .select(["id", "original_filename", "uploaded_at", "status"])
     .where("file_hash", "=", fileHash)
+    .where("status", "in", ["IMPORTED", "IMPORTED_WITH_WARNINGS"])
     .orderBy("uploaded_at", "desc")
     .executeTakeFirst();
 
@@ -258,14 +269,33 @@ importsRoutes.post("/cet", async (c) => {
   const dedupeResult = dedupeInFile(validated);
   const canonicalRows = dedupeResult.canonical;
 
+  // Also pulls each already-registered order's own name so the import
+  // result can say *who* was duplicated, not just how many (2026-09-02
+  // request) — the existing record's name is the useful one here, since
+  // that's the order the uploader would go looking for.
+  //
+  // Chunked at 50, not 200: D1's real bound-parameter ceiling is around
+  // ~100, far below SQLite's textbook 999 (see the `too many SQL
+  // variables` notes in CLAUDE.md). At 200 this would have started failing
+  // the moment a CET file carried more than ~100 rows — the real files run
+  // 82 rows today, which is the only reason it hadn't broken yet.
   const existingContractNumbers = new Set<string>();
+  const existingNameByContractNumber = new Map<string, string>();
   for (const group of chunk(
     canonicalRows.map((r) => r.contractNumber),
-    200,
+    50,
   )) {
     if (group.length === 0) continue;
-    const existing = await db.selectFrom("orders").select("contract_number").where("contract_number", "in", group).execute();
-    for (const e of existing) existingContractNumbers.add(e.contract_number);
+    const existing = await db
+      .selectFrom("orders")
+      .select(["contract_number", "purchaser_name", "shipping_recipient_name"])
+      .where("contract_number", "in", group)
+      .execute();
+    for (const e of existing) {
+      existingContractNumbers.add(e.contract_number);
+      const name = e.purchaser_name || e.shipping_recipient_name;
+      if (name) existingNameByContractNumber.set(e.contract_number, name);
+    }
   }
 
   const newRows = canonicalRows.filter((r) => !existingContractNumbers.has(r.contractNumber));
@@ -274,27 +304,90 @@ importsRoutes.post("/cet", async (c) => {
   const nowIso = new Date().toISOString();
   const todayKey = currentCentralDateKey();
 
+  // A state with no hold rule yet now gets one created automatically at
+  // **1 nominal business day** (explicit user instruction, 2026-09-01)
+  // instead of parking its orders as `pending_hold_rule_state` for an
+  // ADMIN to resolve by hand. Originally asked for as 0 days; the user
+  // revised it to 1 after I flagged that 0 would ship a brand-new state's
+  // orders the same day, silently undoing the 2026-08-28 safeguard against
+  // shipping before anyone confirms whether that state has a legally
+  // required waiting period. 1 day keeps the orders ON_HOLD (holdDays > 0
+  // takes the hold branch below) so they still surface as needing review,
+  // while no longer blocking the import on an admin.
+  //
+  // Scoped to OPERATIONAL imports only: HISTORICAL_BACKFILL never computes
+  // a hold period at all, so it has no business creating rules as a side
+  // effect. The pending machinery itself is intentionally left in place
+  // (holdEngine's sentinel, holdRelease's exclusion, the Hold Rules page's
+  // "Pending states" card) — it still guards HISTORICAL_BACKFILL and the
+  // orders parked before this change.
+  const autoCreatedHoldRules: HoldRuleLike[] = [];
+
+  if (importMode !== "HISTORICAL_BACKFILL") {
+    const missingStates = [...new Set(newRows.filter((r) => !r.value.hasActiveHoldRule).map((r) => r.value.state))];
+    for (const state of missingStates) {
+      // Shared with the manual "Add Order" endpoint (worker/routes/
+      // orders.ts) via ensureActiveHoldRuleForState — same auto-create
+      // behavior, same audit action/reason text as before the extraction.
+      const { rule, autoCreated } = await ensureActiveHoldRuleForState(db, state, todayKey, user.id, c.get("correlationId"), {
+        action: "HOLD_RULE_AUTO_CREATED_FROM_IMPORT",
+        reason: `State "${state}" appeared in a CET import with no hold rule configured — auto-created at ${DEFAULT_AUTO_HOLD_BUSINESS_DAYS} nominal business day(s) as a placeholder so the import isn't blocked. Its orders are ON_HOLD; review and set this state's real hold period on the Hold Rules page.`,
+      });
+      if (autoCreated) autoCreatedHoldRules.push(rule);
+      activeStates.add(state);
+    }
+  }
+
+  const effectiveHoldRules = [...holdRules, ...autoCreatedHoldRules];
+
   const orderInserts: NewOrder[] = [];
   let immediateQueueRows = 0;
   let heldRows = 0;
+  const pendingHoldRuleStates = new Set<string>();
+  const pendingHoldRuleRowNumbers: number[] = [];
 
   for (const r of newRows) {
     const v = r.value;
-    const rule = importMode === "HISTORICAL_BACKFILL" ? null : pickEffectiveHoldRule(holdRules, v.state, todayKey);
-    const holdDays = importMode === "HISTORICAL_BACKFILL" ? 0 : (rule?.nominal_business_days ?? 0);
-    const eligibleShipAt = eligibleShipAtInstant(v.saleEntryDate, holdDays).toISOString();
+    // A state with no active hold rule yet is imported anyway (explicit
+    // 2026-08-28 request — previously validateCetRow blocked the whole
+    // file) but must never get a real hold period computed for it, since
+    // there isn't one yet: parked ON_HOLD with pending_hold_rule_state set
+    // and a far-future placeholder eligible_ship_at, so it's excluded both
+    // by the midnight release Cron's own query (belt-and-suspenders, see
+    // holdRelease.ts) and by this placeholder never being <= now. Resolved
+    // later by POST /admin/hold-rules once someone sets that state's real
+    // business-day count (worker/routes/admin/holdRules.ts).
+    // `activeStates` now also carries any rule auto-created just above, so
+    // a state that was unknown when validateCetRow ran is treated as
+    // resolved here rather than falling into the pending branch.
+    const hasActiveRule = importMode === "HISTORICAL_BACKFILL" || v.hasActiveHoldRule || activeStates.has(v.state);
+    const rule = hasActiveRule && importMode !== "HISTORICAL_BACKFILL" ? pickEffectiveHoldRule(effectiveHoldRules, v.state, todayKey) : null;
 
-    let orderStatus: OrderStatus;
-    let queueEnteredAt: string | null = null;
+    // Shared with the manual "Add Order" endpoint — see
+    // worker/lib/holdEngine.ts's computeHoldOutcome doc comment for the
+    // exact 3-way branch this replaced (byte-for-byte behavior preserved,
+    // re-verified via a real local CET upload after this refactor).
+    // Hold counts forward from the customer's Order Date (Sale Date), not
+    // the day staff keyed the batch into CET (Sale Entry) — 2026-09-10, see
+    // resolveHoldStartDateKey. Sale Date is nullable in the CET schema, so
+    // fall back to Sale Entry (NOT NULL) when it's absent.
+    const outcome = computeHoldOutcome({
+      importMode,
+      hasActiveRule,
+      rule,
+      state: v.state,
+      holdStartDateKey: v.saleDate ?? v.saleEntryDate,
+      nowIso,
+    });
+    const { holdDays, eligibleShipAt, orderStatus, queueEnteredAt, pendingHoldRuleState } = outcome;
 
-    if (importMode === "HISTORICAL_BACKFILL") {
-      orderStatus = "HISTORICAL_UNRECONCILED";
-    } else if (holdDays <= 0) {
-      orderStatus = "READY_TO_SHIP";
-      queueEnteredAt = nowIso;
+    if (pendingHoldRuleState !== null) {
+      heldRows += 1;
+      pendingHoldRuleStates.add(v.state);
+      pendingHoldRuleRowNumbers.push(r.rowNumber);
+    } else if (orderStatus === "READY_TO_SHIP") {
       immediateQueueRows += 1;
-    } else {
-      orderStatus = "ON_HOLD";
+    } else if (orderStatus === "ON_HOLD") {
       heldRows += 1;
     }
 
@@ -337,10 +430,34 @@ importsRoutes.post("/cet", async (c) => {
       source_import_batch_id: importBatchId,
       source_row_number: r.rowNumber,
       raw_source_row: JSON.stringify(sourceRow?.rawSourceRow ?? {}),
+      pending_hold_rule_state: pendingHoldRuleState,
     });
   }
 
   const issueRows: NewImportIssueFields[] = [];
+
+  // Non-blocking now (see validateCetRow) — recorded here purely so the
+  // "N order(s) imported, but state(s) X/Y are waiting on a hold rule"
+  // notice has a real, queryable paper trail in import_issues too, not
+  // just the response payload from this one request.
+  for (const rowNumber of pendingHoldRuleRowNumbers) {
+    const inserted = orderInserts.find((o) => o.source_row_number === rowNumber);
+    if (!inserted) continue;
+    issueRows.push({
+      import_batch_id: importBatchId,
+      row_number: rowNumber,
+      contract_number: inserted.contract_number,
+      field_name: "State",
+      issue_code: "NO_HOLD_RULE",
+      severity: "MEDIUM",
+      message: `No active hold rule is configured for state "${inserted.state}" — order imported and held until one is set.`,
+      incoming_value: inserted.state_raw,
+      existing_order_id: null,
+      resolved_at: null,
+      resolved_by: null,
+      resolution_notes: null,
+    });
+  }
 
   for (const d of dedupeResult.duplicates) {
     issueRows.push({
@@ -352,8 +469,8 @@ importsRoutes.post("/cet", async (c) => {
       severity: d.issueCode === "CONFLICTING_DUPLICATE" ? "HIGH" : "MEDIUM",
       message:
         d.issueCode === "CONFLICTING_DUPLICATE"
-          ? `Row ${d.row.rowNumber} repeats Contract Number ${d.row.contractNumber} from row ${d.conflictsWithRowNumber} with different data. The first occurrence was kept.`
-          : `Row ${d.row.rowNumber} repeats Contract Number ${d.row.contractNumber} from row ${d.conflictsWithRowNumber}. Skipped.`,
+          ? `${d.row.value.purchaserName || "Row " + d.row.rowNumber} (Contract Number ${d.row.contractNumber}) appears twice in this file — row ${d.row.rowNumber} repeats row ${d.conflictsWithRowNumber} with different data. The first occurrence was kept.`
+          : `${d.row.value.purchaserName || "Row " + d.row.rowNumber} (Contract Number ${d.row.contractNumber}) appears twice in this file — row ${d.row.rowNumber} repeats row ${d.conflictsWithRowNumber}. Skipped.`,
       incoming_value: null,
       existing_order_id: null,
       resolved_at: null,
@@ -370,7 +487,7 @@ importsRoutes.post("/cet", async (c) => {
       field_name: null,
       issue_code: "DUPLICATE_EXISTING_ORDER",
       severity: "MEDIUM",
-      message: `Contract Number ${r.contractNumber} already exists. The existing order was preserved; this row was not imported.`,
+      message: `${existingNameByContractNumber.get(r.contractNumber) ?? (r.value.purchaserName || "This order")} (Contract Number ${r.contractNumber}) is already registered. The existing order was preserved; this row was not imported.`,
       incoming_value: null,
       existing_order_id: null,
       resolved_at: null,
@@ -460,10 +577,12 @@ importsRoutes.post("/cet", async (c) => {
     newValues: {
       totalRows,
       importedRows: orderInserts.length,
-      duplicateRows: issueRows.length,
+      duplicateRows: dedupeResult.duplicates.length + existingDuplicateRows.length,
       immediateQueueRows,
       heldRows,
       importMode,
+      pendingHoldRuleStates: [...pendingHoldRuleStates],
+      autoCreatedHoldRuleStates: autoCreatedHoldRules.map((r) => r.state),
     },
     correlationId,
   });
@@ -477,6 +596,37 @@ importsRoutes.post("/cet", async (c) => {
     errorRows: 0,
     immediateQueueRows,
     heldRows,
+    // Non-empty only when this file included order(s) for a state with no
+    // active hold rule yet — those orders were still imported (held,
+    // never shippable) rather than rejecting the whole file; the frontend
+    // uses this to prompt for each state's real hold period right away.
+    // Since 2026-09-01 an OPERATIONAL import auto-creates a 0-day rule
+    // instead, so this only ever fills for HISTORICAL_BACKFILL now.
+    pendingHoldRuleStates: [...pendingHoldRuleStates],
+    // States that had no hold rule and got one auto-created at the
+    // placeholder period by this import — surfaced so staff can review
+    // whether that state actually needs a real waiting period, rather than
+    // the rule appearing silently.
+    autoCreatedHoldRuleStates: autoCreatedHoldRules.map((r) => r.state),
+    autoCreatedHoldRuleDays: DEFAULT_AUTO_HOLD_BUSINESS_DAYS,
+    // Who was skipped, not just how many (2026-09-02 request). "already
+    // registered" carries the *existing* order's stored name where we have
+    // it, since that's the record the uploader would go looking for;
+    // "twice in this file" carries the name off the uploaded row itself.
+    duplicates: [
+      ...existingDuplicateRows.map((r) => ({
+        contractNumber: r.contractNumber,
+        name: existingNameByContractNumber.get(r.contractNumber) ?? (r.value.purchaserName || null),
+        reason: "ALREADY_REGISTERED" as const,
+        rowNumber: r.rowNumber,
+      })),
+      ...dedupeResult.duplicates.map((d) => ({
+        contractNumber: d.row.contractNumber,
+        name: d.row.value.purchaserName || null,
+        reason: "REPEATED_IN_FILE" as const,
+        rowNumber: d.row.rowNumber,
+      })),
+    ],
   });
 });
 

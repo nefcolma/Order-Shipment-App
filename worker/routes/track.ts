@@ -33,7 +33,12 @@ trackRoutes.get("/:contractNumber", async (c) => {
     return c.json({ error: "TOO_MANY_ATTEMPTS", message: "Too many attempts. Try again in a few minutes." }, 429);
   }
 
-  const order = await db.selectFrom("orders").selectAll().where("contract_number", "=", contractNumber).executeTakeFirst();
+  const order = await db
+    .selectFrom("orders")
+    .selectAll()
+    .where("contract_number", "=", contractNumber)
+    .where("deleted_at", "is", null)
+    .executeTakeFirst();
 
   await db
     .insertInto("track_lookup_attempts")

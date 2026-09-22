@@ -86,9 +86,25 @@ export interface ListShipmentsResult {
 // every recently-purchased label, which is what the manual "Sync now"
 // action's active-search pass needs, without a getShipment round-trip
 // per candidate.
-export function listPurchasedShipments(apiKey: string, pageSize = 100, beforeId?: string): Promise<ListShipmentsResult> {
+//
+// Real bug found 2026-09-08: EasyPost's own docs confirm `start_datetime`
+// defaults to 1 month ago when omitted — this endpoint was *always*
+// silently scoped to the last 30 days, regardless of how many pages were
+// requested. Raising MAX_SEARCH_PAGES (searchForNewLabels, in
+// shipmentsDashboard.ts) alone couldn't reach anything older than that;
+// confirmed directly against real production, where a full 30-day search
+// (1,693 shipments, `has_more: false` — the whole window, not a page
+// limit) still found zero matches for real stuck orders. `startDaysAgo`
+// now explicitly widens that window; the caller picks how far back based
+// on what it's searching for.
+export function listPurchasedShipments(apiKey: string, pageSize = 100, beforeId?: string, startDaysAgo = 30): Promise<ListShipmentsResult> {
   const beforeParam = beforeId ? `&before_id=${encodeURIComponent(beforeId)}` : "";
-  return request<ListShipmentsResult>(apiKey, "GET", `/shipments?purchased=true&page_size=${pageSize}${beforeParam}`);
+  const startDatetime = new Date(Date.now() - startDaysAgo * 86_400_000).toISOString();
+  return request<ListShipmentsResult>(
+    apiKey,
+    "GET",
+    `/shipments?purchased=true&page_size=${pageSize}&start_datetime=${encodeURIComponent(startDatetime)}${beforeParam}`,
+  );
 }
 
 export interface CreateWebhookResult {

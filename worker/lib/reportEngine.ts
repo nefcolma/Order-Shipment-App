@@ -42,10 +42,18 @@ export function buildCsvBuffer<T>(columns: ReportColumn<T>[], rows: T[]): ArrayB
  * For reports that don't fit the one-row-per-record column-mapper shape
  * above (e.g. a master row followed by variable-length item rows) — the
  * caller is responsible for header + sanitization; this just serializes.
+ *
+ * Written as the older BIFF8 (.xls) format, not OOXML (.xlsx) — 2026-09-15,
+ * explicit user requirement: Odoo (where these bulk-shipping files get
+ * imported) can't read the newer format. SheetJS's own cell-type handling
+ * (string vs number) is unaffected by the target `bookType` — only the
+ * final container format changes — so this carries no risk to the
+ * existing "Order Number stays a string, never a formatted number"
+ * convention (`bulkShippingReport.ts`) or any other cell value.
  */
 export function buildWorkbookBufferFromAoa(rows: unknown[][], sheetName: string): ArrayBuffer {
   const sheet = XLSX.utils.aoa_to_sheet(rows);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, sheet, sheetName.slice(0, 31));
-  return XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
+  return XLSX.write(wb, { type: "array", bookType: "biff8" }) as ArrayBuffer;
 }

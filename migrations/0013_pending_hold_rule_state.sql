@@ -1,0 +1,16 @@
+-- An order whose CET state has no active hold_rules row yet is imported
+-- anyway (explicit user request, 2026-08-28 — previously the whole file
+-- was rejected) but must never be allowed to ship until someone tells the
+-- app what that state's real hold period is. This column is the explicit
+-- marker for that: non-null (the state code itself) means "still waiting
+-- on a hold rule", cleared back to NULL once an admin creates one and the
+-- order's real hold_days_applied/eligible_ship_at get computed.
+--
+-- Deliberately its own dedicated column rather than inferring this from
+-- hold_rule_id IS NULL — that's already true for every HISTORICAL_BACKFILL
+-- order today (Masterlist-imported orders never set hold_rule_id at all),
+-- so reusing it here would make the midnight release Cron job and the new
+-- hold-rule "resolve pending orders" endpoint unable to tell "genuinely
+-- historical, nothing to do" apart from "actively blocked on a missing
+-- rule, must not ship".
+ALTER TABLE orders ADD COLUMN pending_hold_rule_state TEXT;

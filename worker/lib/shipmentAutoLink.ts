@@ -62,7 +62,12 @@ export function matchOrderForRecipient<T extends MatchableOrder>(candidates: T[]
 // Orders with no shipment row yet (still in For Shipping) — a match here
 // creates a brand-new shipments row.
 export async function getPreShipmentCandidates(db: Kysely<Database>): Promise<Order[]> {
-  return db.selectFrom("orders").selectAll().where("order_status", "in", ["ON_HOLD", "READY_TO_SHIP", "BATCHED"]).execute();
+  return db
+    .selectFrom("orders")
+    .selectAll()
+    .where("order_status", "in", ["ON_HOLD", "READY_TO_SHIP", "BATCHED"])
+    .where("deleted_at", "is", null)
+    .execute();
 }
 
 // Orders that already have a shipment row but no tracking number yet —
@@ -79,6 +84,7 @@ export async function getBlankShippedCandidates(db: Kysely<Database>): Promise<O
     .innerJoin("shipments", "shipments.order_id", "orders.id")
     .selectAll("orders")
     .where("shipments.tracking_number", "is", null)
+    .where("orders.deleted_at", "is", null)
     .execute();
 }
 

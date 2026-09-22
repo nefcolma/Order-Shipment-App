@@ -3,10 +3,7 @@ import type { ImportIssueCode } from "../db/types";
 
 export interface ValidationIssue {
   fieldName: string | null;
-  issueCode: Extract<
-    ImportIssueCode,
-    "MISSING_REQUIRED_FIELD" | "INVALID_DATE" | "INVALID_STATE" | "NO_HOLD_RULE" | "INVALID_ZIP"
-  >;
+  issueCode: Extract<ImportIssueCode, "MISSING_REQUIRED_FIELD" | "INVALID_DATE" | "INVALID_STATE" | "INVALID_ZIP">;
   message: string;
   incomingValue: string | null;
 }
@@ -37,19 +34,38 @@ export interface ValidatedOrderInput {
   specialComments: string;
   shippingRecipientName: string;
   shippingRecipientSource: "PURCHASER" | "BENEFICIARY";
+  /**
+   * false when `state` has no active hold_rules row — no longer a
+   * blocking issue (2026-08-28: explicit request to import these rows
+   * anyway, rather than rejecting the whole file), but the caller
+   * (worker/routes/imports.ts) still needs to know, so it can park the
+   * order on `pending_hold_rule_state` instead of computing a real hold
+   * period it doesn't actually have yet.
+   */
+  hasActiveHoldRule: boolean;
 }
 
 const ZIP_RE = /^\d{5}(-?\d{4})?$/;
 const STATE_RE = /^[A-Z]{2}$/;
 
 /**
- * shipping_recipient_name / _source: the spec leaves the actual
- * purchaser-vs-beneficiary mapping as an open business decision (never
- * confirmed — see docs/spec §14 item 3). Defaulting to purchaser (falling
- * back to beneficiary when purchaser is blank) is a reasonable interim
- * choice — most CET rows have a purchaser — but it's recorded per-order via
- * shipping_recipient_source specifically so it can be revisited/corrected in
- * bulk later without re-parsing anything.
+ * shipping_recipient_name / _source: originally defaulted to Purchaser,
+ * falling back to Beneficiary only when Purchaser was blank (the spec left
+ * this open — see docs/spec §14 item 3). Reversed 2026-09-17 per explicit
+ * business correction, confirmed against real production data first: of
+ * the 1,048 real CET-imported orders, 100% had Beneficiary data available,
+ * so the old rule meant Beneficiary was effectively never used, and 40 of
+ * those had a Beneficiary whose last name didn't even match the Purchaser's
+ * — a real, visible shipping-recipient error (e.g. Purchaser "Gruwell,
+ * Lesli" / Beneficiary "Wheeler, Kay Ellen", confirmed against the real
+ * Masterlist file, which itself tracks orders by the Beneficiary/decedent's
+ * name). "Purchaser" is frequently a funeral-home staff member entering
+ * orders for many different families/branches under one name (see the
+ * "62 pedidos" Combined/Individual note in CLAUDE.md) — not the actual
+ * shipping recipient. Beneficiary is now the default; Purchaser is only
+ * used when a row has no usable Beneficiary name at all. Still recorded
+ * per-order via shipping_recipient_source so it can be revisited/corrected
+ * in bulk later without re-parsing anything.
  */
 export function validateCetRow(
   row: CetRow,
@@ -105,14 +121,10 @@ export function validateCetRow(
       message: `"${row.stateRaw}" is not a valid 2-letter state code.`,
       incomingValue: row.stateRaw,
     });
-  } else if (!activeHoldRuleStates.has(row.state)) {
-    issues.push({
-      fieldName: "State",
-      issueCode: "NO_HOLD_RULE",
-      message: `No active hold rule is configured for state "${row.state}".`,
-      incomingValue: row.stateRaw,
-    });
   }
+  // A missing hold rule for an otherwise-valid state is deliberately NOT
+  // pushed to `issues` (would block the whole file) — see hasActiveHoldRule
+  // below instead.
 
   if (!row.primaryStreetAddress) {
     issues.push({
@@ -140,13 +152,13 @@ export function validateCetRow(
   }
 
   let shippingRecipientName = "";
-  let shippingRecipientSource: "PURCHASER" | "BENEFICIARY" = "PURCHASER";
-  if (row.purchaserName) {
-    shippingRecipientName = row.purchaserName;
-    shippingRecipientSource = "PURCHASER";
-  } else if (row.beneficiaryName || row.beneficiaryFirstName || row.beneficiaryLastName) {
+  let shippingRecipientSource: "PURCHASER" | "BENEFICIARY" = "BENEFICIARY";
+  if (row.beneficiaryName || row.beneficiaryFirstName || row.beneficiaryLastName) {
     shippingRecipientName = row.beneficiaryName || [row.beneficiaryFirstName, row.beneficiaryLastName].filter(Boolean).join(" ");
     shippingRecipientSource = "BENEFICIARY";
+  } else if (row.purchaserName) {
+    shippingRecipientName = row.purchaserName;
+    shippingRecipientSource = "PURCHASER";
   } else {
     issues.push({
       fieldName: "Purchaser Name / Beneficiary Name",
@@ -186,6 +198,7 @@ export function validateCetRow(
       specialComments: row.specialComments,
       shippingRecipientName,
       shippingRecipientSource,
+      hasActiveHoldRule: activeHoldRuleStates.has(row.state),
     },
   };
 }

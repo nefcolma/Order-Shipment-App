@@ -1,8 +1,16 @@
 import { useEffect, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { api, ApiError } from "../lib/api";
 import StatusBadge from "../components/StatusBadge";
-import { PRIMARY_STATES, isPrimaryState, type PrimaryState } from "../lib/primaryStates";
+import SplitShipmentLegend from "../components/SplitShipmentLegend";
+import { forShippingDisplayStatus } from "../lib/forShippingStatus";
+import DaysBeforeShipping from "../components/DaysBeforeShipping";
+import DeleteOrderButton from "../components/DeleteOrderButton";
+import RestoreOrderButton from "../components/RestoreOrderButton";
+import GenerateReportsPreviewModal from "../components/GenerateReportsPreviewModal";
+import { PRIMARY_STATES, type PrimaryState } from "../lib/primaryStates";
+import { formatDateMMDDYYYY } from "../lib/dateFormat";
+import { ExpandIcon } from "../components/icons";
 
 type TabKey = "for-shipping" | "shipped" | "removed-cancelled";
 
@@ -15,7 +23,6 @@ const TABS: { key: TabKey; label: string }[] = [
 // Common address/contact fields mirrored on every tab, matching the
 // user's own internal tracking workbook columns.
 interface CommonOrderFields {
-  billToName: string;
   shipToName: string;
   primary_street_address: string | null;
   city: string | null;
@@ -40,34 +47,11 @@ type StatusFilter = "ALL" | "PRE_TRANSIT" | "DELIVERED" | "UNKNOWN";
 // two can't silently drift apart.
 type StateFilter = "ALL" | PrimaryState | "OTHERS";
 
-function matchesGroupFilter(category: "SMART" | "LEGACY" | null | undefined, filter: GroupFilter): boolean {
-  if (filter === "ALL") return true;
-  if (filter === "GENERAL") return category == null;
-  return category === filter;
-}
-
-function matchesStatusFilter(status: string | null | undefined, filter: StatusFilter): boolean {
-  return filter === "ALL" || status === filter;
-}
-
-function matchesStateFilter(state: string, filter: StateFilter): boolean {
-  if (filter === "ALL") return true;
-  if (filter === "OTHERS") return !isPrimaryState(state);
-  return state === filter;
-}
-
-// Matches against whichever of Order Number / Tracking Number a row
-// actually has — Removed/Cancelled and For Shipping rows have no tracking
-// number field at all (no shipment yet), so the search there is
-// effectively Order-Number-only, which is correct for those tabs.
-function matchesSearch(
-  row: { orderNumber?: string | null; trackingNumber?: string | null },
-  query: string,
-): boolean {
-  const q = query.trim().toLowerCase();
-  if (!q) return true;
-  return (row.orderNumber ?? "").toLowerCase().includes(q) || (row.trackingNumber ?? "").toLowerCase().includes(q);
-}
+// Group/State/Status/Search used to be matched client-side here (see
+// worker/routes/shipmentsDashboard.ts's DashboardFilters note for why that
+// broke silently at real data scale) — filtering now happens server-side,
+// so the page just sends the current selections as query params and
+// renders whatever comes back.
 
 // Group/Status dropdowns plus a free-text search underneath them (per
 // explicit user request — "sube los filtros para que coloques debajo...
@@ -144,7 +128,7 @@ function FiltersBar({
         type="search"
         value={searchQuery}
         onChange={(e) => onSearchChange(e.target.value)}
-        placeholder="Search by Order Number or Tracking Number…"
+        placeholder="Search by name, Order Number, or Tracking Number…"
         style={{
           flex: "1 1 16rem",
           minWidth: "14rem",
@@ -158,6 +142,27 @@ function FiltersBar({
   );
 }
 
+const TAB_LABELS: Record<TabKey, string> = { "for-shipping": "For Shipping", shipped: "Shipped", "removed-cancelled": "Removed/Cancelled" };
+
+/** Shown only when the active tab's own search came back empty but the term matches a real order living on a different tab — see the effect that computes `result`. */
+function LocateHint({ activeTab, searchTerm, result }: { activeTab: TabKey; searchTerm: string; result: { forShipping: boolean; shipped: boolean; removedCancelled: boolean } }) {
+  const otherTabs = (Object.keys(TAB_LABELS) as TabKey[]).filter((key) => key !== activeTab && result[key === "for-shipping" ? "forShipping" : key === "shipped" ? "shipped" : "removedCancelled"]);
+  if (otherTabs.length === 0) return null;
+  return (
+    <div className="banner banner-warning">
+      No match for "{searchTerm}" in {TAB_LABELS[activeTab]} — found in:{" "}
+      {otherTabs.map((key, i) => (
+        <span key={key}>
+          {i > 0 && ", "}
+          <Link to={`/shipments-dashboard?tab=${key}`} style={{ fontWeight: 600 }}>
+            {TAB_LABELS[key]}
+          </Link>
+        </span>
+      ))}
+    </div>
+  );
+}
+
 interface ForShippingRow extends CommonOrderFields {
   id: string;
   contract_number: string;
@@ -166,11 +171,36 @@ interface ForShippingRow extends CommonOrderFields {
   order_status: string;
   daysBeforeShipping: number;
   forShippingToday: "Yes" | "Not Yet";
+  isSplitShipment: boolean;
+  hold_override_days: number | null;
+  hold_override_reason: string | null;
+}
+
+// 2026-09-21: whether a row is still genuinely blocked from shipping —
+// i.e. inside a real, not-yet-due wait. Previously every "can this be
+// selected/shipped" check here used the row's raw order_status === "ON_HOLD"
+// directly, which stayed true forever for a HISTORICAL_BACKFILL order (the
+// midnight release Cron only ever auto-releases OPERATIONAL orders — see
+// holdRelease.ts) even once its real Expected Ship Date had arrived or
+// passed. Those rows already display "Awaiting Shipment" (forShippingDisplayStatus
+// only shows "Hold" once daysBeforeShipping < 0, i.e. strictly overdue) —
+// so a day-0-or-later ON_HOLD row looked selectable but had its checkbox
+// disabled, the exact bug a user hit and had to work around by manually
+// cycling the status dropdown. `daysBeforeShipping <= 0` means the release
+// date has arrived or passed, at which point nothing legally blocks
+// shipping it even if its own order_status hasn't (and, for a backfilled
+// order, never will) catch up on its own.
+function isBlockedByHold(order: Pick<ForShippingRow, "order_status" | "daysBeforeShipping">): boolean {
+  return order.order_status === "ON_HOLD" && order.daysBeforeShipping > 0;
 }
 
 interface ForShippingResponse {
   todayDateKey: string;
   total: number;
+  // Always the true, unfiltered eligible-to-batch count (a separate count
+  // query server-side) — never shifts just because a display filter is
+  // active, unlike `orders`/`total` above which do reflect the filter.
+  readyToBatchCount: number;
   orders: ForShippingRow[];
 }
 
@@ -187,7 +217,14 @@ interface ShippedRow extends CommonOrderFields {
   normalized_status: string;
   combinedIndividual: "Combined" | "Individual";
   invoice_sent: "YES" | "NO" | null;
+  // The real Odoo invoice number this order resolved to on the Invoices
+  // page's own "Matched Order" column — null until a real invoice has
+  // been matched (Odoo sync + confirm, or a manual match). Read-only here
+  // by design: correcting a match happens on the Invoices page itself, so
+  // there's only ever one place that can set it.
+  invoiceNumber: string | null;
   sync_flag: SyncFlag;
+  isSplitShipment: boolean;
 }
 
 interface RemovedCancelledRow extends CommonOrderFields {
@@ -199,10 +236,18 @@ interface RemovedCancelledRow extends CommonOrderFields {
   updated_at: string;
   daysBeforeShipping: number;
   forShippingToday: "Yes" | "Not Yet";
+  // True only for the "Cancel" button's soft-cancelled source — a plain
+  // CANCELED status or a RETURN_TO_SENDER shipment has no clean "restore"
+  // semantic and never gets this.
+  canRestore: boolean;
 }
 
 export default function ShipmentsDashboardPage() {
-  const [params, setParams] = useSearchParams();
+  // Tab switching now lives entirely in the sidebar dropdown
+  // (SidebarNavGroup.tsx) — this page just reads whichever `?tab=` it was
+  // linked with, defaulting to For Shipping when absent (also what the
+  // sidebar's own "Shipments" parent link points at with no `?tab=`).
+  const [params] = useSearchParams();
   const requestedTab = params.get("tab") as TabKey | null;
   const activeTab: TabKey = TABS.some((t) => t.key === requestedTab) ? (requestedTab as TabKey) : "for-shipping";
 
@@ -215,6 +260,7 @@ export default function ShipmentsDashboardPage() {
   const [generating, setGenerating] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
   const [generateNotice, setGenerateNotice] = useState<string | null>(null);
+  const [previewOpen, setPreviewOpen] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [marking, setMarking] = useState(false);
   const [markError, setMarkError] = useState<string | null>(null);
@@ -227,60 +273,68 @@ export default function ShipmentsDashboardPage() {
   const [stateFilter, setStateFilter] = useState<StateFilter>("ALL");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
   const [searchQuery, setSearchQuery] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [readyToBatchCount, setReadyToBatchCount] = useState(0);
+  const [locateResult, setLocateResult] = useState<{ forShipping: boolean; shipped: boolean; removedCancelled: boolean } | null>(null);
 
-  const filteredForShipping =
-    forShipping?.filter(
-      (r) =>
-        matchesGroupFilter(r.category, groupFilter) &&
-        matchesStateFilter(r.state, stateFilter) &&
-        matchesSearch({ orderNumber: r.contract_number }, searchQuery),
-    ) ?? null;
-  const filteredShipped =
-    shipped?.filter(
-      (r) =>
-        matchesGroupFilter(r.category, groupFilter) &&
-        matchesStateFilter(r.state, stateFilter) &&
-        matchesStatusFilter(r.normalized_status, statusFilter) &&
-        matchesSearch({ orderNumber: r.contract_number, trackingNumber: r.tracking_number }, searchQuery),
-    ) ?? null;
-  const filteredRemovedCancelled =
-    removedCancelled?.filter(
-      (r) =>
-        matchesGroupFilter(r.category, groupFilter) &&
-        matchesStateFilter(r.state, stateFilter) &&
-        matchesSearch({ orderNumber: r.contract_number }, searchQuery),
-    ) ?? null;
+  // Group/State/Status/Search used to be applied client-side against
+  // whatever the initial, unfiltered fetch happened to contain. That broke
+  // silently once the Masterlist Backfill pushed total shipments past the
+  // backend's own LIST_LIMIT (500): a filter could only ever search inside
+  // the 500 most-recently-processed rows that actually reached the browser,
+  // not the true full set (confirmed 2026-08-27 — a real "31 in the By-state
+  // chart, 1 in the Shipped filter" report, root-caused to exactly this).
+  // Filters now travel to the backend as query params and the 3 endpoints
+  // apply them in SQL before their own LIMIT, so LIST_LIMIT only ever
+  // truncates *within* an already-correct, fully-filtered result — the
+  // state variables below are already filtered, no client-side re-filter
+  // step needed (kept the old names to avoid touching every call site).
+  const filteredForShipping = forShipping;
+  const filteredShipped = shipped;
+  const filteredRemovedCancelled = removedCancelled;
 
-  // Mirrors the backend's own eligibility check for POST /shipping-batches
-  // (order_status = READY_TO_SHIP with a category, not already reserved) —
-  // computed from data already on the page rather than a new endpoint, so
-  // staff can see up front whether there's anything to batch instead of
-  // discovering it only after clicking and getting the "no eligible
-  // orders" error (a recurring point of confusion — see CLAUDE.md).
-  const eligibleForBatchCount = (forShipping ?? []).filter((r) => r.order_status === "READY_TO_SHIP" && r.category != null).length;
-
-  function setActiveTab(tab: TabKey) {
-    setParams((prev) => {
-      const next = new URLSearchParams(prev);
-      next.set("tab", tab);
-      return next;
-    });
-  }
+  // Search is debounced so typing doesn't fire a request per keystroke;
+  // Group/State/Status refetch immediately on change (a single select
+  // isn't rapid-fire the way typing is).
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(searchQuery.trim()), 300);
+    return () => clearTimeout(t);
+  }, [searchQuery]);
 
   function load() {
     setError(false);
+    const common = new URLSearchParams();
+    if (groupFilter !== "ALL") common.set("group", groupFilter);
+    if (stateFilter !== "ALL") common.set("state", stateFilter);
+    if (debouncedSearch) common.set("search", debouncedSearch);
+    const shippedParams = new URLSearchParams(common);
+    if (statusFilter !== "ALL") shippedParams.set("status", statusFilter);
+
+    // Only the tab actually on screen is fetched. This page used to load
+    // all three on every visit, every filter change and every (debounced)
+    // search keystroke — measured at roughly 40,000 D1 rows_read per
+    // interaction against real production data, which is what exhausted
+    // the account's 5,000,000/day free-tier budget and started failing
+    // every read-incurring query app-wide (see migration 0014).
+    //
+    // For Shipping is always fetched even when another tab is active: it's
+    // the cheap one (~1,248 rows read, fully indexed) and the page header's
+    // "Total" / "N ready to batch" read from its payload on every tab.
     Promise.all([
-      api.get<ForShippingResponse>("/shipments-dashboard/for-shipping"),
-      api.get<ShippedRow[]>("/shipments-dashboard/shipped"),
-      api.get<RemovedCancelledRow[]>("/shipments-dashboard/removed-cancelled"),
+      api.get<ForShippingResponse>(`/shipments-dashboard/for-shipping?${common}`),
+      activeTab === "shipped" ? api.get<ShippedRow[]>(`/shipments-dashboard/shipped?${shippedParams}`) : Promise.resolve(null),
+      activeTab === "removed-cancelled"
+        ? api.get<RemovedCancelledRow[]>(`/shipments-dashboard/removed-cancelled?${common}`)
+        : Promise.resolve(null),
       api.get<{ lastRunAt: string | null; lastDetail: string | null }>("/shipments-dashboard/sync-status"),
     ])
       .then(([fs, sh, rc, sync]) => {
         setForShipping(fs.orders);
         setTodayDateKey(fs.todayDateKey);
         setForShippingTotal(fs.total);
-        setShipped(sh);
-        setRemovedCancelled(rc);
+        setReadyToBatchCount(fs.readyToBatchCount);
+        if (sh) setShipped(sh);
+        if (rc) setRemovedCancelled(rc);
         setLastSyncAt(sync.lastRunAt);
         setLastSyncDetail(sync.lastDetail);
       })
@@ -289,7 +343,31 @@ export default function ShipmentsDashboardPage() {
 
   useEffect(() => {
     load();
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, groupFilter, stateFilter, statusFilter, debouncedSearch]);
+
+  // Real gap reported 2026-09-07: search is scoped to whichever tab is on
+  // screen — a term matching a real order sitting in a *different* tab
+  // (e.g. an already-Shipped order searched from For Shipping) correctly
+  // comes back empty here, which reads as "the order doesn't exist" even
+  // though it does. Only fires when the active tab's own search already
+  // came back empty, so this never doubles the normal per-keystroke load.
+  useEffect(() => {
+    setLocateResult(null);
+    if (!debouncedSearch) return;
+    const currentRows = activeTab === "for-shipping" ? forShipping : activeTab === "shipped" ? shipped : removedCancelled;
+    if (currentRows === null || currentRows.length > 0) return;
+    let cancelled = false;
+    api
+      .get<{ forShipping: boolean; shipped: boolean; removedCancelled: boolean }>(`/shipments-dashboard/locate?q=${encodeURIComponent(debouncedSearch)}`)
+      .then((res) => {
+        if (!cancelled) setLocateResult(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, debouncedSearch, forShipping, shipped, removedCancelled]);
 
   // Individual downloads, one <a download> click per report file, staggered
   // slightly — per explicit user preference for separate files over a ZIP.
@@ -309,12 +387,20 @@ export default function ShipmentsDashboardPage() {
     });
   }
 
-  async function handleGenerateAndDownload() {
+  // The actual generate-and-download call, now optionally scoped to a
+  // staff-approved subset of the eligible orders (the preview/deselect
+  // flow below). Only closes the preview modal on success — a failed
+  // approved-generate leaves it open with the error visible so the user
+  // doesn't have to re-pick their selection from scratch.
+  async function runGenerate(approvedOrderIds?: string[]) {
     setGenerating(true);
     setGenerateError(null);
     setGenerateNotice(null);
     try {
-      const batch = await api.post<{ id: string; reused?: boolean; reusedMessage?: string }>("/shipping-batches", {});
+      const batch = await api.post<{ id: string; reused?: boolean; reusedMessage?: string; skippedNoLongerEligibleCount?: number }>(
+        "/shipping-batches",
+        approvedOrderIds ? { approved_order_ids: approvedOrderIds } : {},
+      );
       const detail = await api.get<{ business_date: string; batch_number: string; reports: { id: string; template_key: string }[] }>(
         `/shipping-batches/${batch.id}`,
       );
@@ -322,18 +408,94 @@ export default function ShipmentsDashboardPage() {
         setGenerateNotice("No report files were generated — there may be nothing eligible to ship right now.");
       } else {
         downloadReportsIndividually(batch.id, detail.reports, detail.business_date);
+        const skippedNote =
+          batch.skippedNoLongerEligibleCount && batch.skippedNoLongerEligibleCount > 0
+            ? ` ${batch.skippedNoLongerEligibleCount} approved order(s) were no longer eligible and were skipped.`
+            : "";
         setGenerateNotice(
           batch.reused
             ? (batch.reusedMessage ?? "This report was generated previously — it doesn't include new orders.")
-            : `Downloading ${detail.reports.length} report file(s), dated ${detail.business_date}. If your browser asks to allow multiple downloads, choose Allow.`,
+            : `Downloading ${detail.reports.length} report file(s), dated ${detail.business_date}. If your browser asks to allow multiple downloads, choose Allow.${skippedNote}`,
         );
       }
+      setPreviewOpen(false);
       load();
     } catch (err) {
       setGenerateError(err instanceof ApiError ? err.message : "Could not generate the reports.");
     } finally {
       setGenerating(false);
     }
+  }
+
+  // Fresh, on-the-fly download of the 4 report files for orders actually
+  // marked shipped today (a shipment row created on/after Central midnight
+  // today), streamed straight from the server — no batch, no order-status
+  // change. This is what "Generate & download reports" does when there are
+  // no unbatched READY_TO_SHIP orders to batch, which is the normal case:
+  // staff ship almost everything via bulk "mark as shipped", which never
+  // goes through the batch pipeline. Before this, that path re-served the
+  // most recent old batch, whose report files were orphaned in a previous
+  // R2 bucket and 404'd ("Failed - No file" on every one), and were dated
+  // weeks ago rather than today.
+  async function downloadTodaysShipmentReports() {
+    setGenerating(true);
+    setGenerateError(null);
+    setGenerateNotice(null);
+    try {
+      // Logs this download into Report History (one row per business date,
+      // updated in place on a repeat click the same day) before actually
+      // fetching the files — added 2026-09-15, since this whole path used
+      // to be a pure read with no DB/R2 writes at all, silently leaving
+      // Report History stale once it became the button's common case.
+      await api.post("/shipping-batches/todays-report/persist", {});
+
+      const manifest = await api.get<{
+        businessDate: string;
+        totalOrders: number;
+        skippedUncategorizedCount: number;
+        files: { templateKey: string; rowCount: number }[];
+      }>("/shipping-batches/todays-report");
+
+      manifest.files.forEach((file, i) => {
+        setTimeout(() => {
+          const a = document.createElement("a");
+          a.href = `/api/v1/shipping-batches/todays-report/${file.templateKey}`;
+          a.download = `${file.templateKey}_${manifest.businessDate}.xls`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        }, i * 250);
+      });
+
+      const skippedNote =
+        manifest.skippedUncategorizedCount > 0
+          ? ` ${manifest.skippedUncategorizedCount} order(s) without a Smart/Legacy category were left out.`
+          : "";
+      setGenerateNotice(
+        `Downloading 4 report file(s) for ${manifest.totalOrders} order(s) marked shipped today (${manifest.businessDate}). If your browser asks to allow multiple downloads, choose Allow.${skippedNote}`,
+      );
+      load();
+    } catch (err) {
+      setGenerateError(err instanceof ApiError ? err.message : "Could not generate today's shipment reports.");
+    } finally {
+      setGenerating(false);
+    }
+  }
+
+  // "Generate & download reports":
+  //  - if there ARE unbatched READY_TO_SHIP orders, open the review-and-
+  //    deselect step first (added per explicit request) so staff can catch
+  //    an order that shouldn't ship today before it's actually batched;
+  //  - otherwise (the normal case) just download the 4 files for what was
+  //    actually shipped today.
+  async function handleGenerateAndDownload() {
+    if (readyToBatchCount === 0) {
+      await downloadTodaysShipmentReports();
+      return;
+    }
+    setGenerateError(null);
+    setGenerateNotice(null);
+    setPreviewOpen(true);
   }
 
   function toggleSelected(id: string) {
@@ -345,16 +507,36 @@ export default function ShipmentsDashboardPage() {
     });
   }
 
-  // ON_HOLD rows are shown for visibility but can't be shipped — shipping
-  // something still legally on hold would violate the state hold period
-  // this app enforces — so select-all only ever picks up shippable rows.
+  // Still-genuinely-on-hold rows are shown for visibility but can't be
+  // shipped — shipping something still inside a real, not-yet-due wait
+  // would violate the state hold period this app enforces — so select-all
+  // only ever picks up shippable rows (see isBlockedByHold's own doc
+  // comment for why this isn't just raw order_status !== "ON_HOLD").
   function toggleSelectAll() {
     setSelectedIds((prev) => {
-      const shippable = (filteredForShipping ?? []).filter((r) => r.order_status !== "ON_HOLD");
+      const shippable = (filteredForShipping ?? []).filter((r) => !isBlockedByHold(r));
       if (shippable.length === 0) return prev;
       const allSelected = shippable.every((r) => prev.has(r.id));
       return allSelected ? new Set() : new Set(shippable.map((r) => r.id));
     });
+  }
+
+  // 2026-09-22: narrowed per explicit real-production report — the old
+  // "daysBeforeShipping <= 0" rule (due today OR overdue) was scooping up
+  // genuinely Hold-badged rows too (e.g. the preserved historical book/urn
+  // holds, which sit at very negative days but display "Hold", not
+  // "Awaiting Shipment" — they're deliberately not auto-releasable and
+  // need individual review, not a bulk "ship today" sweep). "Today's
+  // orders" now means exactly what it says: badge is "Awaiting Shipment"
+  // (never "Hold", overdue or manually re-held) AND daysBeforeShipping is
+  // exactly 0 — not overdue, not future-dated. forShippingDisplayStatus is
+  // the same badge logic the Order Status column itself renders, so this
+  // can never disagree with what's on screen.
+  function selectTodaysOrders() {
+    const todays = (filteredForShipping ?? []).filter(
+      (r) => !isBlockedByHold(r) && forShippingDisplayStatus(r) !== "Hold" && r.daysBeforeShipping === 0,
+    );
+    setSelectedIds(new Set(todays.map((r) => r.id)));
   }
 
   // "Ship Today's Orders" acts on whatever is checked — appears only once
@@ -396,7 +578,7 @@ export default function ShipmentsDashboardPage() {
       }>("/shipments-dashboard/refresh-tracking", {});
       setSyncNotice(
         `Checked ${res.checkedTracked} tracked shipment(s) + ${res.checkedRecent} recent EasyPost label(s) — ${res.updatedCount} updated.` +
-          (res.pageLimitReached ? " Stopped after checking the 1,000 most recent EasyPost labels — some orders may still be further back." : ""),
+          (res.pageLimitReached ? " Stopped after checking the 10,000 most recent EasyPost labels — some orders may still be further back." : ""),
       );
       if (res.listError) setSyncError(`Resynced known shipments, but couldn't search for a label match: ${res.listError}`);
       load();
@@ -432,8 +614,17 @@ export default function ShipmentsDashboardPage() {
           )}
           {activeTab === "shipped" && (
             <>
-              <span className="ui-label" title="Orders with status 'Awaiting Shipment' that aren't already reserved in a batch">
-                {eligibleForBatchCount} order(s) ready to batch
+              <span
+                className="ui-label"
+                title={
+                  readyToBatchCount > 0
+                    ? "Orders with status 'Awaiting Shipment' that aren't already reserved in a batch"
+                    : "No orders waiting to be batched — the button downloads the 4 reports for orders marked shipped today"
+                }
+              >
+                {readyToBatchCount > 0
+                  ? `${readyToBatchCount} order(s) ready to batch`
+                  : "Reports cover orders shipped today"}
               </span>
               <button type="button" className="btn btn-primary" onClick={handleGenerateAndDownload} disabled={generating}>
                 {generating ? "Generating…" : "Generate & download reports"}
@@ -455,6 +646,8 @@ export default function ShipmentsDashboardPage() {
         onSearchChange={setSearchQuery}
       />
 
+      {debouncedSearch && locateResult && <LocateHint activeTab={activeTab} searchTerm={debouncedSearch} result={locateResult} />}
+
       {activeTab === "for-shipping" && (
         <div className="row" style={{ justifyContent: "space-between" }}>
           <div className="row">
@@ -466,6 +659,14 @@ export default function ShipmentsDashboardPage() {
             )}
           </div>
           <div className="row">
+            <button
+              type="button"
+              className="btn"
+              onClick={selectTodaysOrders}
+              title="Selects only Awaiting Shipment rows due exactly today (Days before shipping = 0) — never a Hold row."
+            >
+              Select Today's Orders
+            </button>
             {selectedIds.size > 0 && (
               <button type="button" className="btn btn-primary" onClick={handleShipSelected} disabled={marking}>
                 {marking ? "Shipping…" : "Ship Today's Orders"}
@@ -499,21 +700,18 @@ export default function ShipmentsDashboardPage() {
               />
             )}
             {activeTab === "shipped" && <ShippedTable rows={filteredShipped} onChanged={load} />}
-            {activeTab === "removed-cancelled" && <RemovedCancelledTable rows={filteredRemovedCancelled} />}
-          </div>
-          <div className="sheet-tabs">
-            {TABS.map((tab) => (
-              <button
-                key={tab.key}
-                type="button"
-                className={`sheet-tab${activeTab === tab.key ? " active" : ""}`}
-                onClick={() => setActiveTab(tab.key)}
-              >
-                {tab.label}
-              </button>
-            ))}
+            {activeTab === "removed-cancelled" && <RemovedCancelledTable rows={filteredRemovedCancelled} onChanged={load} />}
           </div>
         </div>
+      )}
+
+      {previewOpen && (
+        <GenerateReportsPreviewModal
+          onClose={() => setPreviewOpen(false)}
+          onApprove={(approvedOrderIds) => runGenerate(approvedOrderIds)}
+          generating={generating}
+          error={generateError}
+        />
       )}
     </div>
   );
@@ -529,33 +727,180 @@ function Loading() {
   );
 }
 
+/**
+ * "Expected Ship Date" cell on For Shipping — click to open the same
+ * inline date + reason + Confirm/Back pattern already used by
+ * ForShippingStatusCell and DeleteOrderButton, since the backend requires
+ * a reason (an unexplained date change on this field would be hard to
+ * make sense of later from the audit log alone).
+ */
+function EditableExpectedShipDate({ orderId, value, onChanged }: { orderId: string; value: string; onChanged: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [date, setDate] = useState("");
+  const [reason, setReason] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function confirm() {
+    if (!date || !reason.trim()) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await api.patch(`/orders/${orderId}/eligible-ship-date`, { date, reason: reason.trim() });
+      setOpen(false);
+      onChanged();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not update the expected ship date.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (!open) {
+    return (
+      <button
+        type="button"
+        className="btn"
+        title="Click to edit the Expected Ship Date"
+        onClick={() => {
+          setOpen(true);
+          setDate(value.slice(0, 10));
+          setReason("");
+          setError(null);
+        }}
+      >
+        {formatDateMMDDYYYY(value)}
+      </button>
+    );
+  }
+
+  return (
+    <div
+      className="stack"
+      style={{ gap: "0.25rem", padding: "0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)", minWidth: "14rem" }}
+    >
+      <input
+        type="date"
+        autoFocus
+        value={date}
+        onChange={(e) => setDate(e.target.value)}
+        style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+      />
+      <input
+        placeholder="Reason (required)"
+        value={reason}
+        onChange={(e) => setReason(e.target.value)}
+        style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+      />
+      {error && <div style={{ color: "var(--color-danger)", fontSize: "0.8rem" }}>{error}</div>}
+      <div className="row" style={{ gap: "0.35rem" }}>
+        <button type="button" className="btn btn-primary" disabled={saving || !date || !reason.trim()} onClick={confirm}>
+          {saving ? "Saving…" : "Confirm"}
+        </button>
+        <button type="button" className="btn" onClick={() => setOpen(false)} disabled={saving}>
+          Back
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /** Free-text "Remarks" cell — saves on blur/Enter, used across every tab. */
+// The single-line input clips anything longer than ~10rem, which is most
+// of the way to unreadable once a real remark runs a full sentence or two
+// (2026-09-07 explicit report — screenshots showed "Mary Shipped the l…",
+// "Imminet- ship book…"). The expand button opens a real textarea, wide
+// enough to read the whole thing, positioned as a popover so it doesn't
+// disrupt the table's row height for every other (usually short) remark.
 function EditableRemarks({ orderId, value }: { orderId: string; value: string | null }) {
   const [text, setText] = useState(value ?? "");
   const [saving, setSaving] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [expandedText, setExpandedText] = useState(value ?? "");
 
-  async function save() {
-    if (text === (value ?? "")) return;
+  async function save(next: string) {
+    if (next === (value ?? "")) return;
     setSaving(true);
     try {
-      await api.patch(`/orders/${orderId}/remarks`, { special_comments: text });
+      await api.patch(`/orders/${orderId}/remarks`, { special_comments: next });
     } finally {
       setSaving(false);
     }
   }
 
   return (
-    <input
-      value={text}
-      disabled={saving}
-      placeholder="Add a note…"
-      onChange={(e) => setText(e.target.value)}
-      onBlur={save}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-      }}
-      style={{ width: "10rem", padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
-    />
+    <div className="row" style={{ position: "relative", gap: "0.25rem", flexWrap: "nowrap" }}>
+      <input
+        value={text}
+        disabled={saving}
+        placeholder="Add a note…"
+        title={text || undefined}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={() => save(text)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+        }}
+        style={{ width: "10rem", padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
+      />
+      <button
+        type="button"
+        className="btn"
+        title="View full remarks"
+        aria-label="View full remarks"
+        style={{ padding: "0.25rem 0.4rem" }}
+        onClick={() => {
+          setExpandedText(text);
+          setExpanded(true);
+        }}
+      >
+        <ExpandIcon />
+      </button>
+      {expanded && (
+        <div
+          className="card stack"
+          style={{
+            position: "absolute",
+            top: "100%",
+            // Opens toward the left (anchored by its right edge), not the
+            // right — Remarks sits near the right side of a wide table, so
+            // growing rightward pushed the popover off-screen and needed a
+            // horizontal scroll to read (2026-09-08 explicit report).
+            // Growing left stays over columns already scrolled into view.
+            right: 0,
+            zIndex: 20,
+            width: "22rem",
+            marginTop: "0.25rem",
+            background: "var(--color-surface)",
+            boxShadow: "0 4px 16px rgba(0,0,0,0.18)",
+          }}
+        >
+          <textarea
+            autoFocus
+            value={expandedText}
+            onChange={(e) => setExpandedText(e.target.value)}
+            rows={5}
+            style={{ width: "100%", padding: "0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)", font: "inherit", resize: "vertical" }}
+          />
+          <div className="row" style={{ gap: "0.35rem" }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={saving}
+              onClick={async () => {
+                setText(expandedText);
+                await save(expandedText);
+                setExpanded(false);
+              }}
+            >
+              {saving ? "Saving…" : "Save"}
+            </button>
+            <button type="button" className="btn" onClick={() => setExpanded(false)} disabled={saving}>
+              Close
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -608,7 +953,19 @@ function EditableInvoiceStatus({ orderId, value }: { orderId: string; value: "YE
 // status immediately); re-applying Hold additionally needs a new release
 // date, since otherwise the midnight job would just release it again on
 // its next tick.
-function ForShippingStatusCell({ order, onChanged }: { order: ForShippingRow; onChanged: () => void }) {
+function ForShippingStatusCell({
+  order,
+  onChanged,
+  isMenuOpen,
+  onToggleMenu,
+  onCloseMenu,
+}: {
+  order: ForShippingRow;
+  onChanged: () => void;
+  isMenuOpen: boolean;
+  onToggleMenu: () => void;
+  onCloseMenu: () => void;
+}) {
   const [pendingStatus, setPendingStatus] = useState<"ON_HOLD" | "READY_TO_SHIP" | null>(null);
   const [reason, setReason] = useState("");
   const [releaseDate, setReleaseDate] = useState("");
@@ -616,10 +973,41 @@ function ForShippingStatusCell({ order, onChanged }: { order: ForShippingRow; on
   const [error, setError] = useState<string | null>(null);
 
   const isBatched = order.order_status === "BATCHED";
-  const currentValue: "ON_HOLD" | "READY_TO_SHIP" = order.order_status === "ON_HOLD" ? "ON_HOLD" : "READY_TO_SHIP";
+  // 2026-09-17, corrected three times the same day. A real <select> was
+  // tried first — impossible to get right, because a native <select>'s
+  // CLOSED state can only ever show the text of whichever <option> is
+  // currently selected. Putting the smart label (forShippingDisplayStatus
+  // — "Hold" only when genuinely overdue or deliberately re-held,
+  // "Awaiting Shipment" for a routine not-yet-due wait) on the ON_HOLD
+  // <option> itself made the OPEN dropdown show two IDENTICAL "Awaiting
+  // Shipment" entries for the very common routine-wait case. Making that
+  // option always literally say "Hold" fixed the open list but broke the
+  // CLOSED display instead — every ON_HOLD row, routine or not, then
+  // showed "Hold". A styled-button-plus-menu (the next attempt) fixed
+  // both, using the row's REAL order_status to decide the one offered
+  // action ("Release now" whenever order_status is ON_HOLD, "Put on Hold"
+  // otherwise) — but that meant a routine-wait row (badge: "Awaiting
+  // Shipment", since it isn't overdue or flagged) still offered "Release
+  // now", which read as contradicting its own badge from the user's own
+  // seat: "it says Awaiting Shipment, why is Hold not the option here?"
+  //
+  // This version drives the action from the BADGE instead of the raw
+  // status: badge "Hold" → "Release now" (unchanged — always a plain
+  // release, whether the hold is overdue or a prior manual flag). Badge
+  // "Awaiting Shipment" → "Put on Hold", even when the order is already
+  // ON_HOLD (routine, not yet flagged) — the backend's ON_HOLD-target
+  // branch now accepts that case too (previously it 409'd unless the
+  // order was exactly READY_TO_SHIP), turning a routine wait into a real,
+  // reason-and-dated manual hold. That also means `target` can legally
+  // equal the row's current `order_status` (re-flagging a routine hold in
+  // place isn't a no-op), so this cell no longer blocks same-value calls.
+  const badgeLabel = forShippingDisplayStatus(order);
+  const badgeClass = badgeLabel === "Hold" ? "badge-hold" : "badge-ready";
+  const target: "ON_HOLD" | "READY_TO_SHIP" = badgeLabel === "Hold" ? "READY_TO_SHIP" : "ON_HOLD";
+  const actionLabel = target === "ON_HOLD" ? "Put on Hold" : "Release now";
 
   function startChange(next: "ON_HOLD" | "READY_TO_SHIP") {
-    if (next === currentValue) return;
+    onCloseMenu();
     setPendingStatus(next);
     setReason("");
     setReleaseDate("");
@@ -647,16 +1035,25 @@ function ForShippingStatusCell({ order, onChanged }: { order: ForShippingRow; on
 
   return (
     <div className="stack" style={{ gap: "0.35rem" }}>
-      <select
-        value={currentValue}
-        disabled={isBatched}
-        title={isBatched ? "Already reserved in a shipping batch — void the batch first to change its status." : undefined}
-        onChange={(e) => startChange(e.target.value as "ON_HOLD" | "READY_TO_SHIP")}
-        style={{ padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
-      >
-        <option value="ON_HOLD">Hold</option>
-        <option value="READY_TO_SHIP">Awaiting Shipment</option>
-      </select>
+      <div style={{ position: "relative", display: "inline-block" }}>
+        <button
+          type="button"
+          className={`badge ${badgeClass} status-dropdown-trigger`}
+          disabled={isBatched}
+          title={isBatched ? "Already reserved in a shipping batch — void the batch first to change its status." : undefined}
+          onClick={onToggleMenu}
+        >
+          {badgeLabel}
+          <span className="status-dropdown-caret" aria-hidden="true">▾</span>
+        </button>
+        {isMenuOpen && !isBatched && (
+          <div className="status-dropdown-menu">
+            <button type="button" className="status-dropdown-item" onClick={() => startChange(target)}>
+              {actionLabel}
+            </button>
+          </div>
+        )}
+      </div>
       {pendingStatus && (
         <div
           className="stack"
@@ -710,69 +1107,93 @@ function ForShippingTable({
   onToggleAll: () => void;
   onStatusChanged: () => void;
 }) {
+  // Which row's Order Status dropdown is open, if any — lifted up here
+  // (rather than local state inside ForShippingStatusCell) so opening one
+  // row's menu always closes any other row's still-open menu, instead of
+  // several staying open across the table at once (2026-09-17 report).
+  const [openStatusMenuId, setOpenStatusMenuId] = useState<string | null>(null);
   if (!rows) return <Loading />;
   if (rows.length === 0) return <div className="empty-state">No orders waiting to ship.</div>;
-  const shippable = rows.filter((r) => r.order_status !== "ON_HOLD");
+  const shippable = rows.filter((r) => !isBlockedByHold(r));
   const allSelected = shippable.length > 0 && shippable.every((r) => selectedIds.has(r.id));
   return (
     <div className="stack" style={{ padding: "0.75rem 0 0" }}>
-      <table className="data-table">
+      <table className="data-table sticky-col-checkbox-ordernum-name">
         <thead>
           <tr>
             <th>
               <input type="checkbox" checked={allSelected} onChange={onToggleAll} />
             </th>
-            <th>Bill To - Name</th>
+            <th>Order Number</th>
+            <th>Ship To - Name</th>
             <th>Order Date</th>
             <th>Expected Ship Date</th>
             <th>Days before shipping</th>
-            <th>For shipping today?</th>
             <th>Order Status</th>
-            <th>Order Number</th>
             <th>Ship To Address 1</th>
             <th>Ship To City</th>
             <th>Ship To State</th>
             <th>Ship To Country</th>
-            <th>Ship To - Name</th>
             <th>ZIP Code</th>
             <th>Phone Number</th>
             <th>Remarks</th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody>
           {rows.map((r) => {
-            const onHold = r.order_status === "ON_HOLD";
+            const blockedByHold = isBlockedByHold(r);
             return (
-              <tr key={r.id}>
+              <tr key={r.id} className={r.isSplitShipment ? "row-split-shipment" : undefined}>
                 <td>
                   <input
                     type="checkbox"
                     checked={selectedIds.has(r.id)}
-                    disabled={onHold}
-                    title={onHold ? "Still within its state hold period — can't be shipped yet." : undefined}
+                    disabled={blockedByHold}
+                    title={blockedByHold ? "Still within its state hold period — can't be shipped yet." : undefined}
                     onChange={() => onToggle(r.id)}
                   />
                 </td>
-                <td>{r.billToName}</td>
-                <td>{r.sale_date ?? "—"}</td>
-                <td>{r.eligible_ship_at.slice(0, 10)}</td>
-                <td>{r.daysBeforeShipping}</td>
-                <td>{r.forShippingToday}</td>
-                <td><ForShippingStatusCell order={r} onChanged={onStatusChanged} /></td>
                 <td>{r.contract_number}</td>
+                <td>{r.shipToName}</td>
+                <td>{r.sale_date ? formatDateMMDDYYYY(r.sale_date) : "—"}</td>
+                <td><EditableExpectedShipDate orderId={r.id} value={r.eligible_ship_at} onChanged={onStatusChanged} /></td>
+                <td><DaysBeforeShipping value={r.daysBeforeShipping} /></td>
+                <td>
+                  <ForShippingStatusCell
+                    order={r}
+                    onChanged={onStatusChanged}
+                    isMenuOpen={openStatusMenuId === r.id}
+                    onToggleMenu={() => setOpenStatusMenuId((cur) => (cur === r.id ? null : r.id))}
+                    onCloseMenu={() => setOpenStatusMenuId(null)}
+                  />
+                </td>
                 <td>{r.primary_street_address ?? "—"}</td>
                 <td>{r.city ?? "—"}</td>
                 <td>{r.state}</td>
                 <td>{r.shipToCountry}</td>
-                <td>{r.shipToName}</td>
                 <td>{r.zip ?? "—"}</td>
                 <td>{r.primary_phone_raw ?? "—"}</td>
                 <td><EditableRemarks orderId={r.id} value={r.special_comments} /></td>
+                <td className="row" style={{ flexWrap: "nowrap", gap: "0.25rem" }}>
+                  <DeleteOrderButton
+                    orderId={r.id}
+                    onDeleted={onStatusChanged}
+                    disabledReason={r.order_status === "BATCHED" ? "Reserved in a shipping batch — void the batch first." : undefined}
+                  />
+                  <DeleteOrderButton
+                    orderId={r.id}
+                    onDeleted={onStatusChanged}
+                    kind="CANCELLED"
+                    disabledReason={r.order_status === "BATCHED" ? "Reserved in a shipping batch — void the batch first." : undefined}
+                  />
+                </td>
               </tr>
             );
           })}
         </tbody>
       </table>
+      <SplitShipmentLegend show={rows.some((r) => r.isSplitShipment)} />
     </div>
   );
 }
@@ -834,26 +1255,32 @@ function ShippedTable({ rows, onChanged }: { rows: ShippedRow[] | null; onChange
   if (!rows) return <Loading />;
   if (rows.length === 0) return <div className="empty-state">No shipped orders yet.</div>;
 
+  // Submitting a blank tracking number is a real, deliberate action here —
+  // not a no-op — it deletes the shipment and sends the order back to For
+  // Shipping (see the backend's own comment on this branch), so this is
+  // never disabled just because the field happens to be empty.
   async function submitTrackingNumber(shipmentId: string) {
-    if (!trackingInput.trim()) return;
     setSaving(true);
     setRowError(null);
     try {
-      const res = await api.patch<{ easypostRegistered: boolean; easypostError: string | null; syncedCombinedCount: number }>(
-        `/shipments/${shipmentId}/tracking-number`,
-        { tracking_number: trackingInput.trim(), carrier: carrierInput.trim() || undefined },
-      );
+      const res = await api.patch<
+        { reverted: true; orderId: string } | { easypostRegistered: boolean; easypostError: string | null; syncedCombinedCount: number }
+      >(`/shipments/${shipmentId}/tracking-number`, { tracking_number: trackingInput.trim(), carrier: carrierInput.trim() || undefined });
       setEditingOrderId(null);
       setTrackingInput("");
       setCarrierInput("");
-      const notes: string[] = [];
-      if (!res.easypostRegistered) {
-        notes.push("Tracking number saved, but EasyPost couldn't register it — status won't update automatically for this shipment.");
+      if ("reverted" in res) {
+        setRowWarning("Tracking number cleared — this order moved back to For Shipping.");
+      } else {
+        const notes: string[] = [];
+        if (!res.easypostRegistered) {
+          notes.push("Tracking number saved, but EasyPost couldn't register it — status won't update automatically for this shipment.");
+        }
+        if (res.syncedCombinedCount > 0) {
+          notes.push(`Also applied to ${res.syncedCombinedCount} combined order(s) shipping in the same package.`);
+        }
+        setRowWarning(notes.length > 0 ? notes.join(" ") : null);
       }
-      if (res.syncedCombinedCount > 0) {
-        notes.push(`Also applied to ${res.syncedCombinedCount} combined order(s) shipping in the same package.`);
-      }
-      setRowWarning(notes.length > 0 ? notes.join(" ") : null);
       onChanged();
     } catch (err) {
       setRowError(err instanceof ApiError ? err.message : "Could not save the tracking number.");
@@ -869,42 +1296,43 @@ function ShippedTable({ rows, onChanged }: { rows: ShippedRow[] | null; onChange
           {rowWarning}
         </div>
       )}
-      <table className="data-table">
+      <table className="data-table sticky-col-ordernum-name">
         <thead>
           <tr>
-            <th>Bill To - Name</th>
+            <th>Order Number</th>
+            <th>Ship To - Name</th>
             <th>Order Date</th>
             <th>Processed Date (Shipping)</th>
-            <th>Order Number</th>
             <th>Ship To Address 1</th>
             <th>Ship To City</th>
             <th>Ship To State</th>
             <th>Ship To Country</th>
-            <th>Ship To - Name</th>
             <th>Invoice</th>
+            <th>Invoice Number</th>
             <th>Combined/Individual</th>
             <th>Remarks</th>
             <th>Carrier</th>
             <th>Tracking Number</th>
             <th>Status</th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody>
           {rows.map((r) => (
-            <tr key={r.orderId}>
-              <td>{r.billToName}</td>
-              <td>{r.sale_date ?? "—"}</td>
-              <td>{r.label_created_at ? r.label_created_at.slice(0, 10) : "—"}</td>
+            <tr key={r.orderId} className={r.isSplitShipment ? "row-split-shipment" : undefined}>
               <td>
                 {r.sync_flag && <SyncFlagBadge shipmentId={r.shipmentId} flag={r.sync_flag} onDismissed={onChanged} />}
                 {r.contract_number}
               </td>
+              <td>{r.shipToName}</td>
+              <td>{r.sale_date ? formatDateMMDDYYYY(r.sale_date) : "—"}</td>
+              <td>{r.label_created_at ? formatDateMMDDYYYY(r.label_created_at) : "—"}</td>
               <td>{r.primary_street_address ?? "—"}</td>
               <td>{r.city ?? "—"}</td>
               <td>{r.state}</td>
               <td>{r.shipToCountry}</td>
-              <td>{r.shipToName}</td>
               <td><EditableInvoiceStatus orderId={r.orderId} value={r.invoice_sent} /></td>
+              <td>{r.invoiceNumber ?? "—"}</td>
               <td>{r.combinedIndividual}</td>
               <td><EditableRemarks orderId={r.orderId} value={r.special_comments} /></td>
               <td>{r.carrier ?? "—"}</td>
@@ -914,6 +1342,7 @@ function ShippedTable({ rows, onChanged }: { rows: ShippedRow[] | null; onChange
                     <input
                       autoFocus
                       placeholder="Tracking #"
+                      title="Clearing this and saving removes the shipment and moves the order back to For Shipping."
                       value={trackingInput}
                       onChange={(e) => setTrackingInput(e.target.value)}
                       style={{ width: "9rem", padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
@@ -924,8 +1353,14 @@ function ShippedTable({ rows, onChanged }: { rows: ShippedRow[] | null; onChange
                       onChange={(e) => setCarrierInput(e.target.value)}
                       style={{ width: "6rem", padding: "0.25rem 0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)" }}
                     />
-                    <button type="button" className="btn btn-primary" disabled={saving || !trackingInput.trim()} onClick={() => submitTrackingNumber(r.shipmentId)}>
-                      {saving ? "…" : "Save"}
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={saving}
+                      title={trackingInput.trim() ? undefined : "This will remove the shipment and move the order back to For Shipping."}
+                      onClick={() => submitTrackingNumber(r.shipmentId)}
+                    >
+                      {saving ? "…" : trackingInput.trim() ? "Save" : "Clear & Revert"}
                     </button>
                     <button type="button" className="btn" onClick={() => setEditingOrderId(null)}>
                       Cancel
@@ -951,58 +1386,67 @@ function ShippedTable({ rows, onChanged }: { rows: ShippedRow[] | null; onChange
                 )}
               </td>
               <td><StatusBadge status={r.normalized_status} /></td>
+              <td className="row" style={{ flexWrap: "nowrap", gap: "0.25rem" }}>
+                <DeleteOrderButton orderId={r.orderId} onDeleted={onChanged} />
+                <DeleteOrderButton orderId={r.orderId} onDeleted={onChanged} kind="CANCELLED" />
+              </td>
             </tr>
           ))}
         </tbody>
       </table>
+      <SplitShipmentLegend show={rows.some((r) => r.isSplitShipment)} />
     </div>
   );
 }
 
-function RemovedCancelledTable({ rows }: { rows: RemovedCancelledRow[] | null }) {
+function RemovedCancelledTable({ rows, onChanged }: { rows: RemovedCancelledRow[] | null; onChanged: () => void }) {
   if (!rows) return <Loading />;
   if (rows.length === 0) return <div className="empty-state">No removed or canceled orders.</div>;
   return (
-    <table className="data-table">
+    <table className="data-table sticky-col-ordernum-name">
       <thead>
         <tr>
-          <th>Bill To - Name</th>
+          <th>Order Number</th>
+          <th>Ship To - Name</th>
           <th>Order Date</th>
           <th>Expected Ship Date</th>
           <th>Days before shipping</th>
-          <th>For shipping today?</th>
           <th>Order Status</th>
-          <th>Order Number</th>
           <th>Ship To Address 1</th>
           <th>Ship To City</th>
           <th>Ship To State</th>
           <th>Ship To Country</th>
-          <th>Ship To - Name</th>
           <th>ZIP Code</th>
           <th>Phone Number</th>
           <th>Remarks</th>
           <th>Updated</th>
+          <th>Actions</th>
         </tr>
       </thead>
       <tbody>
         {rows.map((r) => (
           <tr key={r.id}>
-            <td>{r.billToName}</td>
-            <td>{r.sale_date ?? "—"}</td>
-            <td>{r.eligible_ship_at.slice(0, 10)}</td>
-            <td>{r.daysBeforeShipping}</td>
-            <td>{r.forShippingToday}</td>
-            <td><StatusBadge status={r.order_status} /></td>
             <td>{r.contract_number}</td>
+            <td>{r.shipToName}</td>
+            <td>{r.sale_date ? formatDateMMDDYYYY(r.sale_date) : "—"}</td>
+            <td>{formatDateMMDDYYYY(r.eligible_ship_at)}</td>
+            <td><DaysBeforeShipping value={r.daysBeforeShipping} /></td>
+            <td><StatusBadge status={r.order_status} /></td>
             <td>{r.primary_street_address ?? "—"}</td>
             <td>{r.city ?? "—"}</td>
             <td>{r.state}</td>
             <td>{r.shipToCountry}</td>
-            <td>{r.shipToName}</td>
             <td>{r.zip ?? "—"}</td>
             <td>{r.primary_phone_raw ?? "—"}</td>
             <td><EditableRemarks orderId={r.id} value={r.special_comments} /></td>
             <td>{new Date(r.updated_at).toLocaleString()}</td>
+            <td className="row" style={{ flexWrap: "nowrap", gap: "0.25rem" }}>
+              {r.canRestore ? (
+                <RestoreOrderButton orderId={r.id} onRestored={onChanged} iconOnly />
+              ) : (
+                <DeleteOrderButton orderId={r.id} onDeleted={onChanged} />
+              )}
+            </td>
           </tr>
         ))}
       </tbody>

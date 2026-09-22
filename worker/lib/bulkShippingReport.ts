@@ -1,6 +1,7 @@
 import type { Kysely } from "kysely";
 import type { Database, Order, OrderCategory } from "../db/types";
 import { sanitizeCell, buildWorkbookBufferFromAoa } from "./reportEngine";
+import { formatBillToName } from "./nameParsing";
 
 /**
  * Real bulk label-purchase upload format, reverse-engineered from actual
@@ -121,7 +122,16 @@ export function buildBulkShippingRows(
 
   for (const order of orders) {
     const name = customerName(order.contract_number);
-    const deliveryName = category === "LEGACY" ? `Legacy_${order.shipping_recipient_name}` : order.shipping_recipient_name;
+    // "First Middle Last[ Suffix]" — the real CET/database storage format
+    // for shipping_recipient_name is "Last, First Middle[, Suffix]" when
+    // it comes from the purchaser (the common case); reusing the exact
+    // same reformatting already proven for the app's own "Bill To - Name"
+    // column (2026-08-25) rather than a second implementation. A name with
+    // no comma (a beneficiary-sourced or Masterlist-backfilled recipient)
+    // is already effectively in first-name-first order and passes through
+    // formatBillToName unchanged, by that function's own design.
+    const formattedRecipientName = formatBillToName(order.shipping_recipient_name);
+    const deliveryName = category === "LEGACY" ? `Legacy_${formattedRecipientName}` : formattedRecipientName;
     const stateFullName = STATE_FULL_NAME[order.state] ?? order.state;
 
     const [firstLine, ...restLines] = productLines;

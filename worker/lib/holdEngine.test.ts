@@ -1,5 +1,13 @@
 import { describe, it, expect } from "vitest";
-import { calculateReleaseDate, nextBusinessDay, previousBusinessDay } from "./holdEngine";
+import {
+  calculateReleaseDate,
+  nextBusinessDay,
+  previousBusinessDay,
+  computeHoldOutcome,
+  eligibleShipAtInstant,
+  resolveHoldStartDateKey,
+  PENDING_HOLD_RULE_ELIGIBLE_SHIP_AT,
+} from "./holdEngine";
 import { isBusinessDay, isFederalHoliday } from "./holidays";
 
 // Reference facts used below, independently cross-checked against two
@@ -44,7 +52,7 @@ describe("holidays", () => {
 });
 
 describe("calculateReleaseDate", () => {
-  it("returns the Sale Entry date unchanged for a zero-day hold state", () => {
+  it("returns the start (Order) date unchanged for a zero-day hold state", () => {
     expect(calculateReleaseDate("2026-06-01", 0)).toBe("2026-06-01");
   });
 
@@ -52,38 +60,63 @@ describe("calculateReleaseDate", () => {
     expect(calculateReleaseDate("2026-06-01", -1)).toBe("2026-06-01");
   });
 
-  it("computes a 13 business-day hold (WA) with no holidays in range", () => {
-    // 2026-06-01 is a Monday; no federal holiday falls before 2026-06-18.
-    expect(calculateReleaseDate("2026-06-01", 13)).toBe("2026-06-18");
+  it("computes a 13-day hold (WA) as plain calendar days", () => {
+    // 2026-06-01 is a Monday. Calendar days now — weekends are counted, not
+    // skipped (2026-09-02 change), so this is simply Jun 1 + 13.
+    expect(calculateReleaseDate("2026-06-01", 13)).toBe("2026-06-14");
   });
 
-  it("computes a 23 business-day hold (CA/FL/NV) spanning Juneteenth, a weekend-adjacent July 4th observance, and multiple weekends", () => {
-    expect(calculateReleaseDate("2026-06-01", 23)).toBe("2026-07-06");
+  it("computes a 23-day hold (CA/FL/NV) as plain calendar days, counting weekends and holidays", () => {
+    // Jun 1 + 23 = Jun 24. Under the old business-day rule this was
+    // 2026-07-06 — the ~10-day difference that prompted the change.
+    expect(calculateReleaseDate("2026-06-01", 23)).toBe("2026-06-24");
   });
 
-  it("skips a holiday immediately followed by a weekend (3 consecutive non-business days)", () => {
-    // Thu 2026-07-02 -> Fri 07-03 (observed July 4th, holiday) -> Sat -> Sun -> Mon 07-06
-    expect(calculateReleaseDate("2026-07-02", 1)).toBe("2026-07-06");
+  it("counts a holiday as an ordinary day rather than skipping it", () => {
+    // Thu 2026-07-02 + 1 = Fri 07-03, the observed July 4th holiday. The
+    // business-day rule used to push this all the way to Mon 07-06.
+    expect(calculateReleaseDate("2026-07-02", 1)).toBe("2026-07-03");
   });
 
-  it("handles Sale Entry falling on a weekend", () => {
-    // 2026-06-06 is a Saturday; day zero doesn't need to be a business day itself.
-    expect(calculateReleaseDate("2026-06-06", 1)).toBe("2026-06-08"); // Mon
+  it("can land on a weekend", () => {
+    // Fri 2026-06-05 + 1 = Sat 06-06. Deliberate: the hold is the legal
+    // wait, not a promise that someone is in the warehouse that day.
+    expect(calculateReleaseDate("2026-06-05", 1)).toBe("2026-06-06");
   });
 
-  it("handles Sale Entry falling on a holiday", () => {
-    // 2026-06-19 (Fri) is Juneteenth; counting starts the next business day.
-    expect(calculateReleaseDate("2026-06-19", 1)).toBe("2026-06-22"); // Mon
+  it("handles the start date falling on a weekend", () => {
+    // 2026-06-06 is a Saturday; day zero has never needed to be a working day.
+    expect(calculateReleaseDate("2026-06-06", 1)).toBe("2026-06-07"); // Sun
   });
 
   it("counts correctly across a Feb 29 leap day", () => {
-    // 2028 is a leap year; 2028-02-24 is a Thursday.
-    expect(calculateReleaseDate("2028-02-24", 3)).toBe("2028-02-29");
+    // 2028 is a leap year, so Feb 24 + 3 lands on the 27th, not the 29th.
+    expect(calculateReleaseDate("2028-02-24", 3)).toBe("2028-02-27");
   });
 
-  it("counts correctly across a year boundary, including New Year's Day", () => {
-    // 2025-12-29 is a Monday. Dec30(1) Dec31(2) Jan1-holiday(skip) Jan2(3).
-    expect(calculateReleaseDate("2025-12-29", 3)).toBe("2026-01-02");
+  it("counts correctly across a year boundary, New Year's Day included as an ordinary day", () => {
+    // Dec 29 + 3 = Jan 1. The business-day rule skipped the holiday and
+    // landed on Jan 2.
+    expect(calculateReleaseDate("2025-12-29", 3)).toBe("2026-01-01");
+  });
+});
+
+describe("resolveHoldStartDateKey (2026-09-10: hold counts from Order Date, not Sale Entry)", () => {
+  it("uses Sale Date when present", () => {
+    expect(resolveHoldStartDateKey({ sale_date: "2026-09-04", sale_entry_date: "2026-09-08" })).toBe("2026-09-04");
+  });
+
+  it("falls back to Sale Entry only when Sale Date is null", () => {
+    expect(resolveHoldStartDateKey({ sale_date: null, sale_entry_date: "2026-09-08" })).toBe("2026-09-08");
+  });
+
+  it("two orders keyed in on the same day but placed on different days get different release dates", () => {
+    // The real WA bug: both had sale_entry_date 2026-09-08 and so both
+    // landed on 09-21 under the old rule; from the Order Date they diverge.
+    const held4th = resolveHoldStartDateKey({ sale_date: "2026-09-04", sale_entry_date: "2026-09-08" });
+    const held7th = resolveHoldStartDateKey({ sale_date: "2026-09-07", sale_entry_date: "2026-09-08" });
+    expect(calculateReleaseDate(held4th, 13)).toBe("2026-09-17");
+    expect(calculateReleaseDate(held7th, 13)).toBe("2026-09-20");
   });
 });
 
@@ -96,5 +129,80 @@ describe("nextBusinessDay / previousBusinessDay (admin ±1 override boundaries)"
   it("steps over a holiday-adjacent weekend (3 consecutive non-business days)", () => {
     expect(nextBusinessDay("2026-07-02")).toBe("2026-07-06"); // Thu -> Mon, skipping observed July 4th + weekend
     expect(previousBusinessDay("2026-07-06")).toBe("2026-07-02");
+  });
+});
+
+// Extracted 2026-09-08 from worker/routes/imports.ts's inline per-row hold
+// branch so the manual "Add Order" endpoint can share it — these 4 cases
+// cover the exact same branches the CET import always exercised, now
+// pinned down independently of any real upload.
+describe("computeHoldOutcome (shared by CET import and manual Add Order)", () => {
+  const nowIso = "2026-09-08T12:00:00.000Z";
+
+  it("HISTORICAL_BACKFILL never computes a real hold — always HISTORICAL_UNRECONCILED, holdDays 0", () => {
+    const outcome = computeHoldOutcome({
+      importMode: "HISTORICAL_BACKFILL",
+      hasActiveRule: true, // irrelevant for this branch — checked first
+      rule: { id: "rule_1", nominal_business_days: 23 },
+      state: "CA",
+      holdStartDateKey: "2026-01-01",
+      nowIso,
+    });
+    expect(outcome).toEqual({
+      holdDays: 0,
+      eligibleShipAt: eligibleShipAtInstant("2026-01-01", 0).toISOString(),
+      orderStatus: "HISTORICAL_UNRECONCILED",
+      queueEnteredAt: null,
+      pendingHoldRuleState: null,
+    });
+  });
+
+  it("no active rule for the state — parked ON_HOLD with the far-future placeholder, never auto-releasable", () => {
+    const outcome = computeHoldOutcome({
+      importMode: "OPERATIONAL",
+      hasActiveRule: false,
+      rule: null,
+      state: "GA",
+      holdStartDateKey: "2026-01-01",
+      nowIso,
+    });
+    expect(outcome).toEqual({
+      holdDays: 0,
+      eligibleShipAt: PENDING_HOLD_RULE_ELIGIBLE_SHIP_AT,
+      orderStatus: "ON_HOLD",
+      queueEnteredAt: null,
+      pendingHoldRuleState: "GA",
+    });
+  });
+
+  it("a real rule with holdDays 0 goes straight to READY_TO_SHIP, queueEnteredAt set to now", () => {
+    const outcome = computeHoldOutcome({
+      importMode: "OPERATIONAL",
+      hasActiveRule: true,
+      rule: { id: "rule_1", nominal_business_days: 0 },
+      state: "TX",
+      holdStartDateKey: "2026-01-01",
+      nowIso,
+    });
+    expect(outcome.holdDays).toBe(0);
+    expect(outcome.orderStatus).toBe("READY_TO_SHIP");
+    expect(outcome.queueEnteredAt).toBe(nowIso);
+    expect(outcome.pendingHoldRuleState).toBeNull();
+  });
+
+  it("a real rule with holdDays > 0 is ON_HOLD, no queueEnteredAt", () => {
+    const outcome = computeHoldOutcome({
+      importMode: "OPERATIONAL",
+      hasActiveRule: true,
+      rule: { id: "rule_1", nominal_business_days: 23 },
+      state: "CA",
+      holdStartDateKey: "2026-01-01",
+      nowIso,
+    });
+    expect(outcome.holdDays).toBe(23);
+    expect(outcome.orderStatus).toBe("ON_HOLD");
+    expect(outcome.queueEnteredAt).toBeNull();
+    expect(outcome.pendingHoldRuleState).toBeNull();
+    expect(outcome.eligibleShipAt).toBe(eligibleShipAtInstant("2026-01-01", 23).toISOString());
   });
 });

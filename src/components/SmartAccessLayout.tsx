@@ -1,12 +1,23 @@
 import { useState } from "react";
-import { NavLink, Outlet } from "react-router-dom";
+import { Outlet } from "react-router-dom";
 import { useSmartAccess } from "../context/SmartAccessContext";
 import BrandLogos from "./BrandLogos";
-import { HomeIcon, ShipmentsIcon, LogoutIcon, ViewOnlyIcon } from "./icons";
+import SidebarNavItem, { type SidebarNavItemDef } from "./SidebarNavGroup";
+import { HomeIcon, TruckIcon, LogoutIcon, ViewOnlyIcon } from "./icons";
 
-const NAV_ITEMS = [
+// Mirrors the staff Layout's own Shipments dropdown (2026-08-28) — same
+// TruckIcon swap (distinct from Inventory's PackageIcon, which this realm
+// doesn't even have) and same sidebar-driven tab navigation replacing the
+// page's old bottom sheet-tab strip.
+const SHIPMENTS_TABS = [
+  { tabKey: "for-shipping", to: "/smart-access/shipments-dashboard?tab=for-shipping", label: "For Shipping" },
+  { tabKey: "shipped", to: "/smart-access/shipments-dashboard?tab=shipped", label: "Shipped" },
+  { tabKey: "removed-cancelled", to: "/smart-access/shipments-dashboard?tab=removed-cancelled", label: "Removed/Cancelled" },
+];
+
+const NAV_ITEMS: SidebarNavItemDef[] = [
   { to: "/smart-access/home", label: "Dashboard", icon: HomeIcon },
-  { to: "/smart-access/shipments-dashboard", label: "Shipments", icon: ShipmentsIcon },
+  { to: "/smart-access/shipments-dashboard", label: "Shipments", icon: TruckIcon, children: SHIPMENTS_TABS },
 ];
 
 const COLLAPSE_STORAGE_KEY = "osa_smart_access_sidebar_collapsed";
@@ -48,15 +59,7 @@ export default function SmartAccessLayout() {
         </div>
         <nav className="sidebar-nav">
           {NAV_ITEMS.map((item) => (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              className={({ isActive }) => `sidebar-link${isActive ? " active" : ""}`}
-              title={collapsed ? item.label : undefined}
-            >
-              <item.icon />
-              {!collapsed && <span>{item.label}</span>}
-            </NavLink>
+            <SidebarNavItem key={item.to} item={item} collapsed={collapsed} />
           ))}
         </nav>
         <div className="sidebar-footer stack">

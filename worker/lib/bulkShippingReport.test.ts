@@ -55,6 +55,12 @@ function makeOrder(overrides: Partial<Order> = {}): Order {
     invoice_sent: null,
     category: "LEGACY",
     active_shipping_batch_id: "sb_1",
+    deleted_at: null,
+    deleted_by: null,
+    deleted_reason: null,
+    soft_delete_kind: null,
+    pending_hold_rule_state: null,
+    combined_override: null,
     created_at: "2026-08-19T00:00:00.000Z",
     updated_at: "2026-08-19T00:00:00.000Z",
     ...overrides,
@@ -131,6 +137,28 @@ describe("buildBulkShippingRows", () => {
     const master = rows[1] as unknown[];
     expect(master[13]).toBe("Dean W Wibbert"); // no "Legacy_" prefix
     expect(master[15]).toBe(""); // no "Legacy Link" in Street2
+  });
+
+  it("reformats a real 'Last, First Middle' recipient name to 'First Middle Last' on the Delivery Address/Name field, Legacy_ applied after reordering (2026-09-11)", () => {
+    const rows = buildBulkShippingRows(
+      [makeOrder({ category: "LEGACY", shipping_recipient_name: "LeBlanc, Donald Joseph, , Jr." })],
+      "2026-08-19",
+      "LEGACY",
+      LEGACY_LINES,
+    );
+    const master = rows[1] as unknown[];
+    expect(master[13]).toBe("Legacy_Donald Joseph LeBlanc Jr.");
+  });
+
+  it("leaves a comma-free recipient name (beneficiary-sourced or Masterlist-backfilled) unchanged, since it's already first-name-first", () => {
+    const rows = buildBulkShippingRows(
+      [makeOrder({ category: "SMART", shipping_recipient_name: "Angela Hooben" })],
+      "2026-08-19",
+      "SMART",
+      SMART_LINES,
+    );
+    const master = rows[1] as unknown[];
+    expect(master[13]).toBe("Angela Hooben");
   });
 
   it("applies formula-injection sanitization to delivery fields", () => {

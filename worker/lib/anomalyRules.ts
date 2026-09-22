@@ -66,6 +66,7 @@ export async function checkOverdueShipments(db: Kysely<Database>): Promise<void>
     .where("order_status", "=", "READY_TO_SHIP")
     .where("active_shipping_batch_id", "is", null)
     .where("queue_entered_at", "<", threshold)
+    .where("deleted_at", "is", null)
     .execute();
 
   const scope = null;
@@ -135,6 +136,7 @@ export async function checkReportNotGeneratedOnTime(db: Kysely<Database>): Promi
     .select(({ fn }) => [fn.countAll<number>().as("count")])
     .where("order_status", "=", "READY_TO_SHIP")
     .where("active_shipping_batch_id", "is", null)
+    .where("deleted_at", "is", null)
     .executeTakeFirst();
 
   if ((queueCount?.count ?? 0) === 0) {

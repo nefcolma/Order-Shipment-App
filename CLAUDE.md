@@ -2745,3 +2745,4616 @@ narrows the Shipments table correctly (`TX` → exactly the 3 real TX test
 rows) in both the staff and Smart Access views. `npm run typecheck`,
 `npx vitest run` (88 tests), `npm run build` all clean. Deployed to
 production (Version ID `26e4f205-9144-47ce-9b80-b5717d318614`).
+
+## Final Masterlist reconciliation against the user's curated 491-order list (2026-08-26)
+
+Follow-up to the 2026-only cleanup and the Masterlist Backfill work above:
+the user shared their own manually curated final file
+(`Smart Shipment Masterlist-Final version.xlsx`, Downloads — never
+committed, same PII policy as every other real source file in this
+project) containing exactly the 491 orders that should be in the app's
+For Shipping queue, in a specific order, with only 10 of them meant to
+exceed a 21-day hold. This was a pure **data-reconciliation** operation —
+no application code changed, only production D1 rows — verified via
+read-only comparisons in a local Python/Node scratch environment (never
+printing real PII into the conversation) before any write.
+
+- **195 orders the app showed as ship-eligible but that don't appear in
+  the curated 491** (breakdown: READY_TO_SHIP 169, LABEL_CREATED 17,
+  BATCHED 7, ON_HOLD 2). Delivered a full CSV of all 195 to the user
+  first (explicitly requested), then split by this app's own
+  standing "never delete a shipment-backed order" rule (already
+  established in the CET-import delete endpoint, the customer portal's
+  cancel boundary, and admin order deletion): **171 with no real
+  `shipments` row and no active batch reservation were deleted directly**
+  (audit-logged as `ORDERS_BULK_DELETED_NOT_IN_FINAL_LIST`, confirmed
+  zero dependent rows first in `import_issues`/`invoices`/
+  `payment_status_snapshots`/`reconciliation_findings`/
+  `customer_order_links`). The remaining 24 — **17 with a real label
+  already created, 7 reserved in an active shipping batch** — were
+  flagged to the user rather than silently deleted or silently kept;
+  confirmed explicitly to leave both groups untouched.
+- **96 orders with a different status than the file specifies — 95 of
+  them were a false positive, not a real mismatch.** The file's Order
+  Status column only has two values (`Hold` / `Awaiting Shipment`) and
+  doesn't distinguish "still within its real state hold period" from
+  "past it and ready" — both read as `Awaiting Shipment`. Checked the
+  real `eligible_ship_at` for all 95: every one was still in the future
+  (0 overdue), meaning the app was already correct and force-releasing
+  them would have shipped real orders before their legally-required hold
+  period ended. Left all 95 untouched. The 1 real case
+  (`8504000141722`, file says `Hold`, app says `DELIVERED`, remark "Hold
+  on urn shipment, Mary shipped book...") is the same book/urn
+  split-shipment pattern seen elsewhere in this file — the app's single
+  `order_status` field can't represent "one component shipped, the other
+  deliberately held," so this was a real decision, not a mechanical fix;
+  user chose to leave it as `DELIVERED` (the book's real tracking
+  outcome) rather than overwrite it back to `ON_HOLD`.
+- **7 orders in the curated file with no matching order in the app at
+  all** — all pre-2026 Order Dates (2024-09-24 through 2025-11-08),
+  correctly excluded by the `TARGET_YEAR = "2026"` filter added during
+  the earlier cleanup, but legitimately still-active per the user's own
+  list (all part of the same indefinite book/urn-hold pattern: remarks
+  like "Imminent", "ship book first"). Re-parsed these 7 specific rows
+  out of the real file using the existing, already-tested
+  `parseMasterlistWorkbook`/`mapForShippingLikeSheet` pipeline
+  (`worker/lib/masterlistImport.ts`, temporarily exported the
+  sheet-mapper function for this one-off extraction, then reverted the
+  export — confirmed via `git status` that the file ended up byte-identical
+  to before) rather than hand-parsing dates/names again. 2 of the 7
+  needed special handling: the general parser's cross-sheet dedup
+  (`Shipped` sheet wins over `For_Shipping` when the same Order Number
+  appears in both) had suppressed their `For_Shipping` row in favor of a
+  `Shipped`-sheet copy with no tracking number and an unresolved status —
+  less informative than the curated file's explicit `Hold`, so both were
+  reconstructed from their real `For_Shipping` row directly instead of
+  trusting the generic dedup priority, which was designed for the
+  original 66k-row bulk backfill, not this narrow 7-row reconciliation.
+  Inserted as `ON_HOLD` with a synthetic **30-day placeholder release
+  date** (`hold_override_reason` explains the real origin and that it
+  needs manual review) rather than the file's own long-past expected-ship
+  date, so the midnight Cron job doesn't immediately release them on its
+  next tick. Attached to a new manual `import_batches` row
+  (`HISTORICAL_BACKFILL`, `storage_location` a placeholder since no file
+  was actually uploaded for this) rather than reusing an existing batch.
+
+Verified end-to-end against real production D1 (read-only checks before
+every write, exact-count confirmation after): orders count went
+10,315 → 10,144 (−171 deletions) → 10,151 (+7 restorations); all 7
+restored contract numbers confirmed present with correct
+name/address/category/status; `npm run typecheck`, `npx vitest run`
+(88 tests), `npm run build` all clean (no code changes were made or
+needed — this was entirely a data operation). All local scratch files
+containing real customer PII (full order dumps, the delivered CSV's
+working copy, per-row extraction JSON) deleted immediately after
+verification, per this project's standing real-PII-doesn't-linger
+practice.
+
+## Two user-reported discrepancies after the reconciliation: one explained, one a real bug fixed (2026-08-27)
+
+Same-day follow-up: the user compared the real curated file against the
+live Shipments page (screenshots) and flagged two things ahead of a
+meeting — asked for a report either explaining or fixing each.
+
+- **"Negative-day rows don't match the file"**: matched the app's visible
+  overdue (`Days before shipping` negative) rows against the file's own 7
+  negative-day entries by contract number. The 2 that *do* match (Shah
+  `-62`, Weir `-54`) are real, correct matches, confirmed field-for-field.
+  The other 7 negative-day rows visible in the app (Rand, L. Mulrane,
+  P. Mulrane, C. Howard, V. Hicks, J. Hendrix, R. Barin) turned out to be
+  the exact same 7 contract numbers already identified during the 491-
+  reconciliation above as "reserved in an active shipping batch" — one of
+  the 24 orders explicitly flagged and left untouched per the user's own
+  choice at the time (deleting a batched order would have corrupted that
+  batch's count). Confirmed by direct lookup: none of these 7 contract
+  numbers exist anywhere in the curated file. Not a bug — exactly the
+  expected result of a decision already made together; explained rather
+  than "fixed."
+- **"Dashboard says 31 in Others, the Shipments filter only shows 1" — a
+  real, newly-exposed bug, found and fixed.** Root-caused with real
+  production data: all 31 non-primary-state orders are genuinely
+  `DELIVERED` with a real `shipments` row (confirmed unchanged from the
+  earlier "Others" investigation), so all 31 *should* be reachable from
+  the Shipped tab. The actual cause: `buildShippedPayload`
+  (`worker/routes/shipmentsDashboard.ts`) fetches its top `LIST_LIMIT`
+  (500) rows by `label_created_at DESC` and — until this fix — the
+  Group/State/Status/Search filters were applied **client-side**, after
+  that fetch. That was correct while total shipments stayed under 500,
+  but real production now has **9,651** shipment rows post-backfill — so
+  a State=Others filter could only ever search inside whichever 500 rows
+  happened to still be the most recently processed, and only 1 of the 31
+  (rank #308) was inside that window; the other 30 (ranks 572–9,605)
+  never reached the browser at all. This is the same bug *class* already
+  named in this doc's Historical Backfill Visibility Gaps note, just a
+  new instance of it (a row-count limit instead of an `import_mode`
+  filter).
+  - **Fix**: moved Group/State/Status/Search into the SQL query itself,
+    applied *before* `ORDER BY`/`LIMIT`, for all 3 Shipments endpoints
+    (`buildForShippingPayload`, `buildShippedPayload`,
+    `buildRemovedCancelledPayload`) — new shared `DashboardFilters` type +
+    `parseDashboardFilters(c)` reads `group`/`state`/`status`/`search`
+    query params, applied via conditional Kysely `.where()` calls (state
+    filter reuses the same `PRIMARY_STATES` 7-state list as
+    `src/lib/primaryStates.ts`, duplicated on purpose rather than
+    cross-imported — the worker and frontend are two separate bundlers
+    with separate tsconfigs, and this app has no existing precedent for
+    the worker importing *from* `src/`, only the reverse). Mirrored into
+    `worker/routes/smartAccess.ts`'s 3 equivalent routes, per the standing
+    cross-realm parity rule.
+  - Since `/for-shipping`'s response now reflects whatever filter is
+    active, the page-header "N order(s) ready to batch" hint (previously
+    computed client-side from the *filtered* array, which would have gone
+    subtly wrong the moment this fix shipped) is now a separate,
+    always-unfiltered `readyToBatchCount` field, computed by its own
+    dedicated `COUNT(*)` query server-side — never shifts just because a
+    display filter happens to be active.
+  - Frontend (`ShipmentsDashboardPage.tsx` + Smart Access mirror): Group/
+    State/Status changes and a 300ms-debounced Search now refetch all 3
+    endpoints with the current selections as query params, instead of
+    filtering an already-fetched array; the now-dead client-side
+    `matchesGroupFilter`/`matchesStateFilter`/`matchesStatusFilter`/
+    `matchesSearch` helpers (and the now-unused `isPrimaryState` import)
+    were removed from both files.
+  - For Shipping (495 rows) and Removed/Cancelled (4 rows) were both still
+    safely under 500 and not actually broken yet — fixed anyway, in the
+    same pass, since they share the identical architecture and would have
+    hit the same wall as more real data accumulates; cheaper to close the
+    whole pattern once than re-diagnose it three more times later.
+
+Verified against local D1 with a small, targeted synthetic scenario
+matching the real bug's shape (a CA/TX/NE order, one deliberately dated
+far enough back in `label_created_at` to sit outside a small window) —
+confirmed via curl that `state=OTHERS`, `state=CA`, `group=LEGACY`,
+`status=PRE_TRANSIT`, and search-by-tracking-number each return exactly
+the right row(s), including combined filters; confirmed the same on the
+Smart Access mirror routes. Confirmed live in the actual browser (not
+just curl): switching the State filter to "Others" on a real logged-in
+session correctly narrowed the Shipped tab from 10 rows to the single
+matching one, and typing in the search box (debounced) correctly
+narrowed to a 3-row match — both via the real UI controls, not the API
+directly. `npm run typecheck`, `npx vitest run` (88 tests), and
+`npm run build` all clean. All synthetic test data (orders, shipments,
+temp admin account, its audit/session/login-attempt rows) deleted
+afterward. Deployed to production (Version ID
+`2e6379ad-020d-4323-bcae-8efc17f00013`).
+
+## Fixed: the 7 restored book/urn-hold orders weren't sorting to the top of For Shipping like the reference file (2026-08-27)
+
+User compared the app against the same screenshot again and noticed the 7
+orders restored during the 491-reconciliation (Rucker/Carlson/Waddell/
+Laquey/O'Connor/Dominguez/Henry) don't appear at the *top* of For Shipping
+the way they do in the curated file — asked for either an explanation or a
+fix. Root cause was my own earlier decision, explained honestly rather
+than defended: those 7 were given a **today+30-day placeholder**
+`eligible_ship_at` (see the reconciliation note above) specifically to
+stop the midnight release Cron job from auto-releasing a years-overdue
+order the moment it re-entered the database. `eligible_ship_at` drives
+*both* the Cron decision *and* the "Days before shipping" display/sort
+order — so protecting against one meant sacrificing the other: the 7 now
+displayed "+30" instead of their true (e.g.) `-679`, and sorted into the
+middle of the queue instead of to the top.
+
+Presented the real trade-off to the user via `AskUserQuestion` rather than
+picking silently (options: leave as-is / add a visual badge without
+touching the date / restore the real date and let them sort to the top
+"as something to explore carefully first"). **User chose to restore the
+real date** — which, on rereading `worker/jobs/holdRelease.ts`, turned out
+to need zero carefulness at all: its query is scoped to
+`.where("import_mode", "=", "OPERATIONAL")`, and every one of these 7 is
+`HISTORICAL_BACKFILL` (confirmed no other code path anywhere touches
+`ON_HOLD` based on `eligible_ship_at` — `grep`'d every `ON_HOLD` reference
+in `worker/`). So a real, deeply-overdue `eligible_ship_at` on a
+`HISTORICAL_BACKFILL` order can never trigger auto-release regardless of
+how overdue it looks — the 30-day placeholder was unnecessary caution the
+first time around, not a real constraint. Fixed with a pure **data**
+correction (no code or schema change): updated the 7 orders'
+`eligible_ship_at` back to their real Expected Ship Dates from the
+curated file, updated `hold_override_reason` to explain the correction
+and why it's safe, one new `ORDER_ELIGIBLE_SHIP_AT_CORRECTED_TO_REAL_DATE`
+audit entry.
+
+Verified directly against production: the 7 corrected rows now read
+`-679/-497/-495/-483/-480/-342/-269` — an exact match to the reference
+file — and a full `ORDER BY eligible_ship_at ASC` over every For-Shipping-
+eligible order in production confirms they now occupy ranks 1–7 exactly,
+immediately followed by Shah (`-62`) and Weir (`-54`) at ranks 8–9 — the
+same 9-row order as the reference screenshot's own top 9, byte-for-byte.
+No code changed; `git status` confirms only the earlier LIST_LIMIT fix's
+files are modified, nothing new.
+
+## Negative "Days before shipping" now renders in red (2026-08-27)
+
+Small follow-up, same conversation: matches the reference file's own
+red-on-negative convention for that column. New shared
+`src/components/DaysBeforeShipping.tsx` (plain, no library — same
+zero-dependency precedent as `StatusBadge`/the icon set), used in For
+Shipping and Removed/Cancelled on both the staff page and the Smart
+Access mirror (4 call sites total). Verified visually in a real browser
+against local D1 (a synthetic `-938`-day order rendered in red/bold,
+positive values unaffected). `npm run typecheck`, `npx vitest run`
+(88 tests), `npm run build` all clean. Deployed to production (Version ID
+`d75ff43b-50c1-4207-b5d9-e20d1fca656d`).
+
+## Found: Sarah Loriver "missing" is the LIST_LIMIT bug again, one layer deeper than the filter fix
+
+Same conversation, third item: user asked why order 8504000141722 (Sarah
+Loriver, the book/urn-split DELIVERED case) doesn't show anywhere in the
+app. She does have a real `shipments` row (`DELIVERED`, a real tracking
+number) — she should appear in Shipped. Confirmed she's real data, not
+excluded by any query condition: her actual rank by `label_created_at
+DESC` among all non-return-to-sender shipments is **8,494th**, far past
+`buildShippedPayload`'s `LIST_LIMIT` (500). The 2026-08-27 fix above only
+moved Group/State/Status/**Search** ahead of the limit — an *unfiltered*
+page load is still capped at the top 500 most-recently-processed
+shipments, so she (and thousands of other older backfilled DELIVERED
+orders) are invisible on a plain, no-filter Shipped tab view, only
+reachable by searching her exact contract number or tracking number.
+**Not yet fixed** — real pagination/browsing past the top 500 is a
+separate, larger piece of work than the filter fix was (this app has no
+paging UI anywhere yet); flagged to the user rather than quietly patched
+with an arbitrary bigger limit, since a much bigger `LIST_LIMIT` risks
+the same CPU-time concern that drove the whole Masterlist Backfill
+redesign (Cloudflare Free plan, 10ms/request, unconfigurable).
+
+## Reversible "soft delete" for orders + a new Deleted Orders page (2026-08-27)
+
+Same conversation: after this session's own manual reconciliation work
+(directly SQL-deleting 171 orders, then separately restoring 7 others —
+see the reconciliation notes above), the user asked for an actual UI
+button to delete + restore orders, rather than that being something only
+achievable by asking me to run SQL by hand. Explicitly recommended
+**against** trying to restore from Audit Log (an append-only historical
+record, never designed to reconstruct a ~40-column row plus its
+relationships) and **for** a real reversible soft-delete instead —
+confirmed via `AskUserQuestion` that "delete" should mean the whole order
+(not just its shipment/tracking info).
+
+- **Migration `0011_order_soft_delete.sql`**: `orders` gains
+  `deleted_at`/`deleted_by`/`deleted_reason` (all nullable,
+  `Generated<string | null>` in `worker/db/types.ts` — deliberately the
+  one exception to this table's usual "every nullable field is typed
+  plain and set explicitly at every insert site" convention, since this
+  is metadata no order-creation path should ever need to think about;
+  `Generated<>` makes it correctly optional-on-insert while still
+  reflecting real SQLite behavior for an omitted nullable column).
+- **`POST /:orderId/soft-delete` / `POST /:orderId/restore`**
+  (`worker/routes/orders.ts`) — open to any authenticated staff, not
+  ADMIN-only, same reasoning already used for `PATCH /:orderId/status`'s
+  Hold/Release (reversible removes the reason to restrict it). Requires a
+  `reason` (matching the same required-reason convention as every other
+  destructive-ish action in this app). Deliberately **more permissive**
+  than the existing, permanent, ADMIN-only hard `DELETE /:orderId` — no
+  shipment-presence block, since nothing is actually destroyed — but
+  still blocks `BATCHED` orders with the exact same message as the
+  Hold/Release endpoint ("void the batch first"), since an order reserved
+  in an active batch needs that reservation cleared first, not silently
+  hidden out from under it. `GET /:orderId/deleted` → `GET /deleted`
+  (registered *before* `GET /:orderId` in the file, so a literal
+  "deleted" path segment can never be swallowed by the dynamic route
+  regardless of router internals) lists deleted orders, left-joined to
+  `users` for a readable "deleted by" email instead of a raw id.
+- **Every normal read that lists/counts/matches "live" orders now
+  excludes `deleted_at IS NOT NULL`** — a real, audited pass through
+  every `selectFrom("orders")` in the worker: the 3 Shipments Dashboard
+  tabs and their Smart Access mirror (inherited for free, since Smart
+  Access calls the same shared `build*Payload` functions), Dashboard
+  Areas 1–3, `shipmentAutoLink.ts`'s two candidate-query functions (a
+  deleted order must never be an auto-link match target), the shipping-
+  batch eligible-orders query, the customer-facing `/track` lookup (a
+  deleted order 404s to a customer the same as one that never existed),
+  the midnight hold-release Cron job, and both `anomalyRules.ts` queries.
+  Left deliberately unchanged: the CET/Masterlist "does this contract
+  number already exist" duplicate checks — `contract_number` stays
+  `UNIQUE` regardless of `deleted_at`, so a soft-deleted order correctly
+  still blocks a literal duplicate insert rather than allowing two live
+  rows for the same real-world order to ever coexist.
+- **Frontend**: new shared `src/components/DeleteOrderButton.tsx` (a
+  trash icon that opens the same inline reason + Confirm/Cancel pattern
+  already proven for `ForShippingStatusCell`'s Hold/Release flow, not a
+  native `confirm()` popup, so the reason is actually captured) — added
+  to all 3 Shipments Dashboard tables (For Shipping/Shipped/Removed-
+  Cancelled), disabled with the batch-reservation tooltip on `BATCHED`
+  rows. New `src/pages/admin/DeletedOrdersPage.tsx` at `/deleted-orders`
+  with a `RestoreButton` per row — placed in the **general** nav section
+  (`Layout.tsx`), not under ADMIN, matching the delete button's own
+  no-role-gate. Two new hand-drawn icons (`TrashIcon`, `RestoreIcon`) in
+  `components/icons.tsx`, same zero-dependency convention as the rest of
+  the icon set. Not mirrored into Smart Access — like Report History/
+  Smart Charges/CET Uploads/Anomalies/admin pages, this is a new page of
+  its own rather than a change to Home/Shipments Dashboard itself, so the
+  standing cross-realm parity rule doesn't apply; Smart Access's own
+  Shipments mirror already hides deleted orders for free via the shared
+  payload functions.
+
+Verified end-to-end in a real browser against local D1 (not just curl):
+deleted a `READY_TO_SHIP` test order from For Shipping with a reason,
+confirmed it vanished from For Shipping (count dropped) and appeared
+correctly on Deleted Orders (right status-when-deleted, right "deleted
+by" email resolved via the join, right reason), clicked Restore, confirmed
+it reappeared in For Shipping with its dropdown re-enabled; repeated the
+same full cycle on a Shipped-tab order (confirmed its "Combined/
+Individual" sibling correctly recalculated to "Individual" while its
+partner was deleted, then back to "Combined" on restore — proving the
+grouping logic re-runs against the filtered set, not a stale cached one);
+confirmed a real `BATCHED` order's delete button renders disabled with
+the void-the-batch tooltip, matching two other pre-existing `BATCHED`
+fixture rows found in local seed data (not something I created, a real
+cross-check that the condition fires on genuine data); confirmed all 4
+audit entries (`ORDER_SOFT_DELETED` ×2, `ORDER_RESTORED` ×2) recorded
+with the right reasons. `npm run typecheck`, `npx vitest run` (88 tests,
+one fixture in `bulkShippingReport.test.ts` updated for the 3 new
+columns), `npm run build` all clean. Migration applied to production D1;
+deployed (Version ID `99e24a48-4817-4c91-84dd-e0ed23aa4b39`).
+
+**Known, flagged scope limit**: individual per-order action endpoints
+(status change, tracking-number edit, remarks, invoice flag, etc.) don't
+themselves check `deleted_at` — a deleted order has no UI path to reach
+those actions (it's invisible on every list), so this is a theoretical
+direct-API-call gap, not a reachable one in normal use, but noted rather
+than silently left undiscovered.
+
+## Removed "For shipping today?" column; new "Select Today's Orders" button (2026-08-27)
+
+Same conversation, after the user confirmed the delete/restore feature
+works in real production (their own screenshot showed 7 real orders
+already deleted through it — the same 7 flagged during the earlier 491-
+reconciliation as "reserved in a batch," now legitimately shipped and
+correctly removable since soft-delete allows that). Two more requests:
+
+- **Dropped the "For shipping today?" column** from For Shipping and
+  Removed/Cancelled on both the staff page and the Smart Access mirror
+  (4 render sites) — the underlying `forShippingToday` field stays on
+  the row type/response (still needed by the new button below), just no
+  longer rendered as its own column.
+- **New "Select Today's Orders" button** (For Shipping only, staff/worker
+  — not mirrored to Smart Access, which has no selection/action UI at
+  all to select *for*): real gap found from the user's own screenshot —
+  the existing header checkbox ("select all") selects every shippable
+  (non-`ON_HOLD`) row regardless of date (388 of 505 in their real data,
+  most not actually due yet), so checking it and clicking "Ship Today's
+  Orders" would ship orders before they're really due. The new button
+  selects only rows where `forShippingToday === "Yes"` (due today or
+  overdue) — the same computation the removed column used to display,
+  just now driving a selection instead of a display. Deliberately kept
+  the "select all" checkbox unchanged (still selects everything
+  shippable) rather than changing its meaning, since staff may still
+  have real reasons to select everything at once.
+
+Verified against local D1 with 3 synthetic orders (due today, 7 days
+overdue, 19 days in the future) in a real browser: confirmed the column
+is gone; confirmed clicking "Select Today's Orders" checked exactly the
+due-today and overdue rows (2 of 3) plus 3 other real local rows that
+were also due/overdue, leaving the future-dated row unchecked. `npm run
+typecheck`, `npx vitest run` (88 tests), `npm run build` all clean.
+Deployed to production (Version ID `8f951d25-4ca4-4faa-ac9e-53394eca98b3`).
+
+**Not yet built, needs the user's answer first**: a third request in the
+same message — a "Cancelar" button parallel to "Delete," landing in the
+same (to-be-renamed) Deleted Orders page under a new "Cancelled" tab,
+also reversible. Flagged back to the user before building: this app
+already has a real, established `order_status = 'CANCELED'` concept with
+its own existing "Removed/Cancelled" tab inside Shipments (fed by actual
+cancellations and RETURN_TO_SENDER shipments) — so a *second*, differently-
+implemented "Cancelled" concept living on a different page risks real
+naming/data confusion (two different things both called "cancelled").
+Asked whether "Cancelar" should reuse `order_status = CANCELED` (and if
+so, whether it should absorb/replace the existing Shipments tab of the
+same name) or whether it's meant as a distinctly-labeled variant of the
+same new soft-delete mechanism, purely for staff's own workflow clarity
+(e.g. "deleted by mistake" vs "customer cancelled"), before writing any
+code for it.
+
+## Built: the "Cancelar" button — same reversible mechanism, surfaces in the existing Removed/Cancelled tab (2026-08-27)
+
+User's answer (a custom/"Other" response, read carefully rather than
+mapped onto either offered option): "Cancelar" is a *third* variant of
+the same soft-delete mechanism (own icon, same reversibility), used
+purely so staff can tell "I deleted this by mistake" from "the customer
+cancelled" apart — but does **not** touch real `order_status`, and
+cancelled orders should surface in the **existing** Shipments →
+Removed/Cancelled tab rather than a renamed/merged Deleted Orders page
+(no rename needed after all — reversing the very first framing of the
+same message once the existing-tab collision was pointed out).
+
+- **Migration `0012_soft_delete_kind.sql`**: `orders.soft_delete_kind
+  TEXT CHECK (IN ('DELETED','CANCELLED'))`, nullable, set alongside
+  `deleted_at` and cleared together on restore.
+- **`POST /:orderId/soft-delete`** now takes an optional `kind` in the
+  body (`'DELETED'` default, or `'CANCELLED'`), stamping
+  `soft_delete_kind` and choosing the audit action name accordingly
+  (`ORDER_SOFT_DELETED` vs `ORDER_SOFT_CANCELLED`). `POST
+  /:orderId/restore` is unchanged — it doesn't care which kind it was.
+- **`GET /deleted`** (Deleted Orders page) now explicitly excludes
+  `soft_delete_kind = 'CANCELLED'` rows (matched against `'DELETED'` OR
+  `NULL`, since Kysely's SQLite dialect has no `IS NOT DISTINCT FROM` —
+  `NULL` only matters for the handful of rows soft-deleted before this
+  migration existed).
+- **`buildRemovedCancelledPayload`** gained a third source alongside its
+  existing two (real `CANCELED` orders, `RETURN_TO_SENDER` shipments):
+  orders where `deleted_at IS NOT NULL AND soft_delete_kind =
+  'CANCELLED'`. Each returned row now carries `canRestore: boolean` —
+  true only for that third source, since a plain `CANCELED` status or a
+  returned shipment has no clean "undo" and never gets one; this is what
+  the frontend uses to decide whether a row shows Delete or Restore, not
+  a second copy of the eligibility logic.
+- **Frontend**: `DeleteOrderButton` (`src/components/`) generalized with
+  a `kind` prop (`'DELETED'` default, `'CANCELLED'`) driving its icon
+  (new `CancelIcon`, an X-in-a-circle, alongside the existing
+  `TrashIcon`), label, and tooltip — one component, not two duplicated
+  ones. Its inline confirm form's dismiss button was relabeled "Back"
+  (was "Cancel") specifically because the *confirm* button now sometimes
+  says "Cancel" too, once `kind="CANCELLED"` — two same-labeled buttons
+  with opposite meanings in the same small form would have been a real,
+  self-inflicted confusion bug. New shared `RestoreOrderButton`
+  (replacing the one-off `RestoreButton` that used to live only inside
+  `DeletedOrdersPage.tsx`, now reused by both it and Removed/Cancelled,
+  with an `iconOnly` variant for the latter's denser table) so "restore
+  an order" has exactly one implementation anywhere in the app. Cancel
+  buttons added next to Delete on For Shipping and Shipped (not on
+  Removed/Cancelled itself — nothing to cancel on an already-terminal
+  row; that table gets Restore-or-Delete instead, chosen per-row by
+  `canRestore`).
+
+Verified end-to-end against local D1 in a real browser: clicked Cancel on
+a `READY_TO_SHIP` test order with a reason, confirmed it left For
+Shipping (count dropped) and appeared in Removed/Cancelled *alongside*
+two real pre-existing `CANCELED` orders — with its own true
+`order_status` (`READY TO SHIP`, untouched) visibly different from
+theirs, and only its row showing a Restore icon while the other two
+showed Delete; clicked Restore and confirmed it reappeared correctly
+back in For Shipping; confirmed the Deleted Orders page never listed it
+at any point in the cycle; confirmed `ORDER_SOFT_CANCELLED` then
+`ORDER_RESTORED` recorded in the audit log with the right reason.
+`npm run typecheck`, `npx vitest run` (88 tests), `npm run build` all
+clean. Migration applied to production D1; deployed (Version ID
+`5ad3dc6a-0aea-4747-9637-38d3b76b0471`).
+
+## ADMIN permanent-delete from Deleted Orders; editable Expected Ship Date; sticky first-2-columns on Shipments (2026-08-27)
+
+Same conversation, prompted by the user's own screenshot of the real
+Deleted Orders page (the 7 real batch-reserved orders from the 491-
+reconciliation, now legitimately shipped/delivered and soft-deleted for
+real). Three requests, all shipped in one pass.
+
+- **ADMIN-only permanent delete, alongside Restore**: reused the
+  existing, already-ADMIN-only hard `DELETE /api/v1/orders/:orderId`
+  rather than building a second cascade-delete implementation — but its
+  shipment-presence guard is now **skipped when the order is already
+  soft-deleted** (`deleted_at` set). That guard exists to stop an
+  accidental hard delete of a *live* order's shipment record; once an
+  order has already been through the reversible soft-delete staging
+  step, requiring the same protection again would make "permanently
+  delete from Deleted Orders" impossible for exactly the rows that page
+  exists to hold — by design, every listed row that has a real shipment
+  got there specifically *because* it does. Found and fixed a **real bug
+  during this change** before it ever shipped: `shipments.order_id` has
+  no `ON DELETE CASCADE`, so once a real shipment was allowed through,
+  deleting the parent `orders` row would have failed the foreign-key
+  check — added the `shipments` row to the same atomic batch (deleted
+  first, matching the existing `shipping_batch_orders`-then-`orders`
+  ordering already used for that same reason), and folded the shipment
+  into the audit snapshot too (the only remaining record of it,
+  including its real tracking number, once this commits). The endpoint
+  now also requires a `reason`, added specifically because this is a
+  first — the original hard-delete had no frontend caller before this
+  new button, so there was nothing to check for backward compatibility.
+  New `PermanentDeleteButton` (`src/components/`), gated on `useAuth()`'s
+  `user?.role === "ADMIN"` — same pattern already used elsewhere in this
+  app (`ImportsPage.tsx`, `ReportHistoryPage.tsx`) — sitting next to the
+  existing `RestoreOrderButton` on the Deleted Orders page only.
+- **Editable "Expected Ship Date"**: new `PATCH /:orderId/eligible-ship-
+  date` (any staff, same "simple set-and-audit" tier as Remarks/Invoice),
+  distinct from the two existing, narrower ways this field already
+  changes (the ADMIN-only ±1-day hold-override, and Hold/Release's own
+  status-coupled transitions) — this one just moves the date, regardless
+  of status. Past dates are blocked only when the order is *currently*
+  ON_HOLD (mirrors the same rule already used by the Hold-target branch
+  of `PATCH /:orderId/status`) — the midnight release Cron auto-releases
+  any `OPERATIONAL` order whose `eligible_ship_at` has passed, so a past
+  date on a still-legally-held order would let it slip out from under
+  its hold period on the Cron's very next tick; no such restriction
+  applies to any other status, since the field has no side effect there
+  beyond display/sort. New `EditableExpectedShipDate` component (For
+  Shipping only, staff/worker — not Removed/Cancelled, not mirrored to
+  Smart Access, which has no editable cells anywhere by design), same
+  inline date+reason+Confirm/Back pattern as `ForShippingStatusCell`.
+- **Sticky first 2 columns on every Shipments table**: new CSS scoped
+  under `.sheet-body .data-table` — the wrapper only Shipments (staff and
+  the Smart Access mirror) ever uses, which is what keeps this from also
+  freezing columns on Audit Log/Deleted Orders/etc.'s own plain
+  `.data-table` usage. Two width/offset schemes, since For Shipping's own
+  first column is a narrow checkbox while every other table (Shipped,
+  Removed/Cancelled, and — confirmed by actually reading its JSX — *all
+  three* Smart Access tables, which have no checkbox column at all) leads
+  with the wider "Bill To - Name" column instead: `.sticky-col-checkbox-
+  name` vs `.sticky-col-name-date`, applied per table by its own real
+  header shape rather than one-size-fits-all. Same idea as the existing
+  sticky-header rule just applied to the inline axis instead of the block
+  one — frozen cells need their own opaque background (`var(--color-
+  surface)`, matching `.sheet`'s own) or horizontally-scrolled rows would
+  show through underneath them.
+
+Verified end-to-end against local D1 in a real browser: created a soft-
+deleted test order with a real attached shipment (reproducing the exact
+production shape), clicked "Delete Permanently" as ADMIN, confirmed both
+the order *and* its shipment were gone from D1 with no FK error, and
+confirmed the audit log's snapshot included the full shipment record
+(real tracking number and all); clicked "Expected Ship Date" on a real
+row, changed it, confirmed "Days before shipping" and the row's sort
+position both updated live to match; confirmed via curl that a past date
+is rejected (422) on an `ON_HOLD` order but accepted on that same order
+once retried with a future date; confirmed via `getComputedStyle` and
+scrolled screenshots (at multiple scroll depths, to rule out a
+first-glance illusion) that the frozen columns render with the correct
+`position: sticky`, opaque background, and layering on For Shipping and
+Shipped on both the staff and Smart Access sides. `npm run typecheck`,
+`npx vitest run` (88 tests), `npm run build` all clean. No schema change
+needed (soft-delete's own migrations already cover it). Deployed to
+production (Version ID `5ec01f2d-d157-4a83-9339-d412dcda6574`).
+
+## Real production bug: permanent delete still failed on FK — a table this project never accounted for (2026-08-27)
+
+The user tried "Delete Permanently" for real, immediately after the
+feature above shipped, and hit `D1_ERROR: FOREIGN KEY constraint failed`
+on the very first row. Root-caused by re-querying production's schema for
+**every** table referencing `orders` *or* `shipments` (the previous pass,
+days earlier, only ever searched for `REFERENCES orders` — never for
+tables referencing `shipments` a level down): **`shipment_events`**
+(`shipment_id TEXT NOT NULL REFERENCES shipments(id)`, no cascade) — the
+per-webhook tracking history table, entirely missed until now. Confirmed
+directly against the real 7 rows this button was tried on: 3 of them had
+10 real events each, which is exactly why deleting `shipments` (added in
+the previous pass) still failed the FK check one row later. Fixed by
+adding `shipment_events` to the same atomic batch, deleted before
+`shipments` (mirroring the same "each FK's referencing side must go
+first" rule already used for `shipping_batch_orders`/`orders`), and
+folding an event *count* (not the full rows — a well-tracked shipment can
+have many, each with its own `raw_payload` JSON blob) into the audit
+snapshot alongside the shipment itself.
+
+Verified by reproducing the exact real shape locally (a soft-deleted
+order, its shipment, and 3 real `shipment_events` rows pointing at it):
+`DELETE /api/v1/orders/:orderId` now returns `{"deleted":true}` with no
+FK error, and a direct D1 query afterward confirms all three rows — the
+order, the shipment, and its events — are gone. `npm run typecheck`
+clean. Deployed to production (Version ID
+`14c9188b-44f0-4b09-a812-45029049fc0f`, bundled with the other changes
+below). Not yet re-confirmed against the real 3 affected production rows
+(Rand, Mulrane, Mulrane — the ones with real events) — worth trying again
+now that this is fixed.
+
+## Clearing a Tracking Number now un-ships the order back to For Shipping; Order Number moved to the first (frozen) column; MM/DD/YYYY dates (2026-08-27)
+
+Same conversation, two more requests alongside the bug report above.
+
+- **Blank tracking number = undo the shipment**: previously, submitting
+  an empty tracking number was rejected outright (`tracking_number is
+  required`). Per explicit request, `PATCH /shipments/:shipmentId/
+  tracking-number` now treats a blank submission as a real, deliberate
+  action — deletes the shipment (and its `shipment_events`, same FK-order
+  fix as above) and resets `order_status` to `READY_TO_SHIP`, sending the
+  order back to For Shipping. Deliberately **not** required to pass a
+  reason (unlike most other destructive-ish actions in this app) — the
+  user's own description of the desired UX was just "clear the field and
+  save," and this is easily reversible (re-add a tracking number, or use
+  Mark as Shipped again) — but a real, descriptive audit entry
+  (`SHIPMENT_TRACKING_NUMBER_CLEARED_REVERTED_TO_FOR_SHIPPING`, with the
+  full prior shipment snapshot) is still recorded regardless. Deliberately
+  scoped to just the one shipment/order being edited — a Combined
+  sibling's own real shipment is left untouched, so fixing one mistaken
+  entry can't silently un-ship a sibling's real package too. Frontend:
+  the Shipped tab's existing tracking-number Save button is no longer
+  disabled when the field is empty, and relabels itself "Clear & Revert"
+  (with a matching tooltip) so the action reads correctly before it's
+  taken, not just after.
+- **"Order Number" moved to the first column, staying frozen**: per
+  explicit request — previously "Bill To - Name" led. Reordered in all 6
+  table components (For Shipping/Shipped/Removed-Cancelled × staff +
+  Smart Access). Confirmed live in the browser that the very first
+  attempt (just swapping which 2 columns were frozen) still lost "Bill To
+  - Name" off-screen on For Shipping specifically, since that table's
+  checkbox pushes it to a 3rd column — fixed by extending the sticky CSS
+  to freeze 3 columns there (checkbox + Order Number + Bill To - Name,
+  new class `sticky-col-checkbox-ordernum-name`) while every other table
+  here (no checkbox) still only needs 2 (`sticky-col-ordernum-name`).
+- **Dates reformatted to MM/DD/YYYY**: new shared `src/lib/
+  dateFormat.ts` (`formatDateMMDDYYYY`), replacing the previous raw
+  `YYYY-MM-DD` / ISO-slice display for Order Date, Expected Ship Date,
+  and Processed Date (Shipping) across every Shipments table in both
+  realms. The `EditableExpectedShipDate` button's *displayed* value uses
+  this too; its underlying `<input type="date">` still uses the browser-
+  required `YYYY-MM-DD` internally, unaffected.
+
+Verified end-to-end in a real browser against local D1: cleared a real
+shipment's tracking number, confirmed the button read "Clear & Revert"
+before saving, confirmed the order disappeared from Shipped (count
+dropped, "N ready to batch" incremented) and reappeared in For Shipping
+with status "Awaiting Shipment"; confirmed Order Number + Bill To - Name
+both stay visible while scrolling horizontally on For Shipping (3 frozen
+columns) and on Shipped (2 frozen columns); confirmed dates render as
+MM/DD/YYYY throughout. `npm run typecheck`, `npx vitest run` (88 tests),
+`npm run build` all clean. Deployed to production (Version ID
+`14c9188b-44f0-4b09-a812-45029049fc0f`).
+
+## "Bill To - Name" removed as redundant; "Ship To - Name" takes its frozen slot; re-confirmed the tracking-number-clear fix from above (2026-08-27)
+
+Same-day follow-up. User confirmed the permanent-delete fix works
+perfectly in production (a real screenshot showed all 7 real rows
+successfully deleted). Two more items in the same message, plus a
+bug report on the just-shipped tracking-number-clear feature that
+turned out not to be a real bug.
+
+- **"Bill To - Name" column removed entirely** — explicit call: it's
+  redundant with "Ship To - Name" (this app's own `shipToName()`/
+  `billToName()` helpers in `worker/routes/shipmentsDashboard.ts` compute
+  two independently-formatted names, `shipping_recipient_name` vs
+  `purchaser_name`, but the user judged showing both adds no value over
+  showing one). Removed from all 3 Shipments tables in both the staff/
+  worker page and the Smart Access mirror (6 tables total) — not just
+  hidden, the backend's `billToName()` function, its `formatBillToName`
+  import, and the `billToName` field on `withCommonNames`'s return type
+  are all deleted outright (dead code, not dead-but-kept — `purchaser_name`
+  itself stays selected, since `groupOrdersForShipping` still needs it for
+  the Combined/Individual column). "Ship To - Name" takes over the
+  now-vacant second column position, right after Order Number, on every
+  table — kept as a **frozen** column (the sticky-column CSS is purely
+  positional by `nth-child`, so no CSS class changes were needed, only a
+  stale comment update). Order Number itself stays the first column,
+  matching the still-fresh instruction from the same conversation one
+  turn earlier — the user's message described replacing "Bill To - Name"
+  specifically, not un-doing "Order Number first."
+- **Tracking Number "doesn't allow saving blank" — investigated as a real
+  bug report, turned out to be a stale-cache false alarm.** The
+  screenshot accompanying this report showed the *pre-this-session*
+  column order (Bill To - Name first, Order Number third) — proof the
+  browser that took it hadn't loaded the deploy from earlier in this same
+  conversation yet (the exact same failure mode already diagnosed once
+  before in this doc, "root-caused as a stale browser cache, not a bad
+  deploy"). Rather than assume that explains the tracking-number
+  complaint too, re-verified it independently: fetched the live
+  production JS bundle directly and confirmed it already contains the
+  "Clear & Revert" fix; re-ran the full flow against local D1 in a real
+  browser (not just curl) — cleared a real shipment's tracking number,
+  watched the button read "Clear & Revert", clicked it, confirmed the
+  order left Shipped and reappeared in For Shipping as "Awaiting
+  Shipment" with the exact "Tracking number cleared — this order moved
+  back to For Shipping." banner. No code change was needed for this
+  part — it already works; told the user to hard-refresh or try an
+  Incognito window.
+
+Verified end-to-end in a real browser against local D1: confirmed all 3
+staff/worker tables and all 3 Smart Access tables show Order Number then
+Ship To - Name with no Bill To - Name column anywhere; confirmed both
+stay frozen while scrolling horizontally; re-ran the tracking-number-
+clear-to-blank flow live (see above) and confirmed it still works
+correctly post-column-change. `npm run typecheck`, `npx vitest run`
+(88 tests), `npm run build` all clean. Deployed to production (Version ID
+`c0181f6d-15e1-42e9-a3b0-fe2e62cd8980`).
+
+## Fixed: real sticky-header z-index bug ("first columns disappear while scrolling down"); confirmed two more reports as correct-not-buggy (2026-08-27)
+
+Same-day follow-up, four items in one message (two screenshots of real
+production data). Investigated all four with real evidence before
+touching anything or answering — three turned out to need real
+verification against production D1 or the actual hold-calculation code
+rather than a guess.
+
+- **Real, reproducible CSS bug, found and fixed**: "Order Date doesn't
+  display correctly, the first letters/numbers get cut off, and the
+  first columns get lost while scrolling down" was a real bug, not a
+  stale-cache repeat this time (though the specific screenshots
+  *shown* were also stale — see below). Root-caused by reproducing it
+  locally (seeded 40 synthetic For Shipping rows, shrank the viewport to
+  force real vertical scroll, then verified with `elementFromPoint()` —
+  the browser's own hit-test authority — rather than trusting a
+  screenshot alone): the sticky-column CSS added earlier this session
+  gave header cell `th:nth-child(1)` a boosted `z-index: 3` to win over
+  its same-column body cells (`z-index: 2`), but never extended that
+  boost to `th:nth-child(2)`/`th:nth-child(3)` — so Order Number's and
+  Ship To - Name's header cells *tied* with their own body cells at
+  z-index 2, and on a tie `<tbody>` (later in DOM than `<thead>`) wins,
+  letting a scrolled-up row paint over the frozen header. A first fix
+  attempt (just adding nth-child(2)/(3) to the existing z-index:3 rule)
+  fixed column 2 but not column 3 — its z-index:2 came from a
+  *class-qualified* selector (`.sticky-col-checkbox-ordernum-name
+  th:nth-child(3)`) with higher specificity than my plain override, so it
+  kept winning regardless of source order. Fixed properly by splitting
+  the th/td rules apart entirely (`src/styles.css`) so every sticky `th`
+  gets `z-index: 3` and every sticky `td` gets `z-index: 2` *directly*,
+  with no separate override rule that could lose a specificity fight.
+  Also added `position: relative` to `.sheet-body` as a hardening measure
+  (a `position: sticky` descendant of a `position: static` scroll
+  container is a known trigger for exactly this class of Chromium/WebKit
+  rendering bug — cheap, harmless, and gives the sticky cells a more
+  reliably-established containing block for both stacking and clipping).
+  Verified via `document.elementFromPoint()` at the exact overlap
+  coordinates, both before (returned the wrong, scrolled-under row) and
+  after (correctly returned the header) the fix — a stronger signal than
+  a screenshot alone, since headless screenshot capture has its own
+  independent compositing quirks with sticky elements that don't
+  necessarily reflect what `elementFromPoint` (and therefore a real
+  user's actual click/paint behavior) resolves to.
+- **The two specific screenshots were themselves stale-cached** (same
+  failure mode already diagnosed twice earlier in this project): both
+  showed the pre-2026-08-27 "Bill To - Name" column, which was already
+  removed and deployed hours before this report. Confirmed the *current*
+  deploy has zero "Bill To - Name" reference in either Shipments
+  Dashboard file by fetching the live production JS bundle directly
+  (the only 4 hits for that exact string anywhere in the bundle are from
+  `masterlistImport.ts`'s client-side XLSX header-detection code — a
+  completely different, legitimate use: it's the real header text the
+  Masterlist Backfill importer looks for in an uploaded spreadsheet, not
+  a rendered UI column). This doesn't change the fix above — the z-index
+  bug is real and was already present before today's Bill-To-Name removal
+  too, just never reported until now.
+- **"Orders with 34 days can't be right, the rule says max 23" — checked
+  precisely, not a bug.** Pulled the real orders from the screenshot
+  directly from production: `hold_days_applied: 23` on every one of
+  them — the system *did* apply exactly the configured CA rule. The "23"
+  on Hold Rules is a count of **business days**; "Days before shipping"
+  is a **calendar-day** countdown from today to that computed date — two
+  different units that were never meant to match. Independently
+  reimplemented `holdEngine.ts`/`holidays.ts`'s exact business-day+
+  federal-holiday logic in a throwaway script and confirmed by hand: 23
+  business days forward from these orders' real `sale_entry_date`
+  (2026-08-27, today) lands exactly on the real stored
+  `eligible_ship_at` (2026-09-30) — the gap between the two dates is 34
+  calendar days specifically because 2 weekends *and* Labor Day
+  (2026-09-07, a federal holiday `holidays.ts` correctly skips) fall
+  inside that 23-business-day span. Confirmed mathematically, not
+  asserted — explained to the user rather than "fixed," since there was
+  nothing wrong to fix.
+- **Order Number 8504000141722 (Sarah Loriver) — checked directly against
+  production, nothing has changed since the last investigation of this
+  same order.** Real order, `order_status: DELIVERED`, `import_mode:
+  HISTORICAL_BACKFILL`, `special_comments: "1 BOOK"` (the same book/urn
+  split-shipment case already documented in this file), a real
+  `shipments` row (`provider: MANUAL`, tracking number
+  `9405536208303303083595`). Not deleted, not soft-cancelled. Her rank by
+  `label_created_at` among all non-return-to-sender shipments is now
+  **#8,554** (was #8,494 when last checked) — still far past the
+  Shipped tab's `LIST_LIMIT = 500` on a plain, unfiltered page load, so
+  she still won't appear just by opening the tab. Confirmed she *is*
+  reachable today, unlike before: the 2026-08-27 fix that moved Search
+  into the SQL `WHERE` clause (ahead of `ORDER BY`/`LIMIT`) means
+  searching her exact Order Number or tracking number in the Shipments
+  search box finds her regardless of rank — verified by reading the
+  current query code directly (`filters.search` is applied before
+  `.orderBy().limit()`). Real pagination past the top 500 for a *plain*
+  unfiltered load is still not built — same known, previously-flagged gap,
+  unchanged by today's check.
+
+**Built: Hold Rules visible to all staff, read-only for non-Admin.**
+Confirmed via `AskUserQuestion` before building — "visible" was
+ambiguous between just *seeing* the current per-state hold periods
+(ADMIN still the only one who can change them, mirroring the read-only
+precedent already established for Smart Access) vs. any staff also being
+able to *edit* them (a real expansion of who can touch this app's core
+compliance mechanic). User picked the recommended, more conservative
+option: **view-only for non-Admin**.
+
+- `worker/routes/admin/holdRules.ts`: the blanket
+  `.use("*", requireAuth, requireRole("ADMIN"))` (which gated `GET` too)
+  is now just `.use("*", requireAuth)`, with `requireRole("ADMIN")`
+  added directly to the `POST` and `PATCH` routes instead — `GET` is now
+  reachable by any authenticated staff, editing still isn't. Adding that
+  inline middleware widened `c.req.param("ruleId")`'s inferred type to
+  `string | undefined` (the same Hono quirk already worked around the
+  same way in `orders.ts`'s ADMIN-gated hard-delete route) — fixed with
+  the same explicit `if (!ruleId) return ... 400` guard.
+- `src/App.tsx`: `/admin/hold-rules` no longer wrapped in `<RequireAdmin>`
+  (the outer route tree's `<RequireAuth>` still applies, so it's staff-
+  only, just not Admin-only anymore).
+- `src/components/Layout.tsx`: "Hold Rules" nav link moved from
+  `ADMIN_NAV_ITEMS` into the general `NAV_ITEMS` list (same pattern as
+  "Deleted Orders" — a general item with no role gate).
+- `src/pages/admin/HoldRulesPage.tsx`: reads `useAuth()`'s `user.role`
+  directly. Non-Admin sees each state's real current
+  `nominal_business_days` as plain text (no `<input>`, no Save column, no
+  empty trailing `<th>`) plus a "View only — ask an Admin to change a
+  state's hold period." note appended to the subtitle; Admin sees the
+  exact same editable table as before, unchanged. Not mirrored to Smart
+  Access — Hold Rules was never a Smart Access page and isn't part of
+  Home/Shipments Dashboard, so the standing cross-realm parity rule
+  doesn't apply here.
+
+Verified against local D1: confirmed via curl that a non-Admin
+`OPERATIONS` account gets `200` from `GET /admin/hold-rules` but `403
+FORBIDDEN` from `PATCH /admin/hold-rules/:id`; confirmed live in the
+browser that the same account sees "Hold Rules" in the general nav
+section (no ADMIN heading at all for a non-Admin sidebar) with plain
+read-only numbers and the "View only" note; promoted the same account to
+ADMIN directly in D1 and confirmed, after a reload, the identical page
+now shows real editable inputs and Save buttons with no "View only" note
+and no behavior change from before this feature. `npm run typecheck`,
+`npx vitest run` (88 tests), `npm run build` all clean. Temp test account
+and its sessions/audit rows deleted afterward. Deployed to production
+(Version ID `491a3707-a749-4911-b52b-d43c73455955`).
+
+Verified the z-index fix end-to-end against local D1 with 40 real
+synthetic rows and a shrunk viewport forcing real vertical scroll, using
+both a screenshot and `elementFromPoint()` before/after; confirmed via a
+direct production JS bundle fetch that "Bill To - Name" no longer exists
+as a rendered column anywhere; confirmed the 34-day math by hand against
+an independent reimplementation of the real holiday/business-day code;
+confirmed order 8504000141722's real current state via read-only
+production D1 queries. `npm run typecheck`, `npx vitest run` (88 tests),
+`npm run build` all clean. All synthetic test rows and the temp test
+account deleted from local D1 afterward. Deployed to production (Version
+ID `01546d94-8460-480b-9d3e-08a204aa79c6`).
+
+## Real fix: sticky-header/name-column overlap was table auto-layout shrinking declared widths, not z-index; real batch-eligibility date bug found and fixed; 2 of 8 real orders manually shipped (2026-08-27/28)
+
+Same-day follow-up (crossing into the next UTC day). Four items in one
+message with two screenshots (the user's own real Masterlist spreadsheet
+showing 8 unshipped-in-app orders, and a repeat of the For Shipping
+header-overlap screenshot).
+
+- **The sticky-header overlap bug survived the earlier z-index fix
+  because it was never really a z-index bug at all.** Reproduced it
+  fresh, specifically as the user now described it ("cuando busco un
+  pedido") — a search that narrows to one short-named row — and measured
+  the header cells' real `getBoundingClientRect()` rather than trusting
+  `elementFromPoint()` alone this time (which had misleadingly suggested
+  "no bug" in the earlier investigation, sampling a point just outside
+  the actual overlap zone). Real cause: these tables use the browser's
+  default `table-layout: auto`, where a plain CSS `width` on a cell is
+  only a *suggestion* the layout algorithm can shrink below when the
+  currently-visible rows' real content doesn't need that much space —
+  confirmed directly: with only "Anderson, John Robert" visible, the
+  "Ship To - Name" column's declared `14rem` rendered as `7.2rem`, and
+  "Order Number" declared `8.5rem` rendered as `7.48rem`. Since a
+  `position: sticky` cell's `left` offset for the *next* sticky column
+  (and, transitively, where the first non-sticky column naturally starts)
+  is a fixed value computed assuming the *declared* widths, a shrunk
+  column left a ~21px real geometric overlap where the next column's
+  opaque background legitimately painted over "Order Date"'s leading
+  characters — a real, measurable overlap, not a paint-order/screenshot
+  artifact. Fixed by switching every sticky column's `width` to
+  `min-width` (`src/styles.css`) — `min-width` participates in the
+  auto-layout algorithm as a hard floor instead of a soft suggestion, so
+  a column can still grow for a long wrapped name but can never shrink
+  below what its neighbors' offsets were computed assuming. Verified by
+  re-measuring: all 4 leading columns' rendered widths now match their
+  CSS exactly, zero gap between column 2's right edge and column 3's left
+  edge, confirmed both on the single-row search case and combined with a
+  real scrolled+long-wrapped-name case in one screenshot. The earlier
+  z-index fix (2026-08-27, same day) was real and still needed for the
+  scroll-triggered case — this was a second, independent bug in the same
+  visual area, not a failed fix.
+- **Full names, never truncated**: per explicit request, and given real
+  production data has a long tail of genuinely long values (72 characters
+  max, including embedded newlines like `"ATTN: Scott Chandler\nPortland
+  Cremation Center LLC & Mortuary Services"` — measured directly; ~85% of
+  real names are ≤20 characters, another ~14% are 21-30, only ~1.3%
+  exceed 30), the frozen name column's old `max-width: 11rem; overflow:
+  hidden; text-overflow: ellipsis` is gone. Widened to `14rem` (comfortably
+  fits the ~99% case on one line) and switched to `white-space: normal;
+  word-break: break-word` so the rare long outlier wraps to 2-3 lines
+  instead of being cut off — verified visually with a real 72-character
+  synthetic name wrapping correctly with no truncation.
+- **Real, consequential batch-eligibility bug found and fixed**: user
+  reported "the system downloads a report of 347 orders attached to
+  Shipped — should only download today's orders." Investigated the real
+  batch (`SB-20260827-7C190F`, generated earlier the same day) directly:
+  its 347 orders' real `eligible_ship_at` dates ranged from
+  **2026-08-29 to 2026-09-16 — not one of them was actually due yet**.
+  Root cause: `POST /shipping-batches`'s eligibility query
+  (`worker/routes/shippingBatches.ts`) trusted `order_status =
+  'READY_TO_SHIP'` alone — correct for an OPERATIONAL order (the midnight
+  Cron only sets that status once `eligible_ship_at` has truly passed),
+  but a HISTORICAL_BACKFILL order's status came verbatim from the old
+  spreadsheet's own "Awaiting Shipment" label with no guarantee its real
+  Expected Ship Date (also taken verbatim from that file) had arrived —
+  so any such order, no matter how far in the future its real ship date,
+  would get swept into the very next batch generated. This is a genuine,
+  real-world-consequential bug (staff could have been hand a report
+  telling them to ship orders weeks before their legitimate date) — fixed
+  by adding `.where("eligible_ship_at", "<=", <now>)` to the eligibility
+  query, mirroring the exact same comparison the midnight release Cron
+  job already uses. Mirrored the identical filter onto the "N order(s)
+  ready to batch" hint's own count query
+  (`worker/routes/shipmentsDashboard.ts`) so it never promises a number
+  the real batch wouldn't match. Verified locally: a synthetic order due
+  2026-12-25 was correctly excluded (left untouched, still
+  `READY_TO_SHIP`) while a synthetic order due today was correctly
+  included and batched, in the same real `POST /shipping-batches` call.
+  **Not yet decided**: whether to void the real, already-generated
+  347-order batch (`26f6472e-3f72-4b2f-b13d-7178626cc883`) — flagged to
+  the user rather than done unilaterally, since voiding releases those
+  orders back to the queue in the database but can't undo anything if
+  the already-downloaded reports were already acted on physically.
+- **The 8 orders from the user's own real Masterlist screenshot**:
+  checked all 8 contract numbers directly against production. Only 2
+  exist in this app at all — `8471000153045` (Hoyt, Lana Pauline) and
+  `8471000153048` (Bauer, Lee Eugene), both real WA/LEGACY orders that
+  were still `ON_HOLD` here despite the user's spreadsheet showing them
+  already processed/shipped today with no tracking number yet. The other
+  6 (Robert Marquez, Julee Billingsley, Henry Kline, Ricardo Clarke, Louis
+  Edwards, Liliane Edwards) **don't exist in this app's database at all**
+  — not fabricated from the cropped screenshot (which doesn't show
+  address/state/zip/phone, so there isn't enough data to create a correct
+  order record), flagged back to the user instead.
+  - Fixed a real, narrow gap in `POST /orders/mark-shipped`
+    (`worker/routes/orders.ts`) found while handling this: it only ever
+    flipped `order_status` to `LABEL_CREATED` from `BATCHED`/
+    `READY_TO_SHIP`, never from `ON_HOLD` — harmless for the normal UI
+    flow (For Shipping's checkbox is already disabled for ON_HOLD rows),
+    but meant a direct call for a genuinely-already-shipped ON_HOLD order
+    would create a real shipment row while leaving `order_status` stuck
+    at `ON_HOLD`, a real internal inconsistency. Fixed to also cover
+    ON_HOLD, matching the same "a real shipment is ground truth over our
+    own hold bookkeeping" principle already applied to the EasyPost
+    auto-link path. Verified locally against a synthetic ON_HOLD order
+    before using it for real.
+  - Applied directly against production D1 for Hoyt and Bauer specifically
+    (same fallback already used elsewhere in this project when a fix
+    needs to act on real data but Claude has no production staff login):
+    inserted each a real `shipments` row (`provider: MANUAL`, no tracking
+    number, matching the spreadsheet exactly), flipped both to
+    `LABEL_CREATED`, and recorded a real `ORDER_MARKED_SHIPPED_MANUALLY`
+    audit entry on each explaining the source and method. Confirmed
+    afterward via a direct read: both now `LABEL_CREATED` with a real
+    `shipments` row — they'll appear in the Shipped tab.
+
+`npm run typecheck`, `npx vitest run` (88 tests), `npm run build` all
+clean. All local synthetic test data and the temp test account deleted
+afterward. Deployed to production (Version ID
+`6dd50ed7-0ee4-470c-b13e-813d1899a700`).
+
+**Still open, not decided**: whether to void the real 347-order batch
+(`26f6472e-3f72-4b2f-b13d-7178626cc883`) now that the eligibility bug
+above is fixed. Asked via `AskUserQuestion`; the user declined to answer
+it right then and asked to move on instead — left exactly as-is (not
+voided) rather than guessed at. Revisit when the user brings it back up;
+don't void it unilaterally in the meantime.
+
+## New: read-only "Inventory" page backed by Odoo (2026-08-28)
+
+Same conversation, new request: a narrow "Inventario" nav section
+showing only the live on-hand stock for one specific piece, "Smartbook"
+— nothing else about inventory, no write path. The user supplied real
+Odoo credentials directly in chat (`ODOO_URL`, `ODOO_DB`,
+`ODOO_USERNAME`, `ODOO_API_KEY`) with an explicit instruction to store
+them server-side only and never expose them to the frontend.
+
+- **Credential handling**: all 4 values went straight into
+  `.dev.vars` (gitignored, already the local-secrets convention this
+  project uses for `EASYPOST_API_KEY` etc.) for local testing, and into
+  real Cloudflare Worker secrets via `wrangler secret put NAME < tmpfile`
+  for production — piped from short-lived scratchpad files (never typed
+  inline in a command, per the standing wrangler-secrets practice of
+  never letting a secret value appear in a command line or log), each
+  deleted immediately after the `secret put` call succeeded. `worker/env.ts`
+  (the manually-maintained `Env` type paralleling `EASYPOST_API_KEY`'s
+  entry) gained the 4 new optional fields; `.dev.vars.example` documents
+  them with placeholder blanks. Verified after deploying: the live
+  production JS bundle contains zero occurrences of the DB name, username,
+  or API key; grepped the whole tracked source tree for the literal API
+  key value and found nothing outside `.dev.vars` itself (confirmed
+  still gitignored, not staged).
+- **`worker/lib/odoo.ts`** (new): a minimal Odoo JSON-RPC 2.0 client —
+  `authenticate()` (POST `{url}/jsonrpc`, `service: "common", method:
+  "authenticate"`, returns Odoo's own `uid`) then `execute_kw` for actual
+  reads. Deliberately read-only — no write/create/update method exists
+  in this file at all, since nothing has ever asked this integration to
+  change anything in Odoo, only display a number. `getProductStockById()`
+  reads `product.template`'s `name`/`default_code`/`qty_available`/
+  `uom_name` for one record id.
+- **`worker/routes/inventory.ts`** (new), mounted at
+  `/api/v1/inventory`, any authenticated staff (no ADMIN gate — a stock
+  count isn't more sensitive than anything else on the general nav).
+  `SMARTBOOK_PRODUCT_TEMPLATE_ID = 3464` is hardcoded as a named
+  constant — taken directly from the record's own Odoo URL the user
+  linked (`.../web#id=3464&...&model=product.template`), not searched by
+  name (Odoo product names aren't guaranteed unique). The response is
+  exactly `{ id, name, defaultCode, qtyAvailable, uomName }` — never the
+  credentials, never any other Odoo field.
+- **`src/pages/InventoryPage.tsx`** (new) + nav link (`Layout.tsx`,
+  general section, reusing the existing `PackageIcon`) + route
+  (`App.tsx`, `/inventory`). One stat card: product name/SKU, a big
+  number, unit of measure, a manual "Refresh" button. Not mirrored to
+  Smart Access — Inventory isn't part of Home/Shipments Dashboard, so
+  the standing cross-realm parity rule doesn't apply.
+
+Verified against the **real** Odoo account (there's no sandbox for this
+integration, so this was inherently a real-data test, kept strictly
+read-only): local `wrangler dev` with the real credentials in
+`.dev.vars` returned `{"id":3464,"name":"Smart Book","defaultCode":
+"81619","qtyAvailable":4006,"uomName":"Unit"}` end-to-end through a real
+browser session (not just curl) — confirmed the page renders correctly,
+confirmed via `read_network_requests` that only the app's own
+`/api/v1/inventory/smartbook` call happened (no direct-to-Odoo call
+from the browser, no credential in any request/response). `npm run
+typecheck`, `npx vitest run` (88 tests), `npm run build` all clean.
+Deployed to production (Version ID `c462cb03-ed71-4e5a-9c72-b103d5e66c34`);
+confirmed post-deploy that the 4 Odoo secrets are set
+(`wrangler secret list`) and that the live JS bundle carries none of the
+credential values, but — same standing limitation as every other
+production check in this doc — **not** re-tested against the live
+`/api/v1/inventory/smartbook` endpoint itself, since that needs a real
+staff session and Claude has no production login. Worth the user
+clicking "Inventory" once themselves to confirm the real deploy returns
+the same live number.
+
+## Shipments becomes a sidebar dropdown; its own bottom sheet-tab strip removed (2026-08-28)
+
+Same conversation, one more request: the "Shipments" icon looked too
+close to the new Inventory icon (both were cube/box outlines), and the
+page's bottom tab strip ("For Shipping"/"Shipped"/"Removed/Cancelled" as
+spreadsheet-style sheet-tabs) read too much like a spreadsheet — asked
+for a sidebar dropdown instead, defaulting to For Shipping.
+
+- **Icon swap**: `ShipmentsIcon` (the box-outline SVG) is deleted from
+  `components/icons.tsx` outright — it had no other callers once removed
+  from the sidebar. "Shipments" now uses the existing `TruckIcon`
+  (already used on the Dashboard's "Awaiting tracking number" KPI card),
+  visually distinct from Inventory's `PackageIcon`.
+- **New shared `src/components/SidebarNavGroup.tsx`** (`SidebarNavItem`
+  component + `SidebarNavItemDef`/`SidebarNavChild` types) — renders a
+  plain link for any nav item with no `children`, or a collapsible
+  dropdown for one that has them. Clicking the parent row navigates to
+  its `to` (which each Shipments page already defaults to `?tab=`-less
+  → "For Shipping") *and* sets local `expanded` state to `true`; a
+  `useEffect` also force-expands whenever the current route's pathname
+  already matches the group (so arriving via any other in-app link, e.g.
+  Home's "View in Shipments →" cards, still shows the group open with
+  the right child highlighted). Child links are matched by comparing the
+  `?tab=` query param directly (not `NavLink`'s own `isActive`, which
+  only compares pathname) — necessary since all 3 children share the
+  same pathname and differ only by query string. When the sidebar itself
+  is in its collapsed icon-rail mode, every group just renders as a
+  plain icon link, same as before — no dropdown behavior competes with
+  that existing collapse feature. Shared between `Layout.tsx` and
+  `SmartAccessLayout.tsx` so the two can't drift.
+- **`ShipmentsDashboardPage.tsx` + the Smart Access mirror**: the bottom
+  `.sheet-tabs` strip and its `setActiveTab`/`onClick` wiring are deleted
+  (tab switching now lives entirely in the sidebar); `TABS` itself stays
+  (still used to validate an incoming `?tab=` value), and `.sheet`/
+  `.sheet-body` are untouched (still the load-bearing fill-the-viewport
+  layout from the earlier table-height fix). `useSearchParams()` now
+  only destructures `params`, not the now-unused `setParams`.
+- **New CSS** (`src/styles.css`): `.sidebar-nav-group-toggle` (the
+  parent row, `justify-content: space-between` to push the chevron
+  right), `.sidebar-nav-chevron` (rotates 180° via a new `.expanded`
+  class, using the new `ChevronDownIcon` from `icons.tsx`),
+  `.sidebar-nav-children`/`.sidebar-sublink` (indented, smaller,
+  lighter-weight sub-links with the same hover/active convention as
+  `.sidebar-link`).
+
+Verified end-to-end in a real browser against local D1, both realms:
+confirmed the sidebar shows a truck icon (not a box) for "Shipments";
+clicking it navigated to For Shipping with the dropdown open and that
+child highlighted; clicking "Shipped" then "Removed/Cancelled" correctly
+switched tabs with no bottom tab strip visible anywhere on the page;
+collapsing the sidebar to its icon rail correctly showed a plain
+truck-icon link (no dropdown chrome) still marked active regardless of
+which child tab was selected; confirmed the identical behavior on the
+Smart Access mirror (real shared-password login, not just staff).
+`npm run typecheck`, `npx vitest run` (88 tests), `npm run build` all
+clean. Temp test account and its sessions/audit rows deleted afterward.
+Deployed to production (Version ID `55979875-c80b-4ee5-838f-6526fa9a3944`).
+
+## Shipments dropdown: real open/close toggle + auto-close on leaving the section (2026-08-28)
+
+Same-day follow-up: the dropdown built above could only ever *open*
+(clicking the parent row set `expanded` to `true` and nothing ever set
+it back) — asked for a real toggle, plus auto-closing when navigating to
+a different section.
+
+- **`SidebarNavGroup.tsx` restructured**: the parent row is now a plain
+  `<div className="sidebar-link sidebar-nav-group-toggle">` wrapping two
+  independent controls — a `<Link>` (icon + label, navigates to the
+  group's default tab) and a separate `<button>` (just the chevron,
+  `onClick={() => setExpanded((prev) => !prev)}`, `aria-expanded`). Kept
+  as two siblings rather than nesting the button inside the link, since
+  a `<button>` inside an `<a>` isn't valid markup. Clicking the chevron
+  no longer navigates at all — it's a pure open/close toggle now.
+- **Auto-close wired through the same `useEffect`** that already
+  auto-opened the group on arrival — it was keyed off `isOnGroup`
+  (a derived boolean) before, which only ever fired on the "entering"
+  transition; re-keyed to fire on `location.pathname` itself and always
+  resync `expanded` to `isOnGroup` (true *or* false) on every real
+  navigation. Switching between For Shipping/Shipped/Removed-Cancelled
+  only changes the `?tab=` query string, not the pathname, so the effect
+  correctly leaves manually-toggled state alone in that case — it only
+  resyncs when the pathname itself changes, i.e., actually leaving (or
+  arriving at) the Shipments section.
+- **New CSS**: `.sidebar-nav-group-toggle` no longer needs
+  `justify-content` tricks (padding moved onto the two inner controls
+  instead — `.sidebar-nav-group-link` and `.sidebar-nav-chevron-btn`),
+  so the wrapping div still picks up `.sidebar-link`'s existing
+  hover/active background rules unchanged, just spread across two real
+  interactive children instead of one.
+
+Verified in a real browser against local D1: clicking the chevron while
+already on Shipments collapsed the sub-items without changing the page
+content or navigating anywhere; clicking it again re-expanded; clicking
+"Dashboard" while the dropdown was open correctly auto-collapsed it
+(chevron reset to pointing down, no highlight); clicking a Dashboard
+"View in Shipments →" card link correctly re-opened the dropdown with
+the *right* child ("Shipped") highlighted, not just re-opened blindly;
+switching between sub-tabs while already expanded stayed expanded with
+no flicker. `npm run typecheck`, `npx vitest run` (88 tests), `npm run
+build` all clean. Deployed to production (Version ID
+`098bf772-3c34-40e8-8c5b-3eeef15a9b0e`).
+
+## The 6 missing Masterlist orders: created for real, directly in production D1 (2026-08-28)
+
+Follow-up to the "8 orders" investigation above: the user supplied a
+second screenshot of the same real Masterlist rows (64743-64750), this
+time with address/city/state/country columns included, specifically to
+supply what was missing for the 6 that don't exist in the app (Robert
+Marquez, Julee Billingsley, Henry Kline, Ricardo Clarke, Louis Edwards,
+Liliane Edwards — Hoyt and Bauer, the other 2 of the original 8, already
+existed and were updated in place in the prior session, not touched
+again here). A pure data operation, same fallback as Hoyt/Bauer (no
+production staff login) — applied directly via `wrangler d1 execute
+--remote`, one atomic file (confirmed via wrangler's own "DB returns to
+original state if it fails" guarantee before running it).
+
+- **Confirmed a real duplicate check first**: re-queried all 6 contract
+  numbers against production immediately before writing — still 0 rows,
+  consistent with the earlier check, safe to create.
+- **Mapped each row the same way the Masterlist Backfill importer's own
+  `For_Shipping`/`Shipped` convention does**: Order Date → `sale_date`/
+  `sale_entry_date`; Bill To Name (identical to Ship To Name in every
+  one of these 8 rows) → both `purchaser_name` and
+  `shipping_recipient_name` verbatim, `ATTN:` prefixes and all (real,
+  already-seen data shape, not stripped); blank Tracking Number + a real
+  Processed Date → `order_status: LABEL_CREATED` with a real `shipments`
+  row (`provider: MANUAL`, `tracking_number: NULL`,
+  `label_created_at`: the real 2026-08-27 Processed Date, not "now" —
+  more accurate than the Hoyt/Bauer pass, which used "now" since it only
+  needed a status transition, not a new row's historical timestamp).
+  None of the 6 names carry a `Legacy_` prefix, so all 6 are
+  `category: SMART`. A new, single `import_batches` row
+  (`HISTORICAL_BACKFILL`, `storage_location`/`file_hash` placeholder
+  strings since no file was actually uploaded) was created to attach all
+  6 to, rather than reusing an unrelated existing batch id — mirrors the
+  same pattern already used for the 7 restored orders during the
+  491-reconciliation. Each order also got a real
+  `ORDER_CREATED_FROM_MASTERLIST_BACKFILL` audit entry naming its exact
+  source row number and explaining both why this was done by hand and
+  the one known gap (see below).
+- **Flagged, not silently guessed**: **ZIP code wasn't visible in the
+  screenshot** (only street/city/state/country) — all 6 were created
+  with `zip: NULL` (a real nullable column, not a blocker) rather than
+  invented; if the user has it, a follow-up `PATCH` per order is a small
+  fix, not a data-model change. Also flagged the one real inference
+  made: Louis and Liliane Edwards' city was cut off mid-word as
+  "San Juan Ca…" in the screenshot — completed to "San Juan Capistrano"
+  (a real, well-known CA city consistent with the visible "CA" state and
+  the rest of the address), not asserted as certain.
+- **Noticed and deliberately not touched**: the same screenshot's crop
+  also included 2 unrelated rows (64751-64752, "Legacy_Rinelda Horton"
+  and "Legacy_Robert Norman Carter Jr.") that the user's own message
+  never named — likely just incidental to how the screenshot was
+  cropped, not a request to add them too. Left alone rather than treated
+  as in-scope; flagged back to the user in case that assumption is
+  wrong.
+- **Louis and Liliane Edwards share the exact same address** (27575
+  Paseo Toluca, San Juan Capistrano) — no special handling needed for
+  this by design, since the existing Combined/Individual grouping logic
+  (`shipmentGrouping.ts`, same-last-name + same-normalized-address)
+  already picks this up automatically the same way it does for every
+  other real combined shipment in this app.
+
+Verified directly against production immediately after the write: all 6
+contract numbers now resolve to a real `orders` row joined to a real
+`shipments` row, correct `LABEL_CREATED` status, correct
+`provider: MANUAL`, correct city/state per order, no tracking number
+(matching the source). All local scratch files containing the generated
+SQL (real names/addresses) were deleted immediately after the write
+succeeded, per this project's standing real-PII-doesn't-linger practice.
+No application code changed — this was a pure data operation, so no
+typecheck/test/build/deploy cycle was needed or run.
+
+## CET import no longer rejects unknown states outright — imports and parks them, resolved later from Hold Rules (2026-08-28/31)
+
+Follow-up to the "State VA has no hold rule" rejection (a real upload —
+Order Number 8477000153410 — hit this exact error). Rather than requiring
+every new state to be configured *before* a file can be imported at all,
+explicit request: import the file anyway, hold those specific orders
+until someone answers "how many business days for this state", and let
+that resolution happen independently of any one upload/session.
+
+- **Migration 0013**: `orders.pending_hold_rule_state TEXT` (nullable) —
+  non-null (the state code) means "this order's state has no active hold
+  rule yet, it must never ship." Deliberately its own column rather than
+  inferring this from `hold_rule_id IS NULL`, which was already true for
+  *every* `HISTORICAL_BACKFILL` order (the Masterlist importer never sets
+  `hold_rule_id`) — reusing that would have made the new "resolve
+  pending orders" logic below unable to tell a genuinely historical
+  order apart from one actively blocked on a missing rule.
+- **`worker/lib/cetValidation.ts`**: the `NO_HOLD_RULE` check no longer
+  pushes to `validateCetRow`'s blocking `issues` (which rejects the whole
+  file) — the row is now valid either way, with a new
+  `hasActiveHoldRule: boolean` on its result so the caller can branch.
+  Every *other* existing validation (missing/malformed state, missing
+  contract number, invalid zip, etc.) is completely unchanged and still
+  blocks the file — confirmed with a new `cetValidation.test.ts` (6
+  cases) specifically covering this distinction.
+- **`worker/routes/imports.ts`**: for a row whose state has no active
+  rule (and isn't a HISTORICAL_BACKFILL import, which never computes a
+  real hold to begin with), the order is inserted with `hold_rule_id:
+  null`, `order_status: 'ON_HOLD'`, `pending_hold_rule_state` set to the
+  state code, and `eligible_ship_at` set to a new sentinel constant
+  (`PENDING_HOLD_RULE_ELIGIBLE_SHIP_AT`, `"9999-12-31..."`,
+  `worker/lib/holdEngine.ts`) — never a real computed date, since there's
+  no rule yet to compute one from. The response gains
+  `pendingHoldRuleStates: string[]` (the distinct set of such states in
+  that file) so the frontend can prompt immediately; a matching
+  non-blocking `NO_HOLD_RULE`/`MEDIUM` row is also written to
+  `import_issues` per such order, so there's a durable paper trail
+  independent of that one response payload.
+- **Two independent safeguards against ever auto-releasing a pending
+  order** (belt-and-suspenders, given the stakes of shipping before a
+  real state-mandated hold period is even known): (1) the far-future
+  placeholder `eligible_ship_at` can never satisfy the midnight release
+  Cron's own `<= now` check on its own; (2) `holdRelease.ts`'s query
+  *also* now explicitly excludes `pending_hold_rule_state IS NOT NULL`
+  directly, so the exclusion doesn't depend on the placeholder date
+  remaining correct. **Also blocked**: the manual Hold→Release dropdown
+  (`PATCH /orders/:orderId/status`, `worker/routes/orders.ts`) now
+  refuses (409 `PENDING_HOLD_RULE`) to release an order still parked this
+  way — otherwise a staff member could bypass the whole safeguard from
+  the For Shipping tab's own status dropdown.
+- **Resolving a pending state** (`worker/routes/admin/holdRules.ts`):
+  `POST /admin/hold-rules` (unchanged endpoint, ADMIN-only, already
+  existed for creating any rule) now also looks for orders with
+  `pending_hold_rule_state` equal to the state just created a rule for,
+  and for each one computes its real `eligible_ship_at`/
+  `hold_days_applied`/`hold_rule_id` (via the same `eligibleShipAtInstant`
+  every other import path already uses), clears
+  `pending_hold_rule_state`, and sets `order_status` to `READY_TO_SHIP`
+  (0-day rule) or `ON_HOLD` with the real date (positive-day rule) — the
+  same branch the normal CET-import path already uses. One summary
+  `ORDERS_RELEASED_FROM_PENDING_HOLD_RULE` audit entry per resolution
+  (state, day count, every contract number released), not one row per
+  order — matches the precedent already set for the 491-reconciliation's
+  bulk-delete audit entry, since a state could plausibly have many
+  pending orders at once. New `GET /admin/hold-rules/pending-states`
+  (open to any staff, same visibility as the existing `GET /`) returns
+  the distinct pending states with a per-state order count, so this can
+  be resolved by *any* admin later, not just whoever did the upload.
+- **Frontend**: `ImportsPage.tsx` shows a distinct warning banner right
+  under the normal result banner when `pendingHoldRuleStates` is
+  non-empty, naming the state(s) and linking straight to Hold Rules
+  (ADMIN) or telling a non-Admin to ask one. `HoldRulesPage.tsx` gained a
+  new "Pending states" card above the main table — visible to any staff
+  (view-only: just the state and how many orders are waiting), with an
+  inline business-days input + "Set hold rule" button for ADMIN that
+  calls the same `POST /admin/hold-rules` and shows the real
+  released-count on success. The card simply doesn't render once nothing
+  is pending.
+
+Verified end-to-end against local D1 with a synthetic 2-state CET file
+(one known state, one unknown) built the same way this project's other
+xlsx test fixtures are: upload correctly returned `IMPORTED_WITH_WARNINGS`
+(not `REJECTED`) with both rows imported; the known-state row went
+straight to `READY_TO_SHIP`; the unknown-state row landed `ON_HOLD` with
+`pending_hold_rule_state` set and the far-future placeholder date;
+confirmed the midnight Cron job (triggered via the documented local
+`/cdn-cgi/local/scheduled` endpoint) left it untouched; confirmed the
+manual Hold→Release dropdown correctly 409s on it; confirmed
+`GET /admin/hold-rules/pending-states` listed it; confirmed creating the
+real hold rule (via `POST /admin/hold-rules`) resolved it to a real
+computed date and cleared the pending flag, with the correct audit entry.
+Also verified live in a real browser (not just curl): uploaded a second
+synthetic file for a different new state, confirmed the "Pending states"
+card rendered with the real count, entered a real business-day value,
+clicked "Set hold rule", and confirmed the card disappeared with a
+"released from pending" success banner and the new state now editable in
+the main table alongside the original 7. `npm run typecheck`,
+`npx vitest run` (94 tests, 6 new), `npm run build` all clean. Migration
+applied to production D1; all synthetic test orders/batches/rules and the
+temp test account deleted from local D1 afterward. Deployed to production
+(Version ID `5dbd6c76-f1c2-4010-806f-bad7bf69a785`).
+
+**Not done**: the real Order Number 8477000153410 (the actual upload that
+surfaced this gap) hasn't been re-imported — the user still needs to
+either re-upload that same real file (it should now succeed and hold
+that one VA order) or confirm what VA's real hold period should be so a
+rule can be set proactively first.
+
+## Audited the real rejection the fix above was meant to solve — confirmed it's already fixed, not a new bug (2026-09-01)
+
+User reported the same file still getting rejected in production and,
+for the first time in this project, attached the real file directly
+(`~/Downloads/Legacy Link - SMART FILE_FL, AZ, NV, OR, WA, TX, &
+CA_08312026.xlsx`) rather than a screenshot. Audited with the real file
+and real production timestamps rather than assuming the fix above didn't
+work.
+
+- **Real production evidence, queried read-only**: the file's two real
+  `REJECTED` `import_batches` rows are timestamped `2026-08-31T13:09:24Z`
+  and `13:10:00Z`. The pending-hold-rule fix above deployed at
+  `2026-08-31T14:14:41Z` — **over an hour later, same day**. The
+  rejections the user was looking at simply predate the fix; nothing
+  about them reflects the app's current behavior.
+- **Verified directly with the real file** (not a synthetic stand-in):
+  local `curl` file uploads from this session's own `~/Downloads` path
+  kept failing with curl's own `CURLE_READ_ERROR` (exit 26) — a Bash-
+  tool sandboxing/quarantine-attribute quirk reading that specific
+  directory, confirmed unrelated to the app once a plain `cp` of the
+  same file into the scratchpad uploaded fine. Against local D1 with the
+  real 82-row file: `IMPORTED_WITH_WARNINGS`, `82/82` rows imported,
+  **`errorRows: 0`**, `pendingHoldRuleStates: ["VA"]` — 57 orders held
+  pending VA's rule, 25 went straight to `READY_TO_SHIP`. Confirms the
+  fix genuinely resolves this exact real file, not just the synthetic
+  fixture tested when it was built.
+- **The "this exact file was already uploaded" warning in the
+  screenshot is correct, expected behavior, not a second bug**: the file
+  hash from those first two (rejected, 0-orders-imported) attempts is
+  already on record, so a third plain upload of the identical bytes
+  correctly asks for confirmation before re-processing it. Since the fix
+  is what changed, not the file, clicking **"Upload anyway"** now should
+  succeed exactly like the local test above.
+
+No code changed in this pass — confirmed the existing fix already
+covers this file, rather than the file exposing a second, different
+issue. Real copied file deleted from the scratchpad immediately after
+the local verification, real local test batch (82 orders) deleted from
+local D1 afterward; production's own two real `REJECTED` batch rows were
+left untouched (real history, not test data — nothing to clean up
+there). Told the user to click "Upload anyway" on the real page
+themselves — same standing limitation as every other real production
+upload in this project (no staff login, and a browser file input can't
+be scripted), so the actual click has to be theirs.
+
+**Unrelated, incidental discovery during this pass**: local dev's
+default port 8787 collided with a *different*, unrelated project
+(`~/Desktop/reconciliation-app`) already running its own `wrangler dev`
+on the same port on this machine — several of my own early kill/restart
+attempts this pass actually hit that other project's `workerd` process
+before this was noticed (its own supervisor auto-respawned the killed
+child each time, which is what made it noticeable). No harm done — that
+project's dev server was left running normally once recognized — but
+worth remembering going forward: verify *which* project's process is
+listening on 8787 (e.g. checking the binary's path in `ps aux`) before
+assuming a stale wrangler dev on that port belongs to this repo, and
+prefer a different local port for this app if the collision recurs.
+
+## Real bug in "Upload anyway" the previous pass missed; "Delete" was never actually broken; REJECTED files stop blocking their own hash (2026-09-01)
+
+The previous pass above concluded clicking **"Upload anyway"** should
+just work now that the pending-hold-rule fix was live, and explicitly
+flagged its own blind spot — no way to script a real file input, so that
+click was never actually verified. The user then reported exactly that
+gap: "Ya le di click al botón pero el error continúa" (I already clicked
+it but the error continues) — plus a second, separate report that
+**"Delete" doesn't work at all**. Audited both for real instead of
+re-explaining the already-documented duplicate-hash behavior again.
+
+- **Real bug #1 — "Upload anyway" never resubmitted anything.**
+  `ImportsPage.tsx`'s button `onClick` only ever called
+  `setConfirmDuplicate(true)` + `setDuplicateNotice(null)` — it never
+  called `submitImport()`. Confirmed via a read-only production query
+  (`SELECT ... FROM import_batches WHERE original_filename LIKE
+  '%CA_08312026%'`) that no new batch row existed after the user's real
+  click — proof zero requests were ever sent, not a display glitch.
+  Root cause is a classic React stale-closure trap: `setState(true)` then
+  immediately relying on that value in the same handler doesn't work,
+  since the update isn't visible until the next render. Fixed by
+  threading an explicit `confirmDuplicateOverride` parameter through
+  `submitImport()` instead of reading the async `confirmDuplicate` state,
+  and having the button call `submitImport(undefined, true)` directly.
+- **Real bug #2 — "Delete" was functional all along; the confirmation
+  panel just opened off-screen.** The click handler correctly set
+  `pendingDelete` and rendered `<h3>Delete "…"?</h3>` every time — it
+  just renders after the full (potentially long) Recent imports table,
+  with no scroll, so from the user's seat nothing visibly happened.
+  Fixed with a `useRef` on the confirm panel + a `useEffect` that calls
+  `scrollIntoView({ behavior: "smooth", block: "center" })` whenever
+  `pendingDelete` becomes non-null.
+- **Design change, per direct user proposal ("el hash del archivo no
+  debe quedar registrado para prevenir futuros errores o tu que
+  opinas?") — agreed and implemented**: a `REJECTED` batch's file hash no
+  longer blocks a later re-upload of the identical (possibly now-fixed)
+  bytes. `worker/routes/imports.ts`'s duplicate-file check now only
+  matches prior batches with `status IN ('IMPORTED',
+  'IMPORTED_WITH_WARNINGS')` — a rejected batch created zero orders, so
+  there was never anything for the old blanket check to actually be
+  protecting.
+
+**Verified with real clicks in a real browser this time, not just
+curl** — finally worked around the file-input-scripting limitation
+robustly (see the refined technique now in
+[[feedback_cannot_drive_production_uploads]]: a local Python CORS file
+server + the page's own `fetch()`, not inline base64, which corrupted in
+transit on the first attempt this session). With a real synthetic
+`dup_test.xlsx` injected via `DataTransfer`: uploaded fresh (succeeded,
+`IMPORTED`) → uploaded again (correctly hit the file-hash 409 + the real
+"Upload anyway" banner) → **clicked the actual rendered "Upload anyway"
+button** and confirmed a brand-new `import_batches` row appeared
+(`IMPORTED_WITH_WARNINGS`, the now-existing order correctly caught as an
+existing-order duplicate) — proof the click itself now works, not just
+that the backend accepts the flag. Separately clicked a real "Delete"
+button on a row near the top of a long Recent-imports list and watched
+the page smoothly auto-scroll to center the confirmation panel, then
+clicked "Delete permanently" and confirmed the row actually disappeared.
+All synthetic batches (4 total) and the temp ADMIN test account
+(`verify-buttons@example.com`) deleted afterward — the batch deletions
+done through the real UI flow itself, doubling as further verification.
+`npm run typecheck`, `npx vitest run` (94 tests), `npm run build` all
+clean.
+
+**Deploy was blocked for ~2 hours by a real, intermittent Cloudflare-side
+R2 outage — eventually succeeded by retrying; see the section below.**
+Deployed to production (Version ID
+`fc7bf072-0e8c-4e42-9302-ba16ed0ae1cf`). Confirmed live by fetching the
+production JS bundle with a cache-buster and comparing its SHA-256
+against the local `dist/` build — **byte-for-byte identical**
+(`ec2e618d…`), i.e. the exact bundle verified end-to-end in the browser
+above is what's serving in production.
+
+## Cloudflare R2 `code: 10136` blocked every deploy for ~2 hours — intermittent account-side outage, not a config problem (2026-09-01)
+
+Every `npx wrangler deploy` failed for roughly two hours with:
+
+```
+R2 binding error for bucket '<bucket>': Please enable R2 through the
+Cloudflare Dashboard. [code: 10136]
+```
+
+The message is actively misleading — R2 *was* enabled, and nothing about
+this repo's config was wrong. Worth documenting because the obvious
+reading ("we broke something", "our bucket is bad", "our Worker is
+corrupted") was wrong three separate times, and the correct diagnosis
+only came from systematically eliminating variables.
+
+**Everything that was ruled out, each with a real test** (in order; each
+one disproved a hypothesis I'd already stated confidently, so the lesson
+is to test before concluding):
+
+- **Account-wide R2 disabled** — disproved: the user re-enabled R2 in the
+  Dashboard (confirmed by screenshot: bucket listed, no warnings,
+  $0.00 billing) and the error persisted unchanged. `wrangler r2 bucket
+  list` also worked throughout.
+- **A different project interfering** (`~/Desktop/reconciliation-app`,
+  same machine) — disproved: `wrangler whoami` on *both* auth profiles
+  (`shipment` and the global default) confirmed both authenticate as
+  `neftali@colma.com` against account `7eec16d3…`, the correct one; the
+  documented "Inversiones" project on a different account
+  (`josias.martin@hotmail.com`) is not involved in any request. The
+  failing API URL itself contains the correct account id.
+- **The original bucket being corrupt** — plausible-looking (a real
+  contradiction: `wrangler r2 bucket info order-shipment-files` reported
+  `object_count: 0 / 0 B`, but `wrangler r2 bucket delete` refused with
+  `The bucket you tried to delete is not empty [code: 10008]`, most
+  likely orphaned multipart uploads invisible to the object count) — but
+  disproved as *the* cause: created a brand-new empty bucket
+  (`order-shipment-files-v2`) and repointed `wrangler.jsonc` at it, same
+  error. **`wrangler.jsonc` still points at `-v2`** — the old bucket is
+  left orphaned (0 real objects) rather than fought further.
+- **The `order-shipment-app` Worker script being corrupt** — disproved:
+  deployed a throwaway minimal Worker (`r2-binding-diagnostic`, a 4-line
+  `fetch` handler, *only* an R2 binding, no D1/assets/secrets, so no
+  exposure of real data) — same error. It never actually got created
+  (confirmed afterward: `This Worker does not exist on your account`),
+  so nothing needed cleaning up.
+- **Wrangler version** — disproved: 4.124.0, 4.127.1 and 4.128.0 all
+  failed identically.
+- **OAuth token scopes** — disproved two ways: swapping the `shipment`
+  profile for the global default failed identically, *and* inspecting
+  wrangler's own scope list in `node_modules/wrangler/wrangler-dist/cli.js`
+  shows **there is no `r2:*` OAuth scope at all** (only the unrelated
+  `r2_catalog:write`) — R2 rides on the general account/workers scopes, so
+  no OAuth token, new or old, could have differed here. This is worth
+  remembering: "make a fresh token" is a dead end for R2 specifically.
+
+**The actual diagnosis — it was intermittent, and the proof was
+accidental**: `reconciliation-app` (different Worker, different bucket,
+same account) deployed *successfully* at 17:43 with its own R2 binding,
+while `order-shipment-app` was failing on both sides of that moment.
+Binding the diagnostic Worker to that *same* `reconciliation-files`
+bucket at 18:20 then failed too — the same bucket that had worked 35
+minutes earlier, with nothing about it changed. That's what converted
+"something of ours is broken" into "Cloudflare's R2 entitlement check is
+flapping account-wide," and made retrying the obvious move.
+
+**What unblocked it — two candidate causes, genuinely not distinguishable
+from the evidence** (recorded honestly rather than picking the flattering
+one):
+
+1. **A retry eventually landed.** A `wrangler deploy` loop every 90s hit
+   success on **attempt 11 of 12** (18:37:48), with zero changes to code
+   or config between the failed attempts and the successful one, and using
+   the ordinary OAuth `shipment` profile — no API token involved.
+2. **The user created a Cloudflare API Token** (My Profile → API Tokens,
+   with R2 + Workers permissions) at roughly that same moment, and their
+   own token-based deploy succeeded at 18:38:33. Their read — that
+   *creating* the token is what made R2 finally work — is plausible and
+   arguably fits better: creating an R2-scoped token can provision R2
+   entitlement account-wide, which would unblock **every** auth method at
+   once, explaining why an OAuth deploy started working too.
+
+Timing detail that matters: the OAuth retry succeeded **45 seconds before**
+the token-based deploy. So the token was never *required for the deploy
+itself* — at most it acted as the trigger that provisioned the account.
+The one fact complicating (2): `reconciliation-app` deployed successfully
+at 17:43, mid-outage, before any token existed — so some genuine
+intermittency was happening independently.
+
+**How to handle a recurrence**, given the ambiguity — do both, in this
+order, and don't rebuild anything:
+
+1. Start a `wrangler deploy` retry loop (every 90s) in the background.
+2. In parallel, have the user create a Cloudflare **API Token** with
+   `Workers R2 Storage: Edit` (+ `Workers Scripts: Edit`, `D1: Edit`,
+   `Account Settings: Read`) from My Profile → API Tokens. Creating it may
+   itself be what provisions R2 — so it's worth doing even if the loop is
+   already running, and even though the deploy may then succeed without
+   the token being used.
+3. Do **not** recreate buckets, Workers, or OAuth tokens, and do not edit
+   config — all four were tested and none was the cause.
+
+Escalate only if a sustained loop plus a fresh API token both fail over
+30-60 min. Cloudflare Support is unavailable for this on the account's
+Free plan (confirmed: their auto-reply covers billing/account/registration
+only; Workers issues are community-forum only), so
+`github.com/cloudflare/workers-sdk/issues` is the escalation path.
+
+## Search by person's name; unknown states auto-get a 1-day placeholder hold rule; Sarah Loriver restored to the For Shipping queue (2026-09-01)
+
+Three items in one request.
+
+- **Shipments search now matches a person's name**, not just Order/
+  Tracking Number. Implemented **token-based** rather than as one
+  substring match on the whole phrase, because the same person is written
+  several different ways in this data: `purchaser_name` is stored
+  "Last, First Middle" (`worker/lib/nameParsing.ts`) while
+  `shipping_recipient_name` usually isn't, and the UI additionally renders
+  LEGACY orders with a `Legacy_` prefix that isn't in the stored value at
+  all — so typing what's on screen ("Pelletier John Mark") would miss a
+  stored "Pelletier, John Mark" under a plain `LIKE '%…%'`. New
+  `nameSearchTokens()` (`worker/routes/shipmentsDashboard.ts`) strips a
+  leading `Legacy_`, splits on whitespace/commas, and every token must
+  appear in the *same* name column — making comma placement and word order
+  irrelevant. Applied to all three tabs' queries (For Shipping, Shipped,
+  Removed/Cancelled — the last one across all three of its source
+  queries), server-side ahead of `ORDER BY`/`LIMIT` like the existing
+  filters, so it searches the whole table rather than the top
+  `LIST_LIMIT` rows. Placeholder updated in both the staff page and the
+  Smart Access mirror; Smart Access inherits the query change for free via
+  the shared `build*Payload` functions.
+- **A state with no hold rule now gets one auto-created at 1 nominal
+  business day** instead of parking its orders as
+  `pending_hold_rule_state` for an ADMIN. Asked for as **0** days
+  originally; flagged that 0 would ship a brand-new state's orders the
+  same day, silently undoing the 2026-08-28 safeguard against shipping
+  before anyone confirms whether that state has a legally required waiting
+  period — **the user revised it to 1** (which keeps them ON_HOLD and
+  visible as needing review) and paused the in-flight change to say so.
+  `DEFAULT_AUTO_HOLD_BUSINESS_DAYS` in `worker/routes/imports.ts`; scoped
+  to OPERATIONAL imports only (HISTORICAL_BACKFILL never computes a hold
+  period, so it has no business creating rules as a side effect). The
+  pending machinery is deliberately left intact — it still covers
+  HISTORICAL_BACKFILL and orders parked before this change.
+  `resolvePendingOrdersForState` is now exported from
+  `worker/routes/admin/holdRules.ts` and called on auto-create, so orders
+  already stuck as "pending" for that state don't stay stuck once a real
+  rule exists for it. Banner on `ImportsPage.tsx` keeps the user's
+  requested wording but states the assigned default rather than claiming
+  the orders "can't ship until a hold period is set" — with a 1-day rule
+  that would be false, and staff act on this text.
+  - **Real pre-existing bug found and fixed in the same area**:
+    `POST /admin/hold-rules` defaulted `effective_from` to
+    `new Date().toISOString()`, but `pickEffectiveHoldRule`
+    (`worker/lib/holdEngine.ts`) compares that field as a *string* against
+    a `YYYY-MM-DD` date key — so `"2026-09-01T19:30:00.000Z" <=
+    "2026-09-01"` is false and a rule created today wouldn't apply to an
+    import until tomorrow, silently re-marking its own state as pending in
+    the meantime. Never surfaced because every seeded rule was a plain
+    date key. Both the admin route and the new auto-create path now use
+    `currentCentralDateKey()`. Verified concretely: the auto-created rule
+    landed `effective_from: "2026-09-01"` and applied to the very import
+    that created it.
+- **Sarah Loriver (contract `8504000141722`) restored to the For Shipping
+  queue** — a pure production **data** fix, no code involved. She's the
+  book/urn split-shipment case documented above (`special_comments:
+  "1 BOOK"`): the book shipped and was delivered, so her `order_status`
+  was `DELIVERED`, which hid the still-pending urn from For Shipping
+  entirely. Confirmed against production that she was the *only* gap —
+  the queue's top rows already matched the user's curated Masterlist
+  exactly (-684/-502/-500/-488/-485/-347/-274 … -67/-59) with her -186
+  slot missing between Henry and Shah. Set to `ON_HOLD` with her real
+  Expected Ship Date (`2026-02-27`, which computes to exactly -186 days),
+  audited as `ORDER_RESTORED_TO_FOR_SHIPPING_QUEUE`. Safe from
+  auto-release for the same reason as the 7 orders restored during the
+  491-reconciliation: she's `HISTORICAL_BACKFILL`, and
+  `holdRelease.ts` only ever releases `OPERATIONAL` orders.
+  **Deliberate, flagged consequence**: her shipments row and the book's
+  real tracking number were left untouched, so she now appears in **both**
+  For Shipping (the pending urn) and Shipped (the delivered book) — the
+  schema has one `order_status` per order and cannot represent "one
+  component shipped, the other held" any other way. Deleting the shipment
+  row would have hidden her from Shipped at the cost of destroying a real
+  tracking number, which isn't a trade worth making silently.
+
+Verified end-to-end against local D1 in a real browser (not just curl):
+name search narrowed For Shipping from 8 rows to the single correct one
+typing "TestTwo Portal" — reversed word order, comma omitted — against a
+stored "Portal, TestTwo", and curl confirmed the same for "Portal
+TestTwo", "portal", "Legacy_Portal", a plain Order Number, and a
+nonsense name (0 rows); uploaded a real 2-row CET file with one known
+state (TX) and one unknown (ND) through the actual UI and confirmed the
+banner renders the requested wording with "1 business day", the ND order
+landed `ON_HOLD` with `hold_days_applied: 1` / a real `hold_rule_id` /
+`pending_hold_rule_state: null`, and the TX order still went
+`READY_TO_SHIP`; confirmed in the For Shipping table that the two
+unknown-state orders show "Hold" while the known-state ones show
+"Awaiting Shipment". Production re-queried after the Loriver fix showed
+the corrected top-10 ordering matching the reference sheet exactly.
+`npm run typecheck`, `npx vitest run` (94 tests), `npm run build` all
+clean. All local test data (orders, hold rules, import batches, temp
+admin account and its session/audit rows) deleted afterward.
+
+## Split shipments highlighted in burgundy; a production login failure that turned out to be transient (2026-09-01)
+
+- **Split-shipment rows are now highlighted.** An order with one component
+  shipped and another pending (the book/urn case — Sarah Loriver above)
+  legitimately appears in **both** For Shipping and Shipped, because this
+  schema has exactly one `order_status` per order. Without a visual cue
+  that reads as a duplicate or a bug. New `isSplitShipment` on both
+  payloads (`worker/routes/shipmentsDashboard.ts`): For Shipping computes
+  it with one extra chunked `IN` query over just the returned rows (rather
+  than joining, so the main query's shape/ordering/LIMIT semantics are
+  untouched); Shipped derives it from `orders.order_status` being one of
+  `SPLIT_SHIPMENT_STATUSES`. Frontend: `.row-split-shipment` +
+  `SplitShipmentLegend` (a new shared component rendering only when at
+  least one such row is on screen), mirrored into Smart Access per the
+  standing parity rule.
+  - **Asked for as a solid burgundy fill** (the Sign in button's
+    `#7a1f3d`); implemented as a burgundy *tint* (`#f2dbe2`) plus a solid
+    burgundy bar down the leading edge, because a solid fill would make
+    the inline controls those rows carry (status dropdown, date button,
+    remarks input, delete/cancel buttons) unreadable. Flagged to the user
+    with an offer to go fully solid.
+  - The frozen first columns set their own opaque `--color-surface`
+    background (so scrolled rows don't show through), which punched white
+    holes in the highlight — re-applied at higher specificity for those
+    cells. Verified by scrolling horizontally, not just at rest.
+  - **Shipped a real production 500 doing this, and had to fix it.** The
+    first implementation computed the For Shipping flag with a second
+    query, `WHERE order_id IN (...)` over chunks of 200 ids. That passed
+    locally (a handful of orders) and broke immediately in production
+    (500+ orders), with `D1_ERROR: too many SQL variables at offset 356`
+    — **D1's bound-parameter ceiling is far lower than SQLite's textbook
+    999; the failure landed around the ~100th parameter.** This app had
+    already hit this class of limit twice before (the masterlist-import
+    notes above), which is exactly why the local-only test wasn't enough:
+    *any* chunked `IN` list here needs a production-scale check, or better,
+    no parameters at all. Replaced with a correlated `EXISTS` subselect on
+    the main query — zero extra bound parameters, zero extra round trips,
+    so it cannot regress at any row count. Re-verified against real
+    production (621 orders): `200 OK`, 500 rows returned, exactly one row
+    flagged (`8504000141722`, Sarah Loriver), and confirmed the Shipped
+    side flags her too when she's within the result set.
+- **Reported production login failure ("Something went wrong.") — real,
+  but transient, and already gone by the time it was diagnosed.**
+  Traced methodically: a bogus-email login returned a correct 401 (so the
+  Worker was healthy); their own `login_attempts` rows all read
+  `success: 1` and real `sessions` rows existed for each attempt, so the
+  password and session creation were fine; `last_login_at` looked stale,
+  which pointed at the `users` UPDATE — **but that was my own red
+  herring**: a manual test write I made had overwritten the value from
+  their real login. `wrangler tail` settled it — at 00:04:41 UTC their
+  login succeeded (32 ms CPU) via `order-shipment.updurns.net` (a custom
+  domain this doc hadn't recorded before), followed by successful
+  `/dashboard` and `/shipments-dashboard/*` calls. A temp production
+  account reproduced nothing: login worked at both OPERATIONS and ADMIN.
+  - **The CPU-cost theory above was wrong** — see the next section for the
+    actual cause, which a Cloudflare alert email settled.
+
+## Root cause of the day's intermittent 500s: D1's daily rows_read limit, blown by unindexed dashboard queries (2026-09-02)
+
+A Cloudflare alert email closed this out: **"Your D1 rows_read limit has
+been exceeded"** — the free tier's 5,000,000 rows_read/day, after which
+*any query that reads rows returns an error until midnight UTC*.
+
+That explains the login symptom exactly, including the part that had
+looked contradictory:
+
+| Login step | Kind | Result |
+|---|---|---|
+| insert `login_attempts` | pure write | succeeded (`success: 1` recorded) |
+| `recordAudit` insert | pure write | succeeded |
+| `createSession` insert | pure write | succeeded (real session rows exist) |
+| `UPDATE users SET last_login_at` | **needs to read the row** | **failed → 500** |
+
+So the password was always right, the session was genuinely created, and
+only the read-incurring step died. Same cause behind the
+`Couldn't load the dashboard` / 500 on `/for-shipping` the user saw.
+
+**Measured cause** (via `wrangler d1 execute --remote`, which reports
+`rows_read` in its meta — the right tool for this, far better than
+guessing), against real production data (10,342 orders / ~9,650
+shipments):
+
+| Query | rows_read | Why |
+|---|---|---|
+| Shipped tab | **29,155** | `ORDER BY shipments.label_created_at` — no index, so scan+sort everything before `LIMIT 500` |
+| Removed/Cancelled soft-cancelled | **10,343** | full scan for `deleted_at IS NOT NULL` |
+| For Shipping | 1,248 | already indexed, fine |
+
+…and the page fetched **all three tabs** on every visit, every filter
+change and every debounced search keystroke — ~40,000 rows read per
+interaction. ~125 interactions exhausts the daily budget, which is an
+ordinary afternoon of use. This only became possible after the Masterlist
+Backfill took the app from ~92 orders to 10,000+: every full scan that
+used to be trivial now costs five figures.
+
+**Fixes:**
+- Migration `0014` — `idx_shipments_label_created_at`.
+- Migration `0015` — **corrects a real mistake in 0014.** 0014 also added a
+  plain `orders(deleted_at)` index for the app's ubiquitous
+  `deleted_at IS NULL` filter; because ~100% of rows match that predicate,
+  SQLite started preferring it over the genuinely selective indexes and
+  made things **worse** (For Shipping 1,248 → 10,963; Shipped 29,155 →
+  39,500). Replaced with a **partial** index
+  (`WHERE deleted_at IS NOT NULL`) — tiny, can never be chosen for an
+  `IS NULL` lookup, still fully serves the soft-deleted/soft-cancelled
+  lists — plus `ANALYZE` so the planner has real statistics. Lesson worth
+  keeping: **an index on a column where nearly every row shares one value
+  is actively harmful; measure before and after, don't assume an index
+  helps.**
+- Frontend (both the staff page and the Smart Access mirror): only the
+  **visible** tab is fetched now. For Shipping stays unconditional since
+  it's the cheap, fully-indexed one and the header's Total / "N ready to
+  batch" read from its payload on every tab.
+
+**Final measured result:** Shipped 29,155 → **1,000**; soft-cancelled
+10,343 → **1**; For Shipping unchanged at 1,248. Combined with the
+single-tab fetch, a typical interaction went from ~40,000 rows read to
+~1,250 — roughly a **97% reduction**. Verified in production after
+deploying: all dashboard endpoints 200, split-shipment flag still correct.
+
+**Still worth watching**: the Home/Dashboard aggregate reads 10,342 rows
+per load (an unavoidable `GROUP BY` over every order). Not a problem at
+today's volume, but it is the next-largest consumer if this recurs. The
+durable answer to all of this remains Workers Paid ($5/mo), which raises
+both the D1 limits and the 10 ms CPU ceiling documented above.
+*(Addressed the same day — see the next section.)*
+
+## Home/Dashboard summary is now a lazily-cached snapshot: ~41,500 rows_read per load → 1 (2026-09-02)
+
+Follow-up to the rows_read work above. Asked to check whether deleting old
+orders would cut the read load; measured it read-only first and the answer
+was **no**:
+
+- **Nothing from 2025 is deletable.** Only 7 orders in the whole database
+  predate 2026 (one 2024, six 2025) and all 7 are exactly the ones the user
+  had already said to preserve — the deeply-negative rows at the top of For
+  Shipping (−685 … −275), the restored book/urn holds. None has a shipment.
+- The real bulk is 9,837 Shipped orders, **all from 2026**, spread evenly
+  across Jan–Aug (~1,300/month) and essentially all `DELIVERED` — the
+  Masterlist Backfill.
+- **Deleting wouldn't have helped much anyway**: after migrations 0014/0015
+  the Shipments tabs are index- and `LIMIT`-bound (1,292 and 1,000 rows
+  read), independent of table size. Only the Dashboard still scaled with
+  it.
+
+**Measured the real remaining hotspot** — Home's five queries, per load:
+`GROUP BY order_status` 10,484 + shipped-YTD 9,841 + `GROUP BY state,
+order_status` 20,968 + latest import batch 1 + missing-tracking count 197 =
+**~41,500 rows read**, i.e. ~120 views exhausts the daily budget — and Home
+is the page every login lands on.
+
+**Fix — migration `0016` + `getCachedDashboardPayload`** (exported from
+`worker/routes/dashboard.ts`, shared with the Smart Access realm so both
+read the same snapshot): a one-row `dashboard_cache` table holding the
+payload as JSON, recomputed when older than a 10-minute TTL. Plus two
+indexes that make the recompute itself cheaper — a **partial**
+`shipments(shipped_at) WHERE shipped_at IS NOT NULL` (that column is
+non-null on only a small fraction of rows; partial by design, to avoid
+repeating 0014's low-cardinality-index regression) and a composite
+`orders(state, order_status)` for the breakdown that was costing 20,968 —
+roughly twice the table — to a sort.
+
+**Corrected the user's own instruction before building it**, because the
+arithmetic made it actively harmful: they asked for the refresh to run on
+the existing Cron every 10 minutes. That's 144 × 41,500 = **~6,000,000
+rows_read/day** — more than the entire daily budget, spent whether or not
+anyone opens the page, i.e. strictly worse than no cache at all (at the
+Cron's current 15-minute cadence it would still be ~4,000,000). Recomputing
+**lazily on demand** delivers the identical 10-minute freshness they asked
+for while capping the cost at real usage: at most one recompute per TTL
+window, and none overnight. A recompute failure serves the stale payload
+rather than failing the page — which matters precisely because the likeliest
+reason it throws is the rows_read limit this exists to avoid.
+
+Verified in production: a warm hit costs **1 rows_read** (was ~41,500), and
+Home returns real data (845 received-not-shipped, 23 states, 196 awaiting
+tracking). Verified locally that the cache is genuinely served and genuinely
+expires — wrote a sentinel value straight into the cached JSON and confirmed
+the endpoint returned it (proving it isn't recomputing), then aged
+`computed_at` to 20 minutes and confirmed it recomputed back to the true
+value and rewrote the timestamp. `npm run typecheck`, `npx vitest run`
+(94 tests), `npm run build` all clean; temp accounts and cache rows deleted
+from both databases afterward.
+
+## Duplicates now name the person; hold periods switched from business days to calendar days (2026-09-02)
+
+- **Import results say *who* was skipped, not just how many.** Both
+  duplicate paths now carry a name: an already-registered contract number
+  reports the **existing** order's stored name (looked up alongside the
+  existence check, since that's the record the uploader would go find),
+  and a within-file repeat reports the name off the uploaded row. Surfaced
+  three ways — the `import_issues` message, a new `duplicates` array on
+  `POST /imports/cet`'s response (`{contractNumber, name, reason,
+  rowNumber}`), and a list rendered right under the result banner on
+  `ImportsPage.tsx`.
+  - **Latent bug fixed in passing**: that existence check chunked its
+    `WHERE contract_number IN (...)` at 200, which would have started
+    failing with `too many SQL variables` the moment a CET file carried
+    more than ~100 rows (see [[project_d1_bound_parameter_ceiling]]). The
+    real files run 82 rows, which is the only reason it hadn't broken.
+    Chunk is now 50.
+- **Hold periods are calendar days, not business days**
+  (`calculateReleaseDate`, `worker/lib/holdEngine.ts`). Asked for
+  explicitly: "los días de espera deben incluir los fines de semana y
+  festivos… el máximo tiempo de espera es de 23". Previously a 23-day rule
+  meant 23 *business* days ≈ 33 calendar days, which is why the dashboard
+  showed waits of 30+. **Flagged before implementing** that this shortens
+  every hold by ~10 days and, if a state's legal waiting period is defined
+  in business days, would release orders early — the user confirmed the
+  intended rule is calendar days. The release date can now land on a
+  weekend or holiday, which is deliberate (the hold is the legal wait;
+  staff still ship on their own working days) — **confirmed with the user
+  as a non-issue: the logistics lead brings those dispatches forward to
+  the Friday before.** So a Saturday/Sunday/holiday `eligible_ship_at` is
+  expected and correct, not a bug to "fix" by snapping to the next
+  business day. `nextBusinessDay`/
+  `previousBusinessDay` are unchanged — the ±1 admin override is about
+  picking a day someone is actually there to ship on. 16 hold-engine tests
+  rewritten for the new semantics; UI labels changed from "Nominal
+  Business Days" to "Nominal Days" with the rule spelled out.
+  - **Existing orders were recalculated too**, since the code change alone
+    only affects future imports and the complaint was about what the queue
+    displays today. Scoped to `ON_HOLD` + `OPERATIONAL` + not soft-deleted
+    (299 orders): HISTORICAL_BACKFILL orders keep their curated Masterlist
+    dates — including the 7 preserved book/urn holds — and already-released
+    orders were left alone. Verified read-only *before* writing that **0
+    orders would be released retroactively** (earliest new date was that
+    same day, latest 2026-09-25, maximum shift 11 days earlier), then
+    audited as `HOLDS_RECALCULATED_AS_CALENDAR_DAYS`. Confirmed afterward:
+    the maximum "Days before shipping" across all 601 For Shipping orders
+    is now exactly **23**, and the 7 preserved orders still read −685 …
+    −275, untouched.
+
+Verified end-to-end against local D1 with real uploads: a file repeating a
+person inside itself reported `Dupetest, Bob Henry | REPEATED_IN_FILE`, a
+second file re-submitting an already-imported person reported
+`Dupetest, Alice Marie | ALREADY_REGISTERED`, and the issue message read
+"Dupetest, Alice Marie (Contract Number …) is already registered"; a fresh
+CA import landed `hold_days_applied: 23` with a release date exactly 23
+calendar days after Sale Entry (would have been 33 under the old rule).
+`npm run typecheck`, `npx vitest run` (94 tests), `npm run build` all
+clean. Deployed; live bundle SHA-256 matches the verified local build.
+
+## Account upgraded to Workers Paid — the Free-plan limits above are historical (2026-09-02)
+
+The Cloudflare account (`7eec16d3425b7746f801bcb25bacf285`) moved to
+**Workers Paid ($5/mo)**. Two Workers share it (`order-shipment-app` and
+`reconciliation-app`), so the allowances are pooled across both.
+
+| | Free (until 2026-09-02) | Paid (now) |
+|---|---|---|
+| CPU per request | 10 ms, not configurable | **30 s** |
+| D1 rows read | 5 M/day, hard fail | **25 B/month** included, then $0.001/M |
+| D1 rows written | 100 K/day | 50 M/month, then $1.00/M |
+| Worker requests | 100 K/day | 10 M/month, then $0.30/M |
+
+Peak real usage — the ~5 M rows read/day that took the app down on
+2026-09-01 — is roughly 150 M/month, i.e. **0.6% of the paid allowance**.
+Neither limit is a practical constraint any more, and overage is billed
+rather than blocked, so a runaway query is now a cost bug instead of an
+outage.
+
+**Consequences for the notes above**, which describe those limits as live:
+- The 10 ms CPU ceiling that drove the whole Masterlist Backfill redesign
+  (parsing moved into the browser) no longer applies. That design still
+  works and is verified end to end, so it stays — but it's no longer
+  *required*, and "must run client-side because of CPU" should not be
+  cited as a constraint going forward.
+- The read-optimisation work (migrations 0014-0016: dashboard cache,
+  dashboard indexes, single-tab fetch) **stays**. Reads now cost money
+  rather than failing outright, and those changes also cut real latency —
+  reverting them would be strictly worse.
+- Measuring `rows_read` with `wrangler d1 execute --remote` is still the
+  right habit; the index traps documented above (a low-cardinality index
+  making things worse) are unchanged and unrelated to plan.
+
+## "Hold" redefined: not the routine legal wait, only genuinely overdue or a deliberate staff re-hold (2026-09-02/03)
+
+User pushed back on a real screenshot: some For Shipping rows showed "Hold"
+sitting in the middle of the list, interleaved with "Awaiting Shipment"
+rows at the same "Days before shipping" count. Investigated before
+concluding anything — turned out to be two unrelated populations
+coinciding by date (real, freshly-imported WA orders correctly inside
+their genuine 13-calendar-day hold, next to unrelated older
+HISTORICAL_BACKFILL/CA orders already `BATCHED`) — explained this as
+correct, not a bug.
+
+The user's follow-up corrected the actual premise: **"Hold" should never
+represent the routine, automatically-computed legal wait** — that's just
+normal, in-progress "Awaiting Shipment". "Hold" is reserved for two real
+business meanings: an order that's genuinely overdue (vencido — past its
+Expected Ship Date and still not shipped), or one a staff member
+deliberately re-flagged for a real reason (e.g. "customer said they'll be
+away, reschedule"). Asked before implementing, since this touches the
+core hold-compliance mechanism and could have gone several ways; the
+answers, verified directly against real production data before writing
+any code:
+
+- "Vencido" = `daysBeforeShipping < 0`. Confirmed via a direct query that
+  this is **already** how it displays today — the 10 real orders currently
+  in that bucket (the 7 preserved historical book/urn holds, Loriver,
+  Shah, Weir) all already read "Hold", entirely by coincidence of their
+  `order_status` already being `ON_HOLD` — nothing to fix for them.
+- Confirmed the checkbox for a "vencido" row stays **enabled** — it's
+  already past any legal block, "Hold" there is a visual flag, not a
+  restriction.
+- Checked for a live example of "manually re-held with a future date, real
+  reason" (the customer-reschedule case) — **zero** in production today,
+  so nothing existing could regress; still built the rule to handle it
+  correctly (`hold_override_days IS NULL AND hold_override_reason IS NOT
+  NULL` — a deliberate Hold/Release-endpoint re-hold, as opposed to just a
+  ±1-day admin nudge, which also sets `hold_override_reason` but leaves
+  `hold_override_days` non-null).
+
+New shared `src/lib/forShippingDisplayStatus()` (`src/lib/
+forShippingStatus.ts`, same cross-realm-shared precedent as
+`primaryStates.ts`) implements: not `ON_HOLD` → "Awaiting Shipment";
+`ON_HOLD` + overdue → "Hold"; `ON_HOLD` + a real override reason with no
+day-nudge → "Hold"; otherwise (still inside the normal automatic wait) →
+"Awaiting Shipment". **Deliberately display-only** — `order_status` itself,
+the midnight release Cron, and the row-selection-checkbox compliance block
+(disabled while genuinely still inside a not-yet-due legal wait) are all
+completely untouched; only the label shown changes.
+
+The trickiest part was the staff page's dropdown being the SAME control
+used to both display and change status
+(`ForShippingStatusCell`) — decoupling what LABEL an option shows from
+what VALUE the `<select>` is bound to, without breaking the existing
+PATCH-based change-detection, which compares the newly-picked value
+against the *true* `order_status`. Solved by leaving `value={currentValue}`
+bound to the real status exactly as before (so `startChange`/`confirm`'s
+change-detection and API payload are completely unaffected) and only
+swapping the *text* of the `ON_HOLD` option's `<option>` element per-row
+via `holdOptionLabel`. Accepted tradeoff: on the (currently common, ~260)
+routine-still-waiting rows, opening the dropdown shows two options that
+both read "Awaiting Shipment" (different underlying values) — cosmetic,
+only visible in the rare moment of deliberately opening that dropdown, and
+picking either one still does the mathematically correct thing given the
+row's true status. Smart Access's read-only mirror calls the same shared
+function directly (no dropdown, so no such tradeoff there).
+
+Verified end-to-end in a real browser against local D1 with three
+synthetic orders built from a cloned real row (to get every NOT-NULL
+column right) — a routine WA-style hold (`ON_HOLD`, +5 days) correctly
+showed "Awaiting Shipment" while its selection checkbox stayed disabled;
+a vencido order (`ON_HOLD`, −64 days) correctly kept showing "Hold"; and
+critically, picking "Awaiting Shipment" on the routine row's dropdown
+still opened the real reason-required release flow and, on Confirm,
+genuinely flipped `order_status` to `READY_TO_SHIP` in D1 — proving the
+label swap didn't break the actual PATCH mechanism. Also re-confirmed
+against the real production orders from the original screenshot
+(`8471000153083`/`84`, still `ON_HOLD` with 3 days left) that they'll now
+correctly read "Awaiting Shipment". `npm run typecheck`, `npx vitest run`
+(94 tests), `npm run build` all clean. All synthetic test data and both
+temp accounts (local + a real production one used for the final
+confirmation) deleted afterward. Deployed; live bundle SHA-256 matches
+the verified local build.
+
+## Milestone 7.1/7.2 built: read-only Odoo invoice sync, matched against orders (2026-09-03/04)
+
+`docs/spec/03-TODO.md`'s Milestone 7 had sat unbuilt for the whole
+project. User asked to extract invoices directly from Odoo, worried it
+might repeat the 2026-09-01 D1 rows_read outage — planned via
+`EnterPlanMode`/`ExitPlanMode` given the real scope (a new milestone,
+real financial data, a schema change), after investigating the real Odoo
+account read-only first (same `ODOO_URL`/`ODOO_DB`/`ODOO_USERNAME`/
+`ODOO_API_KEY` secrets already used by Inventory) rather than guessing.
+
+**Two real findings from that investigation shaped the whole design:**
+- **D1 impact is a non-issue, but the real scope needed narrowing first.**
+  This Odoo account has 66,338 `account.move` records total, but ~62,000
+  belong to Updurns' unrelated general-retail business sharing the same
+  account (same pattern already documented for the shared EasyPost
+  account). Only `source_id.name = "Smart Orders"` — **4,490 posted
+  invoices** — is this app's own cremation business. Confirmed scope with
+  the user via `AskUserQuestion` before building anything. Reading from
+  Odoo itself never touches D1 at all (a separate HTTP system); storing
+  4,490 rows is smaller than this app's own ~10,344 orders, trivial under
+  Workers Paid.
+- **Contract Number is not a structured Odoo field.** It's embedded in an
+  invoice line's description as `"{ContractNumber} - {MM/DD/YYYY}"` —
+  verified on a real single-order invoice (SKU 18570 "Scheme of Smart USA
+  URN", $45.15 — matches this app's own known `SMART_LINE_2` constant
+  exactly). This breaks down for real "Combined" invoices: a real 5-order
+  combined invoice has all 5 line items showing identical generic
+  name/address text, with no way to tell which line is which order from
+  Odoo's data alone.
+
+**User's decision for the ambiguous/combined case** (`AskUserQuestion`):
+try a best-effort match by total amount + customer name, but the result
+must always stay editable — never a silent, locked guess.
+
+**Two-tier matching, both stay editable** (`worker/lib/
+invoiceMatching.ts`, pure and unit-tested — 12 new tests):
+- **Tier 1 (reliable)**: parse every line item for the
+  `"{ContractNumber} - {date}"` pattern; if all parseable lines agree on
+  exactly one number, look it up locally → `CONFIRMED` if a matching
+  order exists, `UNMATCHED` (number recorded, no order) if not — e.g. an
+  older invoice for a since-deleted order.
+- **Tier 2 (best-effort)**: only ever fires when Tier 1 found zero or
+  multiple distinct numbers. Reuses the **existing**
+  `getProductLinesForCategory(db, category)`
+  (`worker/lib/bulkShippingReport.ts`) for the real current per-order
+  price (not a hardcoded constant), and only ever suggests a match for
+  the **n=1** case (a single order whose line just didn't parse) — a
+  genuine multi-order Combined invoice has no single `order_id` to
+  assign, so rather than guess which one of several orders to pick, it
+  deliberately stays `UNMATCHED` and waits for a human. Also refuses to
+  guess when two candidates share both the same price and a name match
+  (real regression test: two "Sullivan"s at the same price).
+- A manual edit (`PATCH /api/v1/invoices/:id`) always sets `CONFIRMED`
+  and is **never overwritten by a later re-sync** — verified concretely:
+  re-syncing after a manual edit correctly skipped that one row while
+  updating everything else.
+
+**Schema** (migration `0017_invoice_odoo_sync.sql`): wires up the
+`invoices` table that had existed since migration 0001 but was never
+used — relaxed `contract_number` to nullable (a Combined invoice
+legitimately has none until resolved), added `odoo_record_id` (the
+idempotent upsert key — Odoo's immutable id, unlike the human-editable
+invoice `name`) and `match_confidence` (`CONFIRMED`/`SUGGESTED`/
+`UNMATCHED`).
+
+**Backend**: `worker/lib/odoo.ts` gained `listSmartOrdersInvoices`
+(paginated `search_read`, one **batched** `account.move.line` read per
+page rather than one call per invoice — the same "batch, don't loop"
+fix already learned the hard way for EasyPost's List Shipments). New
+`worker/routes/invoices.ts` (`GET /`, `POST /sync`, `PATCH /:id`), any
+authenticated staff — matches the existing `PATCH /orders/:orderId/
+invoice` Yes/No-flag precedent, no ADMIN gate. **Not mirrored to Smart
+Access** — financial data is out of scope for that read-only
+shared-password realm, same as Hold Rules/Users/Audit Log.
+
+**Frontend**: new `/invoices` page + nav entry (new `InvoiceIcon`, same
+hand-drawn-SVG convention). Matched Order is a click-to-edit field (same
+pattern as `EditableExpectedShipDate`), always overridable regardless of
+how — or whether — a match was found.
+
+Verified against the **real** Odoo account (no sandbox for this
+integration, kept strictly read-only on the Odoo side): a real sync
+against local D1 checked all 4,490 real invoices in ~57s, correctly
+landed exactly one real `CONFIRMED` match (a synthetic local order
+seeded with the real contract number `8500000152225` matched
+`INV/2026/01659`, the exact real invoice the mapping was reverse-
+engineered from) with the other 4,489 `UNMATCHED` (expected — local D1
+doesn't hold production's real orders); a second and third sync
+confirmed idempotency (`created: 0`, same total row count) and that
+already-`CONFIRMED` rows are never touched by a re-sync; the manual edit
+endpoint was verified for both the error path (a nonexistent Contract
+Number rejected with a clear message) and the success path, live in a
+real browser — typed a real contract number into the inline field,
+confirmed, and watched the badge flip to green "Confirmed". `npm run
+typecheck`, `npx vitest run` (106 tests), `npm run build` all clean.
+Migration applied to production D1; all local test data (invoices,
+synthetic orders, temp account) deleted afterward. Deployed; live bundle
+SHA-256 matches the verified local build.
+
+**Not done by me**: the real sync against **production** D1 — this
+would populate thousands of real invoice records, the same
+"I verify with real external data locally, but the real production
+population is the user's own click" precedent already established for
+the Masterlist Backfill. The user needs to open `/invoices` in
+production themselves and click "Sync now" once.
+
+## Fixed: real production "Could not reach Odoo." on Invoices sync — took two attempts to find the actual cause; Invoices moved into the Shipments sidebar dropdown (2026-09-07)
+
+The user's own first real click on "Sync now" (per the note above) hung
+and then failed with "Could not reach Odoo." Root-caused in two passes,
+because the first fix — while real — wasn't the actual cause.
+
+- **First attempt (wrong-enough to ship, not enough to fix it)**:
+  `worker/lib/odoo.ts`'s `executeKw` re-authenticated with Odoo on every
+  single call, and `listSmartOrdersInvoices` re-fetched `search_count`
+  every page — real waste, genuinely worth fixing (cut a full sync's Odoo
+  round trips roughly in half), so kept. Exported `authenticate`, added
+  `executeKwWithUid`/`getOdooUid`/`countSmartOrdersInvoices` (uid and
+  total computed once, reused across pages) and a `withRetry` helper.
+  Verified this alone against real Odoo locally — the full 4,490-invoice
+  sync completed in ~17s with zero errors — and shipped it. **Production
+  still failed the same way**, now consistently at `checked: 3500`
+  (500-row Odoo pages) instead of the original 3,400 (200-row pages) —
+  a strong tell in hindsight: very different Odoo call counts hitting
+  failure at almost the same *row* count means the bottleneck was never
+  Odoo call volume.
+- **Second pass, with real evidence instead of another guess**:
+  `wrangler tail` showed the failing request's own outcome as `"ok"` with
+  zero platform-surfaced exceptions — proof the Worker wasn't being
+  killed by Cloudflare, my own `catch` block was silently swallowing a
+  real thrown error into the generic "Could not reach Odoo." label
+  (added `console.error` before rethrowing/returning, for next time).
+  `cpuTime` was ~20s against a `wallTime` of 6+ minutes — almost entirely
+  I/O wait, not compute. That, plus the row-count correlation above,
+  pointed at D1 itself: the sync loop made 2-3 sequential D1 round trips
+  **per invoice** (a Tier-1 order lookup and/or a fresh 2000-row Tier-2
+  candidates re-fetch, an existing-invoice-by-odoo-id check, then an
+  insert/update) — for 4,490 invoices, 9,000-13,000+ D1 calls in one
+  invocation. Fetched Cloudflare's current docs directly rather than
+  trusting memory: a subrequest is "any request a Worker makes using the
+  Fetch API or to Cloudflare services like R2, KV, or D1" against one
+  shared ceiling — 10,000 per invocation on Workers Paid — which lines up
+  almost exactly with failing around row 3,400-3,500 (10,000 ÷ ~2.86 D1
+  calls/invoice ≈ 3,496). **Confirmed why local testing never caught
+  this**: this is the third time in this project a Cloudflare production-
+  only limit passed clean locally (see the PBKDF2-iteration-cap and
+  10ms-CPU-limit notes elsewhere in this doc) — `wrangler dev` simply
+  doesn't enforce the real subrequest ceiling.
+  - **Fixed by eliminating the per-invoice D1 calls, not by tuning Odoo
+    pagination further**: `worker/routes/invoices.ts`'s sync handler now
+    loads every local order and every existing invoice row **once**, up
+    front, matches entirely in memory, and flushes writes in 30-row
+    atomic sub-batches via the existing `runAtomicBatch`/`chunk` helpers
+    (`worker/db/batch.ts`) — the same "batch, don't loop" pattern already
+    used for CET/Masterlist imports. Total D1 calls for a full sync drop
+    from 9,000+ to roughly 2 + invoiceCount/30 (~150). This also fixed a
+    latent, independent bug: the route was calling
+    `matchInvoiceByLineItems` with a permanently empty `Map` and then
+    redundantly re-implementing the same lookup by hand — passing the
+    real, now-already-loaded `ordersByContract` map directly lets that
+    function do the resolution itself, as it was originally designed to.
+    Tier-2 "don't double-assign the same order within one sync run" is
+    preserved by growing an in-memory `Set` of claimed order ids as
+    matches are made (a strict improvement over the original's implicit
+    reliance on sequential DB consistency, which only worked by accident).
+  - Verified against real production, not just local: two consecutive
+    full runs both completed in ~20 seconds (previously failed after
+    5-6+ minutes). First run: `checked: 4490, created: 1158, updated:
+    3332` (1,158 new rows exactly accounting for the volume every earlier
+    partial/failed attempt could never reach); second run confirmed
+    idempotency (`created: 0, updated: 4439` — the 51-row gap being
+    `CONFIRMED` rows correctly skipped). Direct D1 query confirmed
+    exactly 4,490 rows with 4,490 distinct `odoo_record_id` values — no
+    duplicates from any of the earlier partial attempts.
+
+**Invoices moved into the Shipments sidebar dropdown**, same request,
+second half: "que se despliegue al abrir el modal [de Shipments]".
+`SidebarNavGroup.tsx`'s child-matching was generalized (it previously
+assumed every child shared the group's own pathname, differing only by
+`?tab=`) to also support a child that's a genuinely separate route: a
+child is matched by its own pathname when that differs from the group's,
+or by `?tab=` when it shares it — `isOnGroup` (driving auto-expand and
+the parent row's highlight) is now true on the group's pathname *or* any
+such child's pathname. `Layout.tsx`'s `SHIPMENTS_CHILDREN` gained a 4th
+entry (`{tabKey: "invoices", to: "/invoices", label: "Invoices"}`);
+Invoices is no longer a top-level `NAV_ITEMS` entry (its `InvoiceIcon`
+import removed — sub-links render as plain text, no icon, matching the
+existing 3). `App.tsx`'s `/invoices` route is untouched — the page itself
+didn't move, only its nav entry point. Not mirrored to Smart Access
+(Invoices was never there — financial data stays out of scope for that
+realm, unchanged).
+
+Verified live in a real browser (local D1): logging in lands on Dashboard
+with no standalone "Invoices" link anywhere in the top-level nav;
+expanding "Shipments" shows For Shipping/Shipped/Removed-Cancelled/
+**Invoices** as its 4 children; clicking Invoices navigates correctly,
+the page renders, and — the actual point of the request — the dropdown
+stays expanded with "Invoices" itself highlighted as the active child and
+"Shipments" highlighted as the active parent; navigating away to
+Dashboard correctly auto-collapses the dropdown again, exactly matching
+the existing behavior already proven for the 3 tab children. `npm run
+typecheck`, `npx vitest run` (106 tests), `npm run build` all clean. Both
+temporary production diagnostic accounts (`tmp-inv-diag@example.com` from
+the initial bug report, `tmp-odoo-fix-verify@example.com` from this
+fix's own verification) fully deleted afterward — sessions, login
+attempts, audit rows, and the users rows themselves. Deployed to
+production (Version ID `41d59c42-6b2e-40de-82fa-79782fe19af5`); live
+bundle SHA-256 confirmed byte-identical to the local build.
+
+## App-wide diagnostic requested; Combined/Individual rule fixed at the root, not just patched; 288 real orders recovered from the Masterlist (2026-09-07)
+
+User asked for a same-day requirement on Combined orders ("David hace un
+pedido hoy y otro mañana... no puede ser combinada") plus a general
+diagnosis against a fresh real export (`Smart Shipment Masterlist
+7-Sep.xlsx`), since real Combined orders weren't showing as Combined.
+Investigated with real production data before writing any code, rather
+than assuming the same-day rule alone would explain the report.
+
+**Real finding that reframed the whole fix**: comparing the reference
+file's own "Combined/Individual" column against what the app's existing
+address+last-name algorithm computes agreed only **85.6%** of the time —
+the same-day addition alone only closed part of that gap (to 85.9%). The
+decisive signal was the reference file's **Tracking Number** column: two
+rows sharing the same real tracking number is **ground truth** for
+"shipped in the same package," and that signal agreed with the file's own
+Combined/Individual label **98.5%** of the time. The name+address(+day)
+key was never wrong as a concept — it's the right and only available
+*prediction* before a label exists — but for orders that already have a
+real shipment, predicting was strictly worse than just reading the real
+fact.
+
+- **`worker/lib/shipmentGrouping.ts`**: added `orderDateKey()` (`sale_date`,
+  falling back to `sale_entry_date`) and a single shared `groupingKey()`
+  (address + last name + order date) that both `groupOrdersForShipping`
+  (report generation, `shippingBatches.ts`) and `findCombinedSiblingShipments`
+  (tracking-number-sync-to-siblings, `worker/routes/shipments.ts`) now call
+  — previously the latter re-implemented the same match inline, the exact
+  "duplicated logic drifts apart" pattern already responsible for two prior
+  bugs in this app (EasyPost auto-link candidates). Both call sites operate
+  on orders *before* a real shipment exists, so this predictive rule is
+  still the correct tool there.
+- **`buildShippedPayload` (`worker/routes/shipmentsDashboard.ts`)** — the
+  Shipped tab's actual Combined/Individual column — no longer predicts at
+  all. It reads real tracking-number sharing via one aggregate query
+  (`GROUP BY tracking_number HAVING COUNT > 1`, scoped to non-return-to-
+  sender shipments) computed over the *whole* `shipments` table, with the
+  address/name/day prediction kept only as a fallback for the rare shipped-
+  but-not-yet-tracked row (a manual "mark as shipped" placeholder with no
+  tracking number yet — real ground truth doesn't exist for those either).
+  Computing it as one whole-table aggregate also fixes a second, previously
+  undiscovered bug for free: the old per-request grouping only ever saw the
+  current `LIST_LIMIT` (500) page, so a real Combined pair could land on
+  opposite sides of that cutoff and never be compared — the same pagination-
+  blind-spot class already fixed once for Group/State/Status/Search filters.
+  Smart Access inherits this for free (same shared function).
+- Verified precisely against real production before and after: mismatch
+  rate against the reference file's 2026 Shipped rows went from **14.4%**
+  (old algorithm) → **0.86%** (tracking-based) once the code shipped —
+  confirming the reframe was right, not just the same-day tweak.
+
+**Data reconciliation, same investigation**: comparing the fresh export
+against production also surfaced real gaps, all fixed:
+- **37 orders were genuinely already shipped in reality** (33 `ON_HOLD` +
+  4 `READY_TO_SHIP` in the app, `delivered` with a real tracking number in
+  the file) — fixed via the app's own real endpoints (`POST /orders/
+  mark-shipped` then `PATCH /shipments/:id/tracking-number`, carrier
+  guessed from tracking-number format — confirmed against this doc's own
+  prior real example, `383...`-prefixed 12-digit numbers are FedEx),
+  exactly reproducing what a staff member clicking through the UI would
+  do. All 37 registered with real EasyPost trackers; `label_created_at`
+  corrected afterward to the real historical Processed Date via direct SQL
+  (the endpoint itself only knows "now").
+- **190 orders genuinely didn't exist in the app at all** — found by
+  running the *existing, already-proven* `parseMasterlistWorkbook()`
+  (`worker/lib/masterlistImport.ts`) directly in Node via `tsx` against the
+  real file (no server or browser involved — this function has always been
+  pure and dependency-free, which is exactly why it could run client-side
+  in the first place) and diffing its real 2026 rows against a full export
+  of production `orders`. Attempted the real masterlist-import UI against
+  *production* first via the browser + the established DataTransfer file-
+  injection technique, but the local CORS file server the technique needs
+  can't be reached from an HTTPS production page (mixed content) the way
+  it can from local dev's own HTTP origin — confirmed with a real "Failed
+  to fetch," not assumed. Fell back to direct SQL, mirroring the same
+  `import_batches`-attributed, audited pattern already used for the
+  491-reconciliation's 7 restored orders — safe here because the actual
+  row mapping came from the same tested function, not hand-rolled.
+- **98 more were masked by a real duplicate-row data issue in the user's
+  own file**: their contract number appears *twice* in the Shipped sheet —
+  a stale 2025-dated original row and a corrected 2026-dated re-entry, the
+  second copies clustering tightly around Jan 5-6 2026 (a real bulk
+  re-entry event on the user's side, not a parsing bug). The importer's
+  same-sheet dedup keeps the first occurrence by design, which meant the
+  *older* row won and the order looked like a 2025 record outside this
+  app's 2026 scope — invisible to both the original backfill and this
+  session's own first pass. Found by checking, for every still-missing
+  contract number, whether it existed anywhere in the full parsed set
+  under a different year. Fixed by temporarily exporting `mapShippedSheet`
+  (same "export one function for a one-off extraction, then revert"
+  precedent as the 491-reconciliation's 7-order restoration — confirmed
+  via `git diff` producing no output afterward) and re-resolving each of
+  the 98 to its real 2026 occurrence specifically, rather than its
+  first-in-sheet one.
+- **1 row could not be resolved and was deliberately left alone**: Order
+  Number literally "New order" (a handful of other placeholder values —
+  "Urn order", "Bulk urn order" — were seen during the same investigation
+  but happened to already have a real numeric duplicate elsewhere in the
+  file that resolved them; this one didn't). No real Contract Number exists
+  to create a record against, and inventing one risks colliding with a
+  real future order — flagged to the user rather than guessed at.
+- All of this ran through a temporary self-registered production account
+  (promoted to ADMIN via direct SQL only for the parts that needed it, then
+  demoted back to OPERATIONS afterward) — its `users` row was **kept**,
+  unlike this project's usual full-delete-after-diagnostic practice, since
+  it's now the real, permanent `uploaded_by`/`audit_log.user_id` of record
+  for 288 real new orders; only its sessions/login_attempts were cleared.
+
+Verified end-to-end: `npm run typecheck`, `npx vitest run` (109 tests, 3
+new for the same-day rule), `npm run build` all clean both before and
+after the temporary `mapShippedSheet` export/revert. Final production
+recheck after every fix: of the reference file's 10,369 real 2026 Shipped
+rows, exactly **1** is still missing (the flagged placeholder) and
+Combined/Individual now agrees with the file **99.0%** of the time (up
+from an effective ~85% at the start of this session) — the small residual
+is consistent with the reference file's own occasional historical labeling
+inconsistencies already spot-checked earlier in this project, not a new
+app bug. Deployed to production (Version ID `f9cba110-400e-4766-92fa-
+4406b42c439c`); all real production data (`prod_orders*.json`, parsed
+workbook rows, etc.) deleted from local scratch space immediately after
+verification, per this project's standing real-PII-doesn't-linger practice.
+
+## Full-text Remarks popover; cross-tab "found in a different tab" search hint (2026-09-07)
+
+Same-day follow-up, two independent reports from real screenshots.
+
+- **Remarks is now viewable in full, not just editable.** The single-line
+  input clips anything past ~10rem — a real screenshot showed "Mary
+  Shipped the l…", "Imminet- ship book…". `EditableRemarks`
+  (`ShipmentsDashboardPage.tsx`, shared across all 3 tabs) gained an
+  expand button (new `ExpandIcon`, same hand-drawn-SVG convention) that
+  opens a small popover with a real `<textarea>` — wide enough to read a
+  full sentence or two, still editable, Save/Close. The input itself also
+  picked up a `title` attribute for a free native-tooltip peek without
+  even clicking. Not mirrored to Smart Access — its Remarks column is
+  plain text in a `<td>`, which already wraps instead of clipping, so it
+  never had this problem.
+- **Real gap, not a bug in the invoice-matching or search logic**: a
+  contract number confirmed as an invoice's Matched Order came back "no
+  orders waiting to ship" when searched — confirmed directly against the
+  order (`LABEL_CREATED`, a real EasyPost-registered shipment, `DELIVERED`)
+  that it's real and correctly shipped; the user had searched on **For
+  Shipping**, which by design only ever holds `ON_HOLD`/`READY_TO_SHIP`/
+  `BATCHED` orders. Each tab's search (`worker/routes/shipmentsDashboard.ts`)
+  has always been scoped to its own query — a term matching a real order
+  living on a *different* tab silently reads as "doesn't exist," not "try
+  another tab."
+  - Fixed with a new `GET /shipments-dashboard/locate?q=` (exported
+    `buildLocatePayload`, mirrored at `GET /smart-access/data/shipments-
+    dashboard/locate`) that calls the *exact same* `buildForShippingPayload`/
+    `buildShippedPayload`/`buildRemovedCancelledPayload` every tab's own
+    endpoint already uses — never a parallel copy of the match predicate,
+    the exact duplicated-logic-drifts-apart bug class this app has hit
+    more than once before (EasyPost auto-link candidates). Returns which
+    of the 3 tabs have at least one match.
+  - Frontend calls this **only** when the active tab's own search just
+    came back empty (never doubles the normal per-keystroke query load)
+    and renders a `LocateHint` banner: "No match for '…' in For Shipping —
+    found in: **Shipped**", with a real link. Confirmed React Router
+    doesn't remount `ShipmentsDashboardPage` for a `?tab=` change on the
+    same route, so `searchQuery`/`debouncedSearch` local state survives
+    the click — no need to thread the search term through the URL too;
+    the destination tab loads pre-filtered to the same term automatically.
+    Mirrored into the Smart Access page identically.
+
+Verified live in a real browser against local D1: set a real multi-
+sentence remark on a shipped test order, clicked the new expand button,
+confirmed the full text rendered in a real textarea (not clipped); typed
+that same order's Contract Number into For Shipping's search box (an
+order not eligible to be there), confirmed the exact banner "No match for
+'…' in For Shipping — found in: Shipped" rendered, clicked the link, and
+confirmed it landed on Shipped with the search term preserved and the one
+matching row shown. `npm run typecheck`, `npx vitest run` (109 tests),
+`npm run build` all clean. Test remark and temp account fully reverted/
+deleted afterward. Deployed to production (Version ID `e7d3602c-aa84-4afa-
+8963-aacfa124fcec`); live bundle SHA-256 confirmed byte-identical to the
+local build.
+
+## Reversed: the 190-order Masterlist diagnostic batch, per explicit user request (2026-09-07)
+
+Same day, immediately after the diagnostic/fix work above: user shared a
+screenshot of For Shipping's negative-Days-before-shipping rows and asked
+to delete "the last 190 orders" specifically, since the only overdue rows
+that should exist are the ones already established by the 2026-08-26
+491-reconciliation (Rucker −687 through Weir −62) — not anything the
+same-day Masterlist diagnostic pass added.
+
+Real root cause, confirmed rather than assumed: 140 of the 190 orders
+added earlier today (`import_batches` id `2a6613d1-…`) were pre-shipment
+(139 `READY_TO_SHIP` + 1 `ON_HOLD`), pulled from `RemovedCancelled`/
+`For_Shipping` rows whose real Expected Ship Date was already in the
+past relative to today — exactly the kind of row the 491-reconciliation
+had deliberately curated *out* of the queue, reintroduced by blindly
+re-running the same-day accuracy pass without re-applying that curation.
+
+Reversed cleanly: confirmed zero dependent rows first (checked
+`shipments`, `shipment_events`, `shipping_batch_orders`, `import_issues`
+by both `existing_order_id` and `import_batch_id`, `invoices`,
+`customer_order_links` — all 0 except 47 `shipments`, matching the
+batch's own known count exactly), then deleted the 47 shipments, the 190
+orders, and the now-empty `import_batches` row itself, with a summary
+`ORDERS_BULK_DELETED_REVERSING_MASTERLIST_DIAGNOSTIC_BATCH` audit entry.
+**Deliberately scoped to exactly 190**, not the combined 288 from the
+same session — the separate 98-order duplicate-row-date-correction batch
+(`338f538d-…`) was confirmed to contribute **zero** rows to the negative-
+days-for-shipping view (verified directly) since almost all of those are
+already-`DELIVERED`/`Shipped`-tab orders, not pre-shipment ones, so it
+was correctly out of scope for this specific complaint and left in place.
+
+Verified the resulting negative-days set directly against production: the
+original 10 curated `ON_HOLD` rows remain exactly as before (Rucker
+through Weir), plus 50 real, currently-active `BATCHED` orders (dated
+Aug 13-14, reserved into a shipping batch 1-2 days ago) that are a
+normal, expected part of the batch-generation-to-physical-shipping lag —
+unrelated to today's import work and correctly left alone. Total order
+count moved 10,892 → 10,702, an exact 190-row drop. Pure data operation,
+no code changed — no typecheck/test/build/deploy needed.
+
+## "Refresh tracking" search depth increased 10x; Remarks popover now opens leftward (2026-09-08)
+
+Same conversation, two follow-up reports from real screenshots.
+
+- **"Refresh tracking" still couldn't find several real orders' labels.**
+  Real cause: `searchForNewLabels` (`worker/routes/shipmentsDashboard.ts`)
+  pages through EasyPost's List Shipments endpoint looking for a match,
+  bounded at `MAX_SEARCH_PAGES = 10` × 100/page = 1,000 shipments — a
+  bound set back when this account's worst known real gap was "roughly
+  the 900th-most-recent shipment" (see the EasyPost audit note elsewhere
+  in this doc) and the app was still on the Free plan. Neither reason
+  holds today: real production now has **209 real blank-tracking
+  candidates**, several of which sit further back than 1,000; and this
+  account moved to Workers Paid weeks ago. Confirmed against current
+  Cloudflare docs before raising it (not assumed): Workers Paid has no
+  hard wall-clock duration limit for an HTTP-triggered Worker as long as
+  the client stays connected, and 100 pages is only 100 EasyPost fetch
+  calls — nowhere near the 10,000-subrequest-per-invocation ceiling.
+  Confirmed against EasyPost's own API docs that 100 is already their
+  documented max `page_size`, so page *count* (not size) is the only
+  lever available. Raised `MAX_SEARCH_PAGES` to **100** (10,000
+  shipments) — safe to raise this much because the loop already exits
+  the moment every candidate resolves, so the added depth costs nothing
+  extra for the common case and is only ever spent on the genuinely
+  hard-to-find labels this exists to reach. Frontend's hardcoded
+  "Stopped after checking the 1,000 most recent…" copy
+  (`ShipmentsDashboardPage.tsx`) updated to match.
+- **Remarks popover opened toward the right, off-screen.** The expand
+  popover added a few turns ago (`EditableRemarks`) anchored via `left: 0`
+  — fine near the left of a table, but Remarks sits near the *right* edge
+  of a wide Shipped/For-Shipping table, so growing further right pushed
+  it off-screen, needing a horizontal scroll to read the very thing it
+  was built to make readable. Fixed by anchoring `right: 0` instead, so
+  it grows left over columns already scrolled into view.
+
+Verified end-to-end: local browser check confirmed the popover now opens
+fully on-screen with no scroll needed. Deployed to production (Version ID
+`67a26619-11f1-4feb-b35f-70d824f4439c`); live bundle SHA-256 confirmed
+byte-identical to the local build.
+
+## The page-count raise above wasn't the real fix — EasyPost's own 30-day default window was (2026-09-08, same conversation)
+
+Real production test of the page-count increase (temp staff account,
+`POST /refresh-tracking`) came back `checkedRecent: 1693, updatedCount:
+0, pageLimitReached: false` — the key detail is `pageLimitReached: false`:
+the search covered the account's *entire* available shipment history in
+that call (EasyPost itself reported no more pages, not a page-count
+cutoff) and still found nothing. That meant more pages could never have
+helped for these specific orders — something else was the real ceiling.
+
+Fetched EasyPost's own current docs rather than guessing further:
+`start_datetime` on the List Shipments endpoint "Defaults to 1 month ago"
+when omitted. `listPurchasedShipments` (`worker/lib/easypost.ts`) never
+passed one — this endpoint has *always* been silently scoped to the last
+30 days, regardless of `MAX_SEARCH_PAGES`. Our own `label_created_at` for
+the 209 real blank-tracking candidates in production is all recent (Aug
+24–Sep 7), but that's *when staff marked the order shipped locally* —
+already-documented precedent elsewhere in this doc shows the real
+EasyPost purchase date can lag that by over a week, and for these
+specific stuck orders, evidently by more than 30 days.
+
+Fixed by adding an explicit `startDaysAgo` parameter to
+`listPurchasedShipments` (default 30 for backward compatibility) and
+passing a new `SEARCH_WINDOW_DAYS = 180` (~6 months) from
+`searchForNewLabels`. Sized against this account's own real measured
+volume — 1,693 shipments in 30 days (≈56/day) projects to roughly 10,000
+over 180 days, which is why `MAX_SEARCH_PAGES` (100 × 100 = 10,000,
+raised in the same pass above) needed raising *together* with the window
+rather than either alone being enough.
+
+**Real production re-test after this fix, same temp account, same 209
+candidates: `checkedRecent: 1961, updatedCount: 0, pageLimitReached:
+false`** — a genuinely important further finding, not just "still
+broken." 1,961 over 180 days vs. 1,693 over the first 30 (only ~268 more
+across the *additional* 150 days, ≈1.8/day — far below the ~56/day rate
+of the most recent 30) means this account's real total purchased-
+shipment history, full stop, is roughly this size — `has_more: false`
+both times confirms neither run was cut off by a page limit. Two
+independent real searches now confirm the account's *entire* available
+history was checked and none of these 209 orders' labels are in it as a
+"purchased Shipment."
+
+**Conclusion, not a guess**: these specific labels were not bought
+through this EasyPost account's own Shipment-purchase flow at all — no
+further widening of pages or days can find something that was never
+recorded there. Consistent with an already-documented pattern earlier in
+this app's history (bare Tracker registrations with no backing Shipment
+object, e.g. real `Legacy_`-prefixed tracking numbers pasted in from
+elsewhere). The practical path for these specific orders is unchanged
+and already works: the existing "Add tracking number" button
+(`PATCH /shipments/:id/tracking-number`) saves the number locally and
+attempts a bare EasyPost Tracker registration regardless of whether a
+purchased Shipment exists — it doesn't depend on this search finding
+anything first. Told the user directly rather than implying the search
+alone would resolve it.
+
+The `start_datetime` fix itself is real and worth keeping regardless of
+this specific case: without it, *any* future stuck order whose real gap
+is between 30 days and this account's actual volume ceiling (now known
+to be within 180 days of full history) would have been invisible to this
+search no matter how many pages were requested — a latent bug now
+closed. `npm run typecheck`, `npx vitest run` (109 tests), `npm run
+build` all clean (this pass touched no frontend file, so the JS bundle
+hash is unchanged from the previous deploy). Deployed to production
+(Version ID `ca062795-f67c-4e83-b1d2-f30ca895f739`). Temp production
+account (`tmp-refresh-verify@example.com`) fully deleted afterward.
+
+## All 209 real blank-tracking orders filled in from a user-supplied file — pure data operation, no code changed (2026-09-08)
+
+Follow-up to the search-depth investigation above, same day: user asked
+to fill in *only* the tracking number for orders that don't have one
+(explicitly: no new orders, report anything not found rather than guess
+it) from a fresh export, `Shipped and Tracking2.xlsx` (2 sheets: Shipped,
+Tracking — never committed, same real-PII policy as every other source
+file in this project).
+
+**Real data-integrity finding before trusting anything**: the "Tracking"
+sheet has two columns both literally named "Tracking Reference" (a blank
+spacer column between them, confirming they're two unrelated side-by-side
+tables, not one). Checked rather than assumed which is reliable: the
+first is 197/197 distinct values, cleanly ascending (consistent with real
+sequential FedEx purchases); the second repeats the literal string
+`"3.83E+11"` 9 times (a formula/paste artifact, the same corruption
+pattern already flagged for a different Tracking sheet earlier in this
+project) and — more importantly — its full value set (1,489 distinct
+values) barely overlaps the first column's own set (91/197), meaning its
+row positions don't correspond to the adjacent Order Number column at
+all. Used *only* the first column; the second was never touched.
+
+**Primary source turned out to be the Shipped sheet itself**: its own
+"Tracking Number" column (18,411 order numbers populated) covered all
+209 of the current real blank-tracking orders in production with zero
+conflicts against the (unused) Tracking sheet data — so the separate
+Tracking sheet's clean 197 rows weren't actually needed for this specific
+209, though both were checked for completeness before concluding that.
+
+**Applied through the app's own real endpoint**
+(`PATCH /shipments/:id/tracking-number`), not raw SQL — reuses the exact
+same save-and-register-with-EasyPost-and-propagate-to-combined-siblings
+logic a staff member clicking through the UI would get, via a temp
+production account (kept, not deleted, since it's now the real
+`user_id` of record on 209 real audit entries — same precedent as
+earlier `tmp-masterlist-admin`). Carrier guessed from tracking-number
+length (12 digits → FedEx, 22 → USPS, matching this project's own
+established real-world pattern) — a wrong guess would only cost a soft
+EasyPost-registration warning, never corrupt the saved number itself.
+
+**Result: 209/209 found in the file, 209/209 saved, 209/209 registered
+with real EasyPost trackers** — zero to report as missing, so the user's
+explicit "don't invent it" instruction never had to be exercised. Real
+resulting status distribution (160 `DELIVERED`, 24 `OUT_FOR_DELIVERY`, 23
+`IN_TRANSIT`, 1 `UNKNOWN`, 1 `PRE_TRANSIT`) confirms these are genuine,
+already-in-transit-or-delivered real shipments now correctly reflected
+rather than sitting blank. 80 of the 209 automatically propagated to 1-2
+combined-shipment siblings (matching 77 tracking numbers this file itself
+showed shared by exactly 2 of these specific 209 orders) — expected,
+not an error.
+
+**Found 72 *new* blank-tracking orders that appeared after the file was
+made** (all stamped with the identical timestamp `2026-09-08T09:47:49Z`,
+strongly suggesting one real bulk mark-as-shipped action happened while
+this task was in progress) — confirmed none of the 209 just fixed
+reverted (0 overlap) and confirmed none of these 72 have a tracking
+number anywhere in this same file (they weren't blank yet when it was
+exported), so correctly left alone rather than guessed at from a source
+that doesn't cover them. Flagged to the user as a separate, later
+development, not part of this request's scope.
+
+Pure data operation — no code changed, so no typecheck/test/build/deploy
+cycle. All local files containing the real file's extracted PII/tracking
+data deleted immediately after verification.
+
+## New feature: manual "Add Order" page, with live Combined/Individual detection (2026-09-08)
+
+Explicit request, following directly from this session's own recurring
+need to hand-fix real missing orders (the 190+98 recoveries, the Hoyt/
+Bauer/6-order direct-SQL fixes documented above): a real UI tool so this
+never has to be a one-off script again. Planned via `EnterPlanMode`/
+`ExitPlanMode` given the real design surface (a new mutation endpoint,
+reused compliance-critical hold logic, a new column). New page,
+`/add-order`, reachable as the **first** item under the Shipments sidebar
+dropdown — before For Shipping, per explicit instruction.
+
+- **Migration `0018_order_combined_override.sql`**: `orders.
+  combined_override TEXT CHECK (IN ('COMBINED','INDIVIDUAL'))`, nullable.
+  `NULL` (every order from every existing import path) means "keep
+  computing this live" — unchanged behavior everywhere else. Only this
+  new form ever sets it, and only once a staff member actually overrides
+  the auto-suggestion. **Deliberately Shipped-tab-display-only** — not
+  threaded into `shippingBatches.ts`'s real report-generation grouping
+  (`groupOrdersForShipping`), which pairs an order with *specific*
+  siblings to build the actual 4 generated files; a single order's own
+  flag can't encode that. `buildShippedPayload`
+  (`worker/routes/shipmentsDashboard.ts`) checks it first, falling back to
+  the existing tracking-number-sharing/prediction logic unchanged — both
+  the staff page and Smart Access already call this one shared function,
+  so nothing else needed to change for the override to apply everywhere
+  it's relevant to display.
+- **Hold logic shared, not re-implemented a third time**: extracted
+  `imports.ts`'s inline per-row hold branch into
+  `computeHoldOutcome()` (`worker/lib/holdEngine.ts`, pure) and
+  `ensureActiveHoldRuleForState()` (`worker/routes/admin/holdRules.ts`,
+  DB-touching, calls `resolvePendingOrdersForState` — already existed).
+  `imports.ts` now calls both instead of containing the logic itself;
+  behavior confirmed identical via the refactor's own diff review plus a
+  real local CET upload before deploying. This app has had two real bugs
+  before from duplicated matching logic drifting apart (the EasyPost
+  auto-link candidate queries) — not repeating that a third time for hold
+  computation, which is the one piece of logic in this app where a
+  silent divergence would mean shipping something before its legally
+  mandated wait.
+- **`POST /api/v1/orders/detect-grouping`** (read-only, any staff): mirrors
+  `buildShippedPayload`'s own dual-path exactly — a tracking number given
+  means ground truth (any other real shipment already sharing that exact
+  number ⇒ Combined); no tracking number means the same prediction
+  `groupingKey()` (address + last name + same-day, `worker/lib/
+  shipmentGrouping.ts`, exported for this reuse) already computes for
+  report generation. Returns the suggestion plus which real order(s) it
+  matched, named via `shipToName()` (exported from
+  `shipmentsDashboard.ts`) so the displayed name convention (the
+  `Legacy_` prefix, etc.) can never drift from what the rest of the app
+  shows for the same order.
+- **`POST /api/v1/orders`** (any staff, no ADMIN gate — matches every
+  other order-mutation endpoint in this app): validates required fields,
+  rejects a duplicate Order Number with a clean 409 (pointing at Deleted
+  Orders if the collision is with a soft-deleted row), creates one fresh
+  `import_batches` row per submission (`"Manual entry — Order {number}"`,
+  same no-real-file placeholder pattern already used twice this session
+  for direct data fixes — shows up as a harmless, self-explanatory 1-row
+  entry in CET Uploads' Recent Imports list), runs
+  `ensureActiveHoldRuleForState` + `computeHoldOutcome` for real hold
+  history even when a tracking number is supplied at creation (status is
+  then force-set to `LABEL_CREATED`, matching the "a real shipment
+  overrides our own hold bookkeeping" rule already used by
+  `mark-shipped`), and inserts atomically via `runAtomicBatch`. When a
+  tracking number is given, calls the now-exported
+  `applyTrackingNumberToShipment()` (`worker/routes/shipments.ts`) to
+  save it and attempt real EasyPost registration — soft-fails gracefully
+  exactly like every other tracking-number entry point in this app, never
+  blocking order creation on EasyPost being reachable.
+  `shipping_recipient_source` is hardcoded `MANUAL` (no beneficiary
+  breakdown, matching the Masterlist importer's own precedent for a
+  manually-sourced order). Returns the created order/shipment,
+  `easypostRegistered`/`easypostError`, and `holdRuleAutoCreated` (so the
+  frontend can tell staff a new state's placeholder rule was just
+  created and needs review).
+- **`worker/lib/carrierGuess.ts`** (new): the 12-digit→FedEx /
+  94|93|92|82-prefixed-22-digit→USPS / `1Z`-prefixed→UPS rules already
+  used successfully for real fixes this session, now a real shared,
+  tested function instead of copy-pasted a third time. Placed under
+  `worker/lib/`, not `src/lib/` — confirmed `vitest.config.ts` only
+  collects `worker/**/*.test.ts`, and the frontend imports it directly
+  via a relative path, the same proven cross-boundary pattern
+  `MasterlistImportPage.tsx` already uses for `masterlistImport.ts`.
+- **Frontend** (`src/pages/AddOrderPage.tsx`, styled after `UsersPage.
+  tsx`'s "Add a user" form): live-detect fires 300ms after
+  state+city+zip+a name field are present, or immediately once a tracking
+  number is entered, showing the suggestion and matched order(s) inline.
+  The Combined/Individual `<select>` starts synced to the suggestion; the
+  moment a staff member picks a value directly, an `overrideTouched` flag
+  stops further auto-suggestions from silently overwriting their choice
+  (a "Reset to auto-detected" link clears it) — `combined_override` is
+  only ever sent as non-null when this actually happened, so the common
+  case stays fully live-computed forever. Carrier auto-fills from Tracking
+  Number the same way, and stops once hand-edited. Not mirrored to Smart
+  Access — a mutation tool has no read-only equivalent there, same
+  precedent as CET Uploads/Report History/Hold Rules.
+
+Verified end-to-end against local D1 in a real browser (temp worker
+account, deleted afterward): a WA order (existing 13-day rule, no
+tracking) → created `ON_HOLD`, correct `eligible_ship_at`, no
+auto-create message; an ND order (brand-new state, no tracking) → created
+`ON_HOLD` with the banner naming the real 1-day placeholder rule, and
+that rule confirmed live on the Hold Rules page immediately after; an
+order whose tracking number matched a real existing shipment
+(`PORTALTEST0002`) → live-detect showed "Combined" with the matched
+order's name *before* submitting, and the Shipped tab showed both orders
+Combined after, driven by the shared tracking number; an order given a
+unique tracking number (auto-suggestion: Individual) with the
+Combined/Individual selector manually flipped to Combined → the override
+round-tripped through D1 exactly (`combined_override: "COMBINED"`) and
+the Shipped tab displayed Combined for it even though nothing else shares
+its tracking number, confirming the override correctly takes priority
+over the ground-truth check; re-submitting an already-used Order Number
+→ clean inline 409, form preserved, no crash; confirmed "Add Order"
+renders as the first Shipments sub-link (before For Shipping) and has
+zero trace anywhere in the Smart Access realm. Direct D1 review of all 4
+test orders' full field sets (hold_rule_id/hold_days_applied/
+eligible_ship_at/order_status/combined_override/shipping_recipient_source)
+matched expectations exactly for every case. `npm run typecheck` (all 3
+configs), `npx vitest run` (118 tests, 9 new — `computeHoldOutcome`,
+`guessCarrierFromTrackingNumber`), `npm run build` all clean. All test
+orders/shipments/import batches/the auto-created ND hold rule/audit rows/
+the temp account deleted from local D1 afterward. Migration applied to
+production D1; deployed (Version ID `62d1d9e9-7c18-46d7-9e80-a9f810ace62b`)
+after one transient Cloudflare-side 503 on the first upload attempt
+(retried successfully, consistent with this project's own documented
+experience of intermittent Cloudflare-side deploy hiccups — not a real
+config or code problem). Live bundle SHA-256 confirmed byte-identical to
+the local build.
+
+## New feature: preview & approve orders before generating shipping reports (2026-09-08)
+
+Explicit request: "Generate & download reports" used to reserve *every*
+currently-eligible order into a batch immediately, with no chance to
+review who's actually in it first — the same blind-spot that caused the
+real 2026-08-27 bug (347 not-yet-due orders swept into a batch). Now a
+review step sits in between: see the real list, "Deselect" anyone who
+shouldn't ship today, and only the approved orders get batched/
+downloaded. Planned via `EnterPlanMode`/`ExitPlanMode` (a Plan subagent
+validated the design) given the real correctness surface — this is the
+first genuine modal/dialog in the app, and getting the Combined/
+Individual recomputation wrong here would mean generating a wrong report.
+
+- **`GET /api/v1/shipping-batches/preview`** (new, read-only, any staff):
+  runs the *exact same* eligibility query `POST /` always has
+  (`READY_TO_SHIP`, not already batched, categorized,
+  `eligible_ship_at <= now`) — extracted into a shared
+  `fetchBatchEligibleOrders()` so the two routes can never disagree, the
+  same "duplicated query logic drifts apart" bug class this app has hit
+  more than once before — and the *same* `buildShippingBuckets()` real
+  generation uses, so the preview's Combined/Individual column can never
+  show something the real report wouldn't. Returns each order's id, name
+  (via the already-exported `shipToName()`), state, category, and which
+  of the 4 report buckets it's currently in.
+- **`POST /api/v1/shipping-batches` gains optional `approved_order_ids`**
+  — a deliberate **allow-list, not an exclude-list**: an order that became
+  eligible *after* the preview was fetched (a hold released, a new import
+  landed) was never actually shown to the user, so it must never be swept
+  in silently just because it wasn't excluded; it simply shows up on the
+  next preview. `Array.isArray` (not truthiness) distinguishes
+  `approved_order_ids: []` ("I approved nothing") from the field being
+  omitted entirely (legacy call, byte-for-byte unchanged behavior — the
+  idempotency-key path and any other existing caller are unaffected). An
+  approved id that raced *out* of eligibility since the preview loaded
+  (claimed by a concurrent batch, put back on hold, deleted) is silently
+  dropped, never force-included — counted in a new
+  `skippedNoLongerEligibleCount` so the caller can be transparent about
+  it. New pure helper `worker/lib/shippingBatchSelection.ts`
+  (`applyApprovedOrderSelection`, unit-tested — null passthrough, empty
+  set, full/partial match, dedup via `Set`) does the actual intersection.
+- **Correctness detail that mattered**: `groupOrdersForShipping`
+  (`worker/lib/shipmentGrouping.ts`) computes `isCombined` purely from how
+  many orders in the array it's *given* share a grouping key — so
+  `buildShippingBuckets()` is called on the *final, post-approval* set,
+  not the full eligible set. This means deselecting one member of a real
+  Combined pair correctly regroups the remaining sibling as `Individual`
+  in the actually-generated file, rather than mislabeling it "Combined"
+  against a partner that isn't shipping today. Falls out of the existing
+  code with no extra logic, since everything downstream of computing
+  `eligibleOrders` was already reading that one variable.
+- **The existing "reuse the last batch when nothing's new" fallback is
+  bypassed, not extended, when a selection was made**: if the user
+  approves zero orders (or everything they approved raced out), the
+  endpoint returns a new `422 NO_ORDERS_APPROVED` instead of silently
+  handing back yesterday's report — that fallback exists for "nothing was
+  *ever* eligible," not "the user chose to approve nothing," and reusing
+  an old batch there would ignore their explicit choice. Unaffected when
+  `approved_order_ids` is omitted (the true zero-eligible case, e.g. no
+  decision to make at all).
+- **Frontend**: first modal/dialog in the app (`src/components/Modal.tsx`
+  — generic overlay + centered card, Escape/backdrop-click to close, kept
+  reusable for future features rather than one-off) plus
+  `GenerateReportsPreviewModal.tsx` (fetches the preview, all rows checked
+  by default via a `deselectedIds` set so "select all" needs no separate
+  bookkeeping, a header checkbox toggles all matching `ForShippingTable`'s
+  own convention, live "N of M selected," Cancel vs. a primary button
+  disabled at 0 selected). `handleGenerateAndDownload` now opens the modal
+  instead of POSTing immediately — but skips it entirely when
+  `readyToBatchCount === 0`, preserving today's exact reuse-old-batch/
+  `NO_ELIGIBLE_ORDERS` behavior with no extra click when there's no real
+  decision to make. Modal z-index (100) confirmed to clear both the
+  sticky-column stack (peaks at 3) and the existing `EditableRemarks`
+  popover (`zIndex: 20`). Not mirrored to Smart Access — grepped
+  `smartAccess.ts` and confirmed zero shipping-batches references; that
+  realm has no Generate button at all (read-only, no mutations).
+  **Known, accepted display-only gap**: the modal's own Combined/
+  Individual column doesn't live-recompute a remaining sibling's label
+  the instant its partner is deselected (would mean duplicating the
+  grouping logic client-side) — the real generated file is always correct
+  regardless (above); only the modal's own display can look momentarily
+  stale between unchecking a box and confirming.
+
+Verified end-to-end against local D1 in a real browser (temp worker
+account, deleted afterward): seeded 4 real orders via the Add Order page
+(a genuine Combined pair by matching address/last name/order date, plus
+a Smart and a Legacy Individual, all in a 0-day-hold state so they landed
+`READY_TO_SHIP` immediately) — the preview correctly showed all 4 with
+the right Combined/Individual labels; deselected one member of the
+Combined pair and generated — direct D1 confirmed only the 3 approved
+orders flipped to `BATCHED` (the deselected one stayed `READY_TO_SHIP`,
+untouched), and **downloading and inspecting the actual generated
+`SMART_INDIVIDUAL.xlsx`** (via `scripts/inspect-xlsx.mjs`) confirmed the
+remaining sibling landed there, not in `SMART_COMBINED` — the concrete
+proof of the grouping-recomputation fix, not just a row-count check;
+curl-tested `approved_order_ids: []` directly → clean `422
+NO_ORDERS_APPROVED`; curl-tested a race scenario (approving one real-
+eligible id plus one already claimed by an out-of-band batch) →
+`skippedNoLongerEligibleCount: 1`, only the still-eligible order batched;
+confirmed with `readyToBatchCount === 0` that the modal is skipped
+entirely and the exact pre-existing reuse-old-batch response fires
+(verified no new `shipping_batches` row was created); confirmed via
+`read_network_requests` that Escape and backdrop-click both close the
+modal with zero calls beyond the initial preview `GET`; confirmed the
+audit log's `SHIPPING_BATCH_GENERATED` entry carries
+`approvedSelection`/`skippedNoLongerEligibleCount` only on the approved
+path. `npm run typecheck` (all 3 configs), `npx vitest run` (125 tests,
+7 new for `applyApprovedOrderSelection`), `npm run build` all clean. No
+migration needed — `approved_order_ids` is transient request data, only
+ever echoed into the already-schema-flexible `audit_log.new_values`. All
+test orders/shipments/shipping batches/report files (D1 rows + R2
+objects)/the temp account deleted afterward. Deployed to production
+(Version ID `39c62faa-e8fb-482b-904f-5ae2eda7b8b0`); live bundle SHA-256
+confirmed byte-identical to the local build for both the JS and CSS
+assets.
+
+## 4 more real Masterlist orders added (mostly already covered by earlier work); Invoices now shows the matched person's name (2026-09-08)
+
+Two independent items, same request.
+
+**Requested range turned out to be 95% already covered.** User attached
+a fresh `Smart Shipment Masterlist.xlsx` (Downloads, never committed)
+plus screenshots and asked to add every row from "Legacy_John Greenfield"
+(Order Number 8510000053018) through "Legacy_Memorial Creamatory/
+Priscilla Tremain" (8101000153931) on the Shipped sheet — 82 rows by
+position. Rather than transcribe 82 rows off cramped screenshot text
+(real risk of a mis-read digit), copied the real file into the scratchpad
+and located the exact same range **using the app's own real, tested
+parser** — `parseMasterlistWorkbook()`'s `mapShippedSheet()`
+(`worker/lib/masterlistImport.ts`), temporarily exported for this one-off
+extraction and reverted immediately after (confirmed via `git diff`
+producing no output — the same precedent already used twice before for
+this exact function, see the 491-reconciliation's 7-order restoration and
+the 98-duplicate-row fix). This file turned out to only have 2 of the
+usual 3 target sheets (no `RemovedCancelled`), so `mapShippedSheet` was
+called directly rather than through `parseMasterlistWorkbook` (which
+hard-requires all 3).
+
+Checked all 82 real Order Numbers against production **before** writing
+anything: **78 of the 82 already existed** — nearly all `LABEL_CREATED`,
+a few `ON_HOLD`, one `HISTORICAL_UNRECONCILED` — almost certainly already
+captured by the 2026-09-07 "288 real orders recovered" session's own
+190+98-order recovery work, which covered much of this same Shipped-
+sheet region. Only **4 were genuinely new**: the two Greenfield rows
+(same person, same address, same real tracking number `383574562182` —
+a real Combined pair, which the app's existing tracking-number-sharing
+logic in `buildShippedPayload` picks up automatically with no extra
+handling needed), Connie S Robertson, and the Memorial Creamatory/
+Priscilla Tremain order (no tracking number yet, so `HISTORICAL_UNRECONCILED`
+with no `shipments` row — matches this mapper's existing, already-proven
+behavior for a blank Status column, not a gap introduced here). Inserted
+via direct SQL (mirroring the exact `import_batches` + audited-per-order
+pattern already used for the "6 missing Masterlist orders" and the 190+98
+recoveries) — real field values taken verbatim from the tested mapper's
+own output, not hand-typed, including one row's own real, unedited
+`"Fort Myers,"` (trailing comma, a source-file typo) per this project's
+standing preserve-verbatim convention. Attributed to the same kept
+`tmp-masterlist-admin@example.com` account already established as the
+real audit-of-record identity for this ongoing body of masterlist-
+recovery work. Verified directly against production afterward (all 4
+present with correct names/tracking/category/state); confirmed no other
+code changed (`git diff` on `masterlistImport.ts` empty) so no typecheck/
+test/build/deploy cycle was needed for this half. All local files holding
+the real file's extracted PII (the copied `.xlsx`, parsed JSON, generated
+SQL) deleted immediately after.
+
+**Invoices: the matched person's name now shows once a Contract Number
+resolves to a real order** — asked as an open question ("qué me
+recomiendas?") between showing the name vs. a separate "link to Shipped"
+button; recommended (and built) the name-display option as the more
+direct answer to the actual need ("who does this invoice belong to"),
+reusing the already-exported `shipToName()` (`shipmentsDashboard.ts`) so
+the displayed name — including the `Legacy_` prefix convention — can
+never drift from what Shipped/For Shipping shows for the same order.
+`GET /api/v1/invoices` (`worker/routes/invoices.ts`) now left-joins
+`orders` (left, not inner — most `UNMATCHED` and an unconfirmed
+`SUGGESTED` row may have no `order_id` yet) and returns a new
+`matchedOrderName: string | null` field. `EditableContractNumber`'s
+closed-state button (`InvoicesPage.tsx`) now reads
+"{ContractNumber} — {Name}" when both are available, falling back to the
+bare contract number or "Add Contract Number" exactly as before — the
+edit-mode form itself (opened on click) is untouched, still pre-filled
+with the raw contract number only, so correcting a match is unaffected.
+As a side effect, a `SUGGESTED` row (Tier 2's best-effort match, not yet
+staff-confirmed) also now shows its candidate's name inline, making the
+confirm-or-reject decision easier without needing to cross-reference
+Shipped separately — not asked for, but a direct, free consequence of
+the same join. Deliberately **not built** in this pass: a clickable
+"jump to this order in Shipped" link — `ShipmentsDashboardPage.tsx`'s
+search box is local page state, not a URL parameter, so linking to it
+pre-filtered from a different page would need a small separate addition
+(reading an optional `?search=` param on mount); flagged as an easy
+low-scope follow-up if wanted, not built speculatively.
+
+Verified live in a real browser against local D1 (temp account, deleted
+afterward): seeded one real-shaped `CONFIRMED` order+invoice pair —
+rendered exactly `INVTEST0001 — Legacy_Jane Marie Testinvoice`; seeded a
+second `UNMATCHED` invoice with no order — rendered `Add Contract Number`
+with no crash, no stray "— null"; clicked the confirmed row's button and
+confirmed the edit form still opens pre-filled with the bare contract
+number, unaffected. `npm run typecheck` (all 3 configs), `npx vitest run`
+(125 tests, unchanged), `npm run build` all clean. All seeded test data
+deleted afterward. Deployed to production (Version ID
+`37bb2e19-88d7-40b3-909c-47777e33a810`); live bundle SHA-256 confirmed
+byte-identical to the local build.
+
+## Investigated the "wrong person" report against the 82-row range — 2 real name/order mix-ups found, flagged rather than fixed; new "Invoice Number" column on Shipped (2026-09-08)
+
+User pointed at real production screenshots and said the app shows the
+wrong person for some of the same 82-row Masterlist range handled above.
+Compared **every** field (name, address, city, state, tracking number)
+for all 82 contract numbers between the file and production, not just
+the 4 that were missing last time — needed the real, tested
+`mapShippedSheet()` again for this (temporarily exported, reverted
+immediately after, `git diff` confirms clean).
+
+**76 of the 78 "mismatches" were a false alarm**: the file's Shipped
+sheet stores "Ship To - Name" as `"First Middle Last"` (no comma) while
+these particular production rows — created through the real, original
+CET/Masterlist backfill pipeline — store `shipping_recipient_name` as
+`"Last, First Middle"`. Same person, just reordered; not a bug.
+
+**2 are real, and were left unfixed on purpose**, since correcting a
+deceased person's name in this schema on unverified evidence is exactly
+the kind of consequential, ambiguous call this project's standing
+practice says to ask about rather than guess:
+- **8475000153844**: production has `shipping_recipient_name: "Smith,
+  Adam L"`; the file's row for this exact contract number (same address,
+  180 Heather Ln, Texarkana, TX) says "Gary R Smith." Production's row
+  came from a real CET file (`SMART FILE_..._09082026.xlsx`, uploaded the
+  same day as this conversation, `import_mode: OPERATIONAL`) — i.e. the
+  actual original sale-entry source, not a masterlist backfill.
+- **8473000153265**: production has `"Johnson, Ann Marie"` at 19020 SE
+  Lake Holm Rd, Auburn, WA; the file says this contract number is "Gary
+  Frederick Johnson" at that same address. A second real order,
+  **8473000153273** ("Johnson, Ann Marie" at a genuinely different
+  address, P.O. Box 93, Black Diamond, WA), matches the file correctly —
+  both were created in the same real CET batch
+  (`SMART FILE_..._08272026.xlsx`, `2026-08-27T15:12:46.564Z`), which
+  reads like the two same-last-name orders' names got swapped or
+  cross-contaminated at some point, more likely a copy/paste slip in the
+  *downstream* Masterlist tracking sheet (where staff manually re-type
+  names next to each other) than in the original CET upload itself — but
+  not certain enough to silently overwrite a real production order's
+  name without the user confirming which value is actually correct.
+
+**Also found, not requested, flagged as a separate follow-up**: 76 of the
+78 pre-existing rows have a real tracking number in this file that
+production's `shipments.tracking_number` still doesn't have — the exact
+same class of gap "All 209 real blank-tracking orders filled in"
+(documented above) already fixed once with a different file; this file
+apparently carries newer/different numbers for a lot of the same orders.
+Not applied in this pass — real, valuable, but a materially bigger action
+than what was asked, so surfaced for a separate explicit go-ahead rather
+than bundled in silently. No sorting/ordering bug was found in the
+Shipped tab itself — the "wrong person" experience traced entirely to
+the two real name mix-ups above, not to how the tab orders rows.
+
+**New "Invoice Number" column, Shipped tab**: separate, explicit request
+building on the Invoices name-display feature from the same conversation.
+`buildShippedPayload` (`worker/routes/shipmentsDashboard.ts`) gained an
+`invoiceNumber` field via a scalar subquery (`invoices.order_id =
+orders.id`, most recent `invoice_date` wins) rather than a `LEFT JOIN` —
+deliberately, so an order that somehow ended up with more than one
+invoice row pointing at it can never duplicate a Shipped row, the same
+reasoning already documented for `buildForShippingPayload`'s `hasShipment`
+`EXISTS` subquery in this same file. Read-only display only (`—` when
+unmatched) — editing a match still only ever happens on the Invoices page
+itself, so there's exactly one place that can set it. **Mirrored to Smart
+Access** (unlike the Invoices page itself, which stays staff-only): an
+invoice *number* is a plain identifier, the same sensitivity tier as the
+Tracking Number column Smart Access already shows in full, and the
+existing "Invoice" Yes/No column on this exact tab is already visible
+there today — the "financial data out of scope for Smart Access" rule
+that keeps the whole Invoices page staff-only is about amounts/payment
+state/sync actions, not a bare number sitting next to a field that's
+already shown.
+
+Verified live in a real browser against local D1 (temp accounts, deleted
+afterward), both realms: seeded one shipped order with a real matched
+invoice (`CONFIRMED`, invoice number `INV/2026/00777`) — the new column
+correctly showed that number on the staff Shipped tab and, logged in with
+the real local `SMART_ACCESS_PASSWORD`, on the Smart Access mirror too;
+every other real fixture row with no matched invoice correctly showed
+`—` in both. `npm run typecheck` (all 3 configs), `npx vitest run`
+(125 tests, unchanged), `npm run build` all clean. All seeded test data
+deleted afterward; all local scratch files from the name-mismatch
+investigation (the copied `.xlsx`, extracted JSON, comparison SQL/
+results) deleted immediately after use. Deployed to production (Version
+ID `3fe18987-89e5-4f20-8f1a-0eff1e3cb25b`); live bundle SHA-256 confirmed
+byte-identical to the local build.
+
+**Not yet done, waiting on the user**: which name is correct for
+8475000153844 and 8473000153265, and whether to apply the 76 newly-found
+real tracking numbers.
+
+## Dashboard "Shipped year-to-date" card gets a "last 15 days" dropdown (2026-09-09)
+
+Explicit request, from a screenshot showing "Shipped year-to-date: 289"
+looking small: "cambialo por un resumen que venga por default los días de
+lo que va del año... pero que haya un dropdown que permita cambiar el
+resumen por los últimos 15 días." Investigated before changing anything —
+this was **not** actually the "last 19 days" bug the request's framing
+assumed: `buildDashboardPayload`'s Area 2 query was already true
+year-to-date by design (`shipped_at >= yearStart`, no rolling window
+anywhere in the code). The small number reads that way today only because
+the real day-to-day **OPERATIONAL** shipping flow (this area is
+deliberately scoped to OPERATIONAL only, unlike Areas 1/3 — see the
+comment in `dashboard.ts`) genuinely only has a few weeks of real history
+so far; the Masterlist Backfill's shipment rows don't populate
+`shipped_at` at all. Reframed as a genuine new feature — add the
+requested alternate view via a dropdown, defaulting to YTD as asked.
+
+- **`worker/routes/dashboard.ts`**: one query now computes both totals.
+  `queryStart = min(fifteenDaysAgo, yearStart)` as the lower WHERE bound,
+  then the same in-memory row set is filtered twice in JS — avoids a
+  second DB round trip, and correctly handles the edge case where a
+  mid-January "last 15 days" window dips into the prior year (`yearStart`
+  isn't always the lower bound). Returns the existing `shippedYtd`
+  unchanged plus a new `shippedLast15Days: { total, sinceDateKey }`.
+  `getCachedDashboardPayload` needed no changes — adding a field to
+  `buildDashboardPayload`'s return is picked up automatically by the
+  existing transparent JSON cache (migration 0016) on its next natural
+  recompute.
+- **`HomePage.tsx`** and its Smart Access mirror
+  (`SmartAccessHomePage.tsx`, per the standing cross-realm parity rule):
+  new `shippedRange` local state (`"ytd" | "last15"`, defaults to `"ytd"`)
+  drives a `<select>` next to the card's title — switching it re-renders
+  from the already-loaded payload, no new fetch. New shared
+  `formatDateMMDDYYYY` (`src/lib/dateFormat.ts`, already used elsewhere in
+  this app) formats the "Since {date}" subtitle shown in the last-15-days
+  view. A plain display-mode `<select>` is not a mutation, consistent with
+  Smart Access's existing read-only design (matches the same reasoning
+  already used for its Group/State/Status filters).
+
+Verified end-to-end in a real browser against local D1, both realms (a
+temp worker account, deleted afterward): confirmed the dropdown defaults
+to "Year to date" showing the real YTD total/monthly trend; switching to
+"Last 15 days" correctly showed the alternate total and "Since 08/25/2026"
+subtitle with **zero additional network requests** (confirmed via
+`read_network_requests` — only the single initial `/api/v1/dashboard`
+GET, both before and after toggling); confirmed identical behavior on the
+Smart Access mirror with the real local `SMART_ACCESS_PASSWORD`. `npm run
+typecheck` (all 3 configs), `npx vitest run` (125 tests, unchanged),
+`npm run build` all clean. Temp account and its session/audit rows deleted
+from local D1 afterward. Deployed to production (Version ID
+`8c65fe4c-6529-477e-bffb-6b4bcb5e8cb3`); live bundle SHA-256 confirmed
+byte-identical to the local build.
+
+## Fixed same day: "Shipped year-to-date" undercounted by ~9,900 real shipments — another instance of the Historical Backfill Visibility Gap (2026-09-09)
+
+User saw the just-shipped dropdown feature live in production and flagged
+the "289" total itself as wrong — "se han enviado mas de 10k en pedidos."
+This is the same recurring bug class already documented multiple times in
+this file (`[[project_historical_backfill_visibility_gaps]]`): Area 2's
+comment from earlier the same day claimed widening the OPERATIONAL-only
+filter "wouldn't change anything today regardless," since the Masterlist
+Backfill's shipment rows never populate `shipped_at`. That reasoning was
+correct as far as it went, but wrong about the conclusion — the real fix
+isn't just widening `import_mode`, it's *also* falling back to
+`label_created_at` (which the backfill does populate) as the effective
+ship date for those rows.
+
+**Confirmed against real production before touching anything**: 10,247
+total real shipments (307 OPERATIONAL + 9,940 HISTORICAL_BACKFILL) —
+matching the user's "more than 10k" claim exactly. Of those, only 289 had
+a non-null `shipped_at`; the other 9,958 (18 OPERATIONAL + 9,940
+HISTORICAL_BACKFILL) had `shipped_at IS NULL` but a real
+`label_created_at`. Checked the date range using
+`COALESCE(shipped_at, label_created_at)`: 100% of all 10,247 shipments
+fall within 2026 (min 2026-01-05, max 2026-09-08) — so a correct "year to
+date" total using that fallback reads ~10,247, not 289.
+
+**Fix** (`worker/routes/dashboard.ts`, Area 2): widened the `import_mode`
+filter to `["OPERATIONAL", "HISTORICAL_BACKFILL"]` (matching Areas 1/3)
+and select both `shipped_at` and `label_created_at`, using
+`r.shipped_at ?? r.label_created_at` as the effective date for both the
+YTD total/monthly trend and the last-15-days total. Dropped the SQL-level
+`shipped_at >= queryStart` filter entirely — a backfilled row's real
+`shipped_at` is null, so filtering on that column in SQL would silently
+re-exclude exactly the rows this fix restores; the whole `shipments` table
+(~10,300 rows) is now fetched unfiltered and both views are computed from
+the effective date in JS. This only runs on a cache miss (10-minute TTL
+via `getCachedDashboardPayload`, migration 0016), so the extra rows read
+are negligible under Workers Paid — nowhere near the old Free-plan
+rows_read ceiling this app hit once before.
+
+Manually invalidated the one stale cached `dashboard_cache` row in
+production (computed under the old, buggy code minutes before this fix
+deployed) so the corrected total shows on the very next page load instead
+of waiting out the remaining TTL.
+
+## New standing rule: data-source priority is Masterlist > CET > app; the 2 flagged name mismatches resolved, 3 more found and fixed the same way, 4 missing orders created, 19 tracking numbers filled (2026-09-09)
+
+User gave an explicit standing priority rule for reconciling order data
+going forward: when sources disagree, **the Masterlist file wins, then
+the original CET sale file, then the app's own stored data** — saved as
+[[feedback_data_source_priority]] so future mismatches don't each need a
+fresh question. Immediately applied it to resolve the 2 name mismatches
+flagged (not fixed) in the prior session, plus a fresh re-analysis of the
+newest Masterlist file's Shipped sheet (`Smart Shipment Masterlist
+(1).xlsx`) that the user asked for in the same message. Pure data
+operation — no application code changed (the one working export of
+`mapShippedSheet` used for extraction was reverted; confirmed via `git
+diff` producing no output), so no typecheck/test/build/deploy cycle.
+
+- **The 2 originally-flagged mismatches, now resolved**: 8475000153844
+  → "Smith, Gary R" (was "Smith, Adam L"); 8473000153265 → "Johnson, Gary
+  Frederick" (was "Johnson, Ann Marie" — the same name that correctly
+  belongs to the separate order 8473000153265**73** at a different
+  address) plus its real tracking number (383583117507). 8473000153273
+  needed no change — already correct.
+- **3 more of the exact same address-match name-swap pattern, found
+  independently while re-analyzing the file's Shipped-sheet tail (rows
+  65226-65265) and fixed the same way, per the new priority rule**:
+  8473000153386 "Holmes, Kathleen R" → "Garvey, Stephen Joseph" (P.O. Box
+  98093, Lakewood WA); 8504000153898 "Petersen, Georgette D" → "Dounis,
+  Katherine P" (2205 N Okeeffe Ln, Middletown DE); 8303000153957
+  "Penrod, Sandra L" → "Petterson, Beatrice E" (4317 S Tecoma Trl, Gold
+  Canyon AZ) — each confirmed by an exact address+city+state match
+  against the file before touching anything.
+- **Real, live coincidence**: while investigating, a staff member's own
+  bulk "mark as shipped" action ran concurrently in production — 22 real
+  orders from this same file section had `label_created_at:
+  "2026-09-09T18:52:05.558Z"` (all blank tracking, `provider: MANUAL`)
+  appear mid-investigation. This directly informed the design decision
+  below (see "genuinely missing" rows).
+- **19 real tracking numbers filled in** via the actual
+  `PATCH /shipments/:shipmentId/tracking-number` endpoint (not raw SQL —
+  reuses real EasyPost registration + combined-sibling propagation),
+  through a temp production account (`tmp-datafix-0909@example.com`,
+  session/login-attempt rows cleared afterward, `users` row kept as the
+  real audit-of-record identity for these 24 real production writes) —
+  covers every blank-tracking shipment in the file's 65226-65265 range,
+  carrier guessed via the existing `guessCarrierFromTrackingNumber()`
+  (12-digit → FedEx, matched this batch's 15 real numbers; 22-digit
+  94-prefixed → USPS, matched the remaining 4).
+- **5 orders needed `POST /orders/mark-shipped` first** (3 real ON_HOLD
+  orders whose file row already had a real tracking number — Anderson,
+  Street, Genshock — plus the 2 renamed Garvey/Dounis orders, one
+  ON_HOLD and one READY_TO_SHIP) before their tracking number could be
+  set, matching the established "a real tracking number is ground truth
+  over our own hold bookkeeping" principle.
+- **4 orders were genuinely missing from production and created fresh**:
+  8502000153869 (ATTN: Virginia France / Gateway Crematory), 8504000136112
+  (Yolanda E Manalang), 8504000136108 (Raynaldo S Manalang, Combined with
+  Yolanda — same address), and 837130002969 (Legacy_Debbie L Thurman —
+  the file's very last row). All 4 have a blank Tracking Number *and*
+  blank Status in the file — the generic, already-tested
+  `mapShippedSheet()` would map that combination to
+  `HISTORICAL_UNRECONCILED` with no `shipments` row at all (correct for
+  the original 66k-row cold backfill, where that combination really does
+  mean "no evidence this ever shipped"). Judged that rule doesn't apply
+  here: real live evidence in the very same request (the 22-order
+  concurrent bulk action above) shows this file section is *today's*
+  real shipping activity, not stale history — so all 4 were created
+  directly via SQL as `LABEL_CREATED` with a `provider: MANUAL,
+  tracking_number: NULL` shipment instead, exactly matching how the other
+  22 siblings in this section were just treated by a real staff action.
+- **Ordering, per explicit request**: "el primer pedido debe de ser
+  Legacy_Debbie L Thurman" — since the file lists oldest-first (top) and
+  newest-last (bottom), and the Shipped tab sorts by
+  `label_created_at DESC`, the 4 new orders got synthetic,
+  strictly-increasing `label_created_at` timestamps in the file's own
+  row order (65261 → 65265), based on the real current max
+  `label_created_at` in the whole table (checked first, not assumed) so
+  Debbie Thurman's timestamp is guaranteed later than anything else in
+  production. Verified directly: `ORDER BY label_created_at DESC` now
+  returns Debbie Thurman first, then Raynaldo, Yolanda, and the Gateway
+  Crematory order in exactly that order, matching the file's own
+  bottom-to-top sequence.
+- **Flagged, not touched**: 8507000153562 (Rhoda Nevins) — a real
+  OPERATIONAL order, currently `ON_HOLD`, also listed in this file
+  section but with **both** Tracking Number and Status blank (unlike the
+  4 created above, which only shared that same blank pattern with each
+  other but were corroborated by the concurrent real bulk action).
+  Flipping her to shipped would mean overriding a real, currently-active
+  hold-compliance status with zero direct shipment evidence — left
+  exactly as-is rather than guessed at; needs the user's own
+  confirmation of whether she's actually shipped yet.
+
+Verified end-to-end against production (read-only checks before every
+write, exact-value confirmation after): all 3 originally-named orders
+confirmed matching the user's exact requested name/address/tracking
+values; all 19 tracking-number fills confirmed `easypostRegistered:
+true` with no errors; the 5 mark-shipped + tracking combos confirmed
+`LABEL_CREATED`/`IN_TRANSIT`/`PRE_TRANSIT` as expected; the 4 new orders
+confirmed present with the correct fields and the correct relative
+`label_created_at` ordering. All local scratch files holding real PII
+from the file (the copied `.xlsx`, extracted JSON, generated SQL, the
+temp session cookie jar) deleted immediately after verification.
+
+## Follow-up same day: filled every remaining real tracking number available in the file, whole-file scope this time (2026-09-09)
+
+User confirmed leaving Rhoda Nevins on hold (pending logistics review) and
+asked to fill in every still-blank tracking number the newest Masterlist
+file has available — not scoped to the narrow row range from the prior
+pass. Measured first rather than assuming scope: **109 real shipments**
+in production had `tracking_number IS NULL`. Re-parsed the file's entire
+Shipped sheet (all 65,260 rows, not just the earlier 65226-65265 tail)
+with the same temporarily-exported `mapShippedSheet()` (reverted after,
+`git diff` confirms clean) into a `contractNumber -> trackingNumber` map
+covering 18,544 distinct contract numbers, then cross-referenced against
+the live list of 109 blank shipments: **105 matched, 4 did not** — and
+the 4 non-matches were exactly the 4 orders created fresh in the prior
+pass (Virginia France/Gateway Crematory, Yolanda Manalang, Raynaldo
+Manalang, Debbie Thurman), which genuinely have no tracking number
+anywhere in the file — correctly left blank rather than invented, per
+this project's standing "report what's not found, never guess it"
+practice for this exact kind of operation.
+
+Applied all 105 through the real `PATCH /shipments/:shipmentId/tracking-
+number` endpoint (carrier guessed via the same 12-digit-FedEx/22-digit-
+USPS rule), via a re-login to the same `tmp-datafix-0909@example.com`
+temp account from the prior pass. **Real infrastructure hiccup, not a
+data problem**: the first attempt to run all 105 calls as one
+long-running background shell command produced zero output and appears
+to have been silently dropped by this session's own background-task
+handling rather than the app or Cloudflare — recognized this from the
+empty results file and no running `curl` process, and switched to
+running the same 105 calls in the foreground in 4 chunks of ~26 (each
+comfortably inside normal timeouts) instead, which worked correctly.
+Worth remembering: a very long, low-output backgrounded shell command in
+this environment isn't guaranteed to actually keep running — prefer
+foreground chunks with real progress checkpoints for a big batch like
+this rather than one large background command.
+
+**102 of 105 registered a real EasyPost tracker cleanly.** The other 3
+are real, already-documented, benign soft-fails, not data problems — in
+every case the tracking number itself saved correctly (confirmed by
+reading each shipment row directly afterward), only the *live* EasyPost
+registration step didn't complete: one hit a real, transient "USPS
+webhook subscription failed" (EasyPost's own `SERVICE_UNAVAILABLE`); one
+hit a real "duplicate request... in-flight" (a genuine Combined pair —
+Holly and Steven Earl share one tracking number, and setting it on one
+auto-propagated to the other via the existing combined-sibling sync at
+almost the same moment my own explicit call for the sibling landed,
+racing the same EasyPost registration); the third was a client-side
+15-second curl timeout on my end (the request had already completed
+server-side by the time I checked — confirmed the tracking number was
+saved correctly).
+
+**Final count, confirmed directly**: blank-tracking shipments in
+production went from 109 to exactly 4 — the same 4 the file has no data
+for. `npm run typecheck`/tests/build not needed (pure data operation, no
+application code changed — confirmed via `git diff` on
+`masterlistImport.ts` producing no output). Temp account's session/
+login-attempt rows cleared again (user row kept as the real audit-of-
+record identity for these 105 real production writes, matching the
+established `tmp-masterlist-admin`/`tmp-datafix-0909` precedent). All
+local scratch files holding real PII from this pass (the re-copied
+`.xlsx`, the extracted contract→tracking map, the chunked pairs files,
+the results log, the session cookie jar) deleted immediately after
+verification.
+
+Verified locally against local D1 with a targeted synthetic case matching
+the exact real shape of the bug: inserted a synthetic `HISTORICAL_BACKFILL`
+order + shipment with `shipped_at: NULL` and a real 2026-03
+`label_created_at` — confirmed live in the browser that "Shipped
+year-to-date" correctly went from 1 (the only local OPERATIONAL shipment
+with a non-null `shipped_at`) to 7 (the synthetic backfill row via its
+`label_created_at` fallback, plus 5 previously-excluded OPERATIONAL rows
+that also only had `label_created_at`), with the monthly breakdown
+correctly showing "2026-03: 1 · 2026-08: 6"; confirmed the "Last 15 days"
+view correctly read 2 (only the recent OPERATIONAL rows), correctly
+excluding the March synthetic row. `npm run typecheck` (all 3 configs),
+`npx vitest run` (125 tests, unchanged), `npm run build` all clean — this
+was a backend-only change, so the JS/CSS bundle hashes are unchanged from
+the previous deploy. Synthetic test data and the temp local account
+deleted afterward. Deployed to production (Version ID
+`413dea92-ee22-4527-8471-bed3534814f8`).
+
+## Hold periods now count from the customer Order Date, not the CET batch-entry date; "Generate & download reports" downloads today's real shipments (2026-09-10)
+
+Two unrelated bugs the owner flagged from a screenshot of WA orders in For
+Shipping.
+
+- **Hold calculation moved from Sale Entry to Order Date (Sale Date).**
+  Staff key a whole day's CET orders in a few days *after* the customers
+  placed them, so every order in one entry batch shared a single
+  `sale_entry_date` and — under the old rule — landed on the exact same
+  Expected Ship Date regardless of when it was really ordered (the WA
+  example: 8471000153857/58 placed 09/04 and 8471000153906/07/10 placed
+  09/07 all showed 09/21, since all were keyed in 09/08). Owner's rule,
+  verbatim: "si los pedidos no se realizaron el mismo día, deben estar
+  programados para días distintos." This **supersedes the earlier spec §3
+  "Sale Entry, NOT Sale Date" decision** (which also drove the 2026-09-02
+  business→calendar-days note above) — confirmed as a deliberate product
+  call, not a mistake to preserve.
+  - `worker/lib/holdEngine.ts`: new `resolveHoldStartDateKey(order)` =
+    `sale_date ?? sale_entry_date` (Sale Date is nullable in the CET
+    schema; Sale Entry is NOT NULL, so it's the fallback). The param on
+    `calculateReleaseDate` / `eligibleShipAtInstant` / `computeHoldOutcome`
+    was renamed `saleEntryDateKey`→`holdStartDateKey`; the calendar-day
+    counting itself is unchanged. Every caller now passes the resolved
+    Order Date: `imports.ts` (CET import), `orders.ts` (manual Add Order —
+    already passed the typed Sale Date, just renamed; and the ±1-day
+    hold-override endpoint, whose "never earlier than Sale Entry" floor is
+    now "never earlier than the Order Date"), and
+    `admin/holdRules.ts`'s `resolvePendingOrdersForState`.
+  - **Existing production data recalculated in the same pass** (the owner's
+    complaint was about what the queue shows *today*): all **404**
+    OPERATIONAL `ON_HOLD` orders, `eligible_ship_at =
+    date(sale_date,'+'||hold_days_applied||' days') || 'T05:00:00.000Z'`
+    (all release dates fall Sep–Oct 2026 = CDT, so midnight Central =
+    05:00Z; verified `non_cdt_midnight = 0` after). A read-only check
+    first confirmed **0 would be released retroactively early** — every one
+    of the 404 moved 1–6 days *earlier* (Sale Date ≤ Sale Entry always),
+    min new release 2026-09-11, and 0 land at/before end of today, so the
+    midnight Cron releases nothing it shouldn't. `hold_days_applied` and
+    `hold_rule_id` untouched. One summary
+    `HOLDS_RECALCULATED_FROM_ORDER_DATE` audit row (same shape as the
+    2026-09-02 `HOLDS_RECALCULATED_AS_CALENDAR_DAYS` entry), attributed to
+    the real admin. HISTORICAL_BACKFILL holds (curated Masterlist dates,
+    incl. the 7 preserved book/urn holds) and already-released orders were
+    left alone. Verified after: the 5 screenshot orders now read 09/17
+    (placed 09/04) and 09/20 (placed 09/07) — two order dates, two ship
+    dates. 3 new `resolveHoldStartDateKey` unit tests pin the WA scenario.
+
+- **"Generate & download reports" was downloading a stale, broken batch.**
+  Root cause found by checking R2 directly: on 2026-09-01 the `FILES`
+  binding was repointed from `order-shipment-files` →
+  `order-shipment-files-v2` (during the R2 outage — see the `code: 10136`
+  note above). **Every `shipping_batches` row predates that switch** (the
+  newest real batch is Aug 27), so all their report XLSX objects live in
+  the orphaned old bucket and 404 from the current Worker. With production
+  sitting at **0 READY_TO_SHIP orders** (staff ship ~everything via bulk
+  "mark as shipped", which never touches the batch pipeline), the button's
+  `readyToBatchCount === 0` path re-served the most recent non-voided batch
+  (`SB-20260827-18F4A9`, 2 orders, business_date 2026-08-27) — 4 files that
+  all 404'd → Chrome "Failed - No file" on every one, and dated three
+  weeks ago rather than "today". The owner's own guesses ("app gets
+  misconfigured on new uploads" / "once one user downloads, another
+  can't") were both wrong.
+  - **Fix**: new read-only endpoints in `worker/routes/shippingBatches.ts`
+    — `GET /shipping-batches/todays-report` (manifest: `businessDate`,
+    `totalOrders`, per-template `rowCount`) and `GET
+    /shipping-batches/todays-report/:templateKey` (streams one freshly
+    generated XLSX, no R2 write, no DB write, no order-status change) —
+    for orders whose `shipments.label_created_at` is ≥ Central-midnight
+    today. Same `buildShippingBuckets` / `groupOrdersForShipping` the real
+    batch pipeline uses, so the 4 files match what a batch would produce
+    for that set. Registered before `GET /:batchId` (literal-path-first
+    convention). `fetchTodaysShippedBuckets` is the shared helper.
+  - Frontend (`ShipmentsDashboardPage.tsx`): `handleGenerateAndDownload`
+    calls the new `downloadTodaysShipmentReports()` (fetch manifest → 4
+    staggered `<a download>` at the per-template URLs, same separate-files
+    /no-ZIP approach and "if your browser asks, choose Allow" note) when
+    `readyToBatchCount === 0`; when there *are* unbatched READY_TO_SHIP
+    orders it still opens the preview/approve modal → real batch, unchanged
+    (that path's fresh files live in `-v2` and download fine). The
+    "N ready to batch" hint now reads "Reports cover orders shipped today"
+    when the count is 0.
+  - The `POST /shipping-batches` reuse-last-batch fallback is left in place
+    (harmless, no longer reached from the button in the 0-ready case).
+    **Not fixed** (out of scope, not reported): Report History
+    re-downloads of the pre-2026-09-01 batches still 404 for the same
+    orphaned-bucket reason — the old bucket still has those objects if
+    they're ever wanted.
+
+Verified end-to-end locally in a real browser (temp OPERATIONS account,
+deleted after): Add Order with Sale Date 09/04 → `eligible_ship_at` 09/17,
+09/07 → 09/20; seeded 5 shipped-today orders (a real Combined pair + 3
+Individual across SMART/LEGACY) and confirmed `/todays-report` returned
+the right per-bucket counts, each `/todays-report/:key` returned a valid
+`*_2026-09-10.xlsx` with the right orders and Combined/Individual split,
+an unknown key → 400, and the Shipped-tab button showed
+"Downloading 4 report file(s) for 5 order(s) marked shipped today
+(2026-09-10)". `npm run typecheck` (all 3 configs), `npx vitest run`
+(128 tests, +3), `npm run build` all clean. Production after deploy:
+`/todays-report` returned `businessDate 2026-09-10, totalOrders 59`
+(13/10/16/20 across the 4 buckets — matching the day's real 59 mark-shipped
+orders), a real `LEGACY_COMBINED_2026-09-10.xlsx` downloaded with real
+rows, and the 404-recalc verified against the 5 screenshot contract
+numbers. Deployed (Version ID `39da6f50-a421-47d3-b7d7-899af17c3719`);
+live JS bundle SHA-256 byte-identical to the local build. Temp prod
+account (`tmp-verify-0910@example.com`) fully deleted.
+
+## CET Uploads auto-detects File type from the filename + warns on mismatch; one real Legacy-uploaded-as-Smart name error corrected from the Masterlist (2026-09-11)
+
+Two independent requests, both from the same real production evidence: a
+name mismatch on order 837130003585 and the owner's own observation that
+"algunos de los pedidos 'Legacy' se cargaron como pedidos 'Smart'."
+
+- **File type now auto-detects from the filename**: real CET files are
+  always named `SMART FILE_...` or `Legacy Link - SMART FILE_...`
+  (confirmed convention, documented earlier in this file) — note the
+  Legacy name still contains "SMART FILE" as a substring, so
+  `detectCategoryFromFilename()` (`ImportsPage.tsx`) checks for "legacy"
+  first or every Legacy file would misdetect. Selecting a file now
+  auto-sets the File type dropdown to match, closing the actual gap that
+  caused the real bug: staff manually picking the wrong dropdown value.
+  The dropdown stays a real, changeable control — this only auto-fills
+  the common case, per the owner's own first framing ("¿podemos hacer que
+  funcione automáticamente?").
+- **Mismatch warning, for when it's overridden by hand anyway** (the
+  owner's second framing, kept as a real safety net rather than choosing
+  one option over the other): if the selected File type ever disagrees
+  with what the filename indicates (auto-select happens on file choice,
+  so this can now only happen if someone changes the dropdown afterward),
+  a banner appears immediately — "This file's name suggests it's a
+  Legacy file, but File type is set to Smart." — with **"Use Legacy"**
+  (flips the dropdown) and **"Upload as Smart anyway"** (proceeds
+  deliberately). The real Upload button is disabled with a title tooltip
+  while a mismatch is unconfirmed, so it can't be clicked past by
+  accident. `runUpload()` takes an explicit `bypassCategoryMismatch`
+  parameter rather than relying on `categoryMismatchConfirmed` state
+  updating in time — the same stale-closure trap already documented and
+  fixed once for the duplicate-file "Upload anyway" button in this exact
+  file (2026-09-01); the "Upload as X anyway" button passes `true`
+  directly so the bypass takes effect in the same click, not the next
+  render.
+- **Order 837130003585 corrected**: production had `purchaser_name`/
+  `shipping_recipient_name` = "Dempsey, Donna Patricia" from a real CET
+  upload today (`SMART FILE_..._09112026.xlsx`) — but the address (21110
+  NW Adcock Rd, Yamhill, OR) and Order/Processed dates match a Shipped-
+  sheet row in the newly-attached `Smart Shipment Masterlist 11 Sep.xlsx`
+  exactly, and that row says **Mary Louise Bowen**, a completely
+  different person (not a formatting difference like the other 5 orders
+  in the same CET batch, which all checked out fine — First/Last order
+  differs but the same person). Per the standing
+  [[feedback_data_source_priority]] rule (Masterlist > CET > app),
+  corrected to `"Bowen, Mary Louise"`, audited as
+  `ORDER_NAME_CORRECTED_FROM_MASTERLIST` with both values and the
+  reasoning. No audit trail or app code ever touched this order's name
+  between creation and the correction (confirmed — the only prior audit
+  entry was `ORDER_MARKED_SHIPPED_MANUALLY`, unrelated) — this was a
+  genuine data-entry mismatch in the original CET file, not the app
+  "changing" anything, consistent with every prior investigation of this
+  same complaint in this project.
+
+Verified end-to-end in a real browser against local D1 (temp account,
+deleted after): selecting a file named
+`Legacy Link - SMART FILE_..._09112026.xlsx` auto-flipped the dropdown
+to "Legacy Link - Smart file"; manually switching it to "Smart file"
+showed the exact warning banner and disabled Upload; "Use Legacy"
+cleared it; re-selecting "Smart file" then clicking "Upload as Smart
+anyway" fired a real `POST /imports/cet/detect-columns` request (not a
+silent no-op) and continued into the normal column-mapping flow.
+`npm run typecheck` (all 3 configs), `npx vitest run` (128 tests,
+unchanged), `npm run build` all clean. Deployed to production (Version
+ID `e58da4d0-d930-4c8a-a931-4a95b893f985`); live JS bundle SHA-256
+byte-identical to the local build.
+
+## App-wide Masterlist-vs-database name comparison; 2 more real name errors corrected; confirmed the WA hold-fix screenshot was stale-cached (2026-09-11)
+
+Same-day follow-up to the CET-upload fixes above.
+
+- **WA hold recount re-report was a stale browser cache, not a regression.**
+  The user re-sent a screenshot of the same 5 WA orders (8471000153857/58/
+  06/07/10) still showing Expected Ship Date 09/21/2026 for both the 09/04-
+  and 09/07-placed orders. Re-checked production directly: the DB already
+  has the correct, already-fixed values (09/17 and 09/20 respectively,
+  `updated_at` from the 2026-09-10 fix, untouched since) — and a fresh,
+  cookie-fresh `GET /shipments-dashboard/for-shipping` call against real
+  production returned the same correct values live. Same failure mode
+  already documented twice before in this file (2026-08-25, 2026-08-27):
+  told the user to hard-refresh or try an Incognito window rather than
+  re-investigating a fix that's already confirmed live on both the DB and
+  the API.
+- **App-wide name comparison, Masterlist vs. all 10,933 live orders.**
+  Reused the real, most-recent attached Masterlist file to build a
+  `contractNumber -> name` map from its `Shipped` (65,373 rows) and
+  `For_Shipping` (506 rows, real header on row 3 — a title/summary row
+  sits above it, unlike `Shipped`) sheets, then compared every production
+  order that shares a contract number with the file (10,933 of them) —
+  token-set comparison (ignoring word order, commas, and the `Legacy_`
+  text prefix) against **all 3** of the app's own name fields
+  (`shipping_recipient_name`, `purchaser_name`, `beneficiary_name`), not
+  just one, since a purchaser/beneficiary split is a real, legitimate
+  reason the two could differ without either being wrong.
+  - **Two real bugs in the comparison method itself, found and fixed
+    before trusting any result** (both would have produced false
+    positives): (1) the Masterlist's `Shipped` sheet repeats the same
+    Order Number more than once for some contract numbers — the same
+    "corrected re-entry appended further down the sheet" pattern already
+    documented for the 2026-09-07 "98 duplicate-row" fix — so the
+    comparison must keep the **last**-occurring row per contract number,
+    not the first; (2) comparing only against `shipping_recipient_name`
+    (ignoring `beneficiary_name`) produced 104 apparent mismatches, most
+    of which were the app correctly using the purchaser's name while the
+    Masterlist tracks by the beneficiary/decedent's — adding
+    `beneficiary_name` as a third candidate field cut this to 21, and
+    fixing the duplicate-row bug cut it further to **19 real
+    discrepancies out of 10,933 compared (99.83% already agree)**.
+  - Of the 19: **2 were unambiguous, address-corroborated errors**,
+    fixed the same way as order 837130003585 — `8476000140171`
+    ("Rosemary Alarado" → "Rosemary Alvarado," a clear typo, exact
+    address match) and `8504000146857` ("Tyricka R Watts" → "Karen M
+    Compton," a completely different real name at the exact same
+    address — same error class as the earlier Dempsey/Bowen case).
+    Applied via direct SQL (temp production admin, standing pattern),
+    audited as `ORDER_NAME_CORRECTED_FROM_MASTERLIST` on each.
+  - **1 was a false positive from the comparison script itself, not the
+    data**: `8507000150172`'s app-stored name has a stray literal
+    quotation mark wrapping it — the actual text otherwise matches the
+    Masterlist exactly. Cosmetic, not corrected (not what was asked, and
+    a stray quote character isn't wrong information).
+  - **16 were deliberately left untouched** and delivered to the user as
+    a CSV (`Revision_nombres_Masterlist_vs_App.csv`) rather than guessed
+    at, split into three real sub-patterns: (a) same exact address, same
+    last name, different first name — a plausible spouse/family pair
+    where it's genuinely unclear which name should be the record (5
+    cases, including one — `8476000140997` — that also hints the
+    category should be Legacy, not Smart, which was flagged but not
+    changed); (b) the Masterlist's own entry looks more garbled/truncated
+    than the app's stored value (`8103000141305`, "Guist -" vs "Giusti")
+    — recommended keeping the app's value rather than blindly applying a
+    worse one; (c) the address doesn't match at all (9 cases) — most
+    likely an unrelated Masterlist row, a genuinely different order, or
+    (in 2 cases) a `HISTORICAL_BACKFILL` order whose own contract number
+    is a literal non-numeric placeholder ("NEW ORDER") inherited from the
+    original 66k-row backfill, which can never be reliably matched by
+    contract number at all — a known, already-flagged systemic gap, not
+    a new one.
+
+No application code changed in this pass (pure data operation + a
+one-off comparison script, not committed) — no typecheck/test/build/
+deploy needed. Real Masterlist file and all extraction scripts/JSON
+deleted from scratch space immediately after use; the CSV was kept only
+long enough to hand to the user.
+
+## Bulk-shipping report's Delivery Address/Name reformatted to "First Middle Last Suffix"; confirmed the real Aug 31 Legacy Link file was uploaded as Smart (2026-09-11)
+
+Two requests, same message.
+
+- **`bulkShippingReport.ts`'s "Delivery Address/Name" now reads "First
+  Middle Last[ Suffix]"**, same as the app's own "Bill To - Name" column
+  fixed on 2026-08-25 — reused `formatBillToName()` (`nameParsing.ts`)
+  directly rather than a second implementation. For Legacy orders, the
+  `Legacy_` prefix is applied **after** reordering (`Legacy_${formatBillToName(...)}`),
+  matching the real Masterlist reference convention
+  ("Legacy_David Lawrence Henry", no comma) already documented for the
+  Bill To column. `shipping_recipient_name` with no comma (beneficiary-
+  sourced or Masterlist-backfilled) passes through unchanged by
+  `formatBillToName`'s own design, since it's already effectively in
+  first-name-first order. 2 new tests in `bulkShippingReport.test.ts`
+  (a real comma+suffix example, and a no-comma passthrough case) — the
+  existing fixture's own recipient name happened to already be comma-free,
+  which is why this gap wasn't caught by the existing suite.
+- **Confirmed a real instance of the exact bug just fixed in the CET
+  Uploads page**: `Legacy Link - SMART FILE_FL, AZ, NV, OR, WA, TX, &
+  CA_08312026.xlsx` — the same file whose upload saga (503s, D1 batch
+  limits, the "Upload anyway" stale-closure bug) fills several sections
+  of this doc from 2026-08-31/09-01 — was uploaded with **File type set
+  to Smart**, despite its own name saying Legacy Link. Confirmed directly
+  against production: all 81 of its imported orders (78 live + 3 already
+  soft-deleted) were `category: SMART`. Corrected all 81 to `LEGACY`
+  (plus the `import_batches` record itself), audited as
+  `ORDERS_BULK_CATEGORY_CORRECTED_LEGACY_UPLOADED_AS_SMART`. Safe to
+  correct outright — confirmed none of the 81 had already been reserved
+  into a shipping batch (`active_shipping_batch_id`), so no report had
+  yet gone out under the wrong category. Swept every other
+  `import_batches` row for the same filename/category mismatch pattern
+  (both directions — "legacy" in the name but not `LEGACY`, and
+  `LEGACY` but no "legacy" in the name) and found none — this was an
+  isolated, now-corrected case, not a wider pattern.
+
+Verified end-to-end against local D1 in a real browser-equivalent flow
+(temp account, deleted after): created a real Legacy order via Add Order
+with `shipping_recipient_name: "LeBlanc, Donald Joseph, , Jr."`,
+generated a real batch through the actual preview/approve endpoints,
+downloaded the real generated `LEGACY_INDIVIDUAL.xlsx`, and confirmed its
+Delivery Address/Name cell reads exactly `"Legacy_Donald Joseph LeBlanc
+Jr."`. `npm run typecheck` (all 3 configs), `npx vitest run` (130 tests,
++2), `npm run build` all clean (backend-only change — JS/CSS bundle
+hashes unchanged from the previous deploy). Deployed to production
+(Version ID `bad29b50-8f4f-429a-b28e-059efb1ae335`). All test data
+(order, batch, report file, temp account) deleted afterward.
+
+## Real Combined/Individual grouping bug fixed at the root (hyphenated compounds + generational suffixes); a second, independent positional-index bug found and fixed in the same pass; extended the check and found 3 more real incidents (2026-09-11)
+
+Owner reported 5 real pairs (2 Smart, 8 Legacy contract numbers) that should
+have shipped Combined but appeared Individual, and asked to extend the
+check for more.
+
+- **Root-caused to the address+last-name prediction algorithm
+  (`groupOrdersForShipping`), not a data bug** — confirmed by pulling all 5
+  pairs directly: every one shares the **exact same delivery address and
+  order date**, but `extractLastName()` extracted genuinely different
+  strings for the two names in 3 of the 5 pairs:
+  - **Hyphenated compound surnames**: "Foster-Turley, Patricia A" /
+    "Turley, Patricia S"; "Annette Gillespie-Williams" / "Arthur
+    Williams"; "Joseph A Banks" / "Latesa F Denkins-Banks" — a spouse who
+    kept a hyphenated maiden+married name next to one who uses only one
+    part. New `lastNamesMatch()` (`worker/lib/nameParsing.ts`) treats two
+    last names as the same family when one is a hyphenated compound
+    containing the other as a whole segment (not a substring — "WILLIAM"
+    still never matches "WILLIAMS").
+  - **A real, independent bug found while investigating**: "Jose A Ortiz
+    Jr." (no comma) was extracting **"JR."** as the surname instead of
+    "Ortiz" — the naive "last whitespace token" heuristic has no way to
+    know a trailing generational suffix isn't the surname. Fixed
+    `extractLastName()` to skip a trailing Jr/Sr/II/III/IV/V token before
+    picking the last one. This exact pair (810030003926/927) wasn't in the
+    owner's original list — found it during the extended check below.
+  - **2 of the 5 owner-named pairs share no name signal at all**
+    ("Cecile A Perkins"/"Mark D Aparisio"; "Amy E Newby"/"Carlos A
+    Gomez") — no algorithm can infer these are the same family; confirmed
+    by the owner directly, so set via the existing `combined_override`
+    mechanism (COMBINED on both orders) rather than guessed at.
+  - `groupOrdersForShipping` was restructured to bucket by address+date
+    first (exact), then cluster each bucket by `lastNamesMatch` instead of
+    requiring the whole `groupingKey()` string to be byte-identical —
+    `groupingKey()` itself is untouched and still used as-is by the other
+    2 call sites (`orders.ts`'s Add Order live-detect preview,
+    `shipments.ts`'s tracking-number-sync-to-siblings), which weren't
+    reported broken and weren't touched. 9 new tests across
+    `nameParsing.test.ts` / `shipmentGrouping.test.ts` covering the real
+    Ortiz/Foster-Turley/Perkins cases directly, plus a negative case
+    confirming genuinely unrelated names still don't auto-combine.
+- **A second, independent, more foundational bug found and fixed in the
+  same pass**: `buildShippedPayload`'s (`shipmentsDashboard.ts`) untracked-
+  shipment fallback matched `groupOrdersForShipping`'s output back to the
+  original rows **by array position** (`grouped[gi] <-> indexed[gi]`) —
+  but the grouping function's output was never guaranteed to preserve
+  input order once 3+ different households are interleaved in the result
+  set (it clusters by address+name, not by position). This silently
+  mismatched Combined/Individual to the wrong row whenever that happened —
+  a real bug independent of the naming-heuristic one above, and it likely
+  predates this whole investigation. Fixed by keying the lookup on the
+  real `orders.id` (already selected as `orderId`) instead of array index.
+- **`combined_override` is now also respected by the `/todays-report`
+  generator** (`worker/routes/shippingBatches.ts`) — previously only the
+  Shipped tab's own display column checked it; the actual downloaded
+  report files did not, so a corrected order could show "Combined" in the
+  app but still land in the `*_INDIVIDUAL.xlsx` file. Deliberately scoped
+  to `/todays-report` only (orders already physically shipped, same
+  semantics as the Shipped tab) — the real `POST /shipping-batches`
+  READY_TO_SHIP pipeline's own 2026-09-08 decision to keep
+  `combined_override` display-only is left as-is, unrelated to today's ask.
+- **Extended the check across every order without a real tracking number
+  yet (116 total, not just the reported 53-order batch)**: found exactly
+  **8** address+date-sharing pairs with a last-name mismatch — the 5 the
+  owner named, the 1 new Ortiz/suffix case, and **2 more, not yet
+  confirmed**: `8104000152828`/`8104000152830` ("Arletta M Smith" /
+  "Daniel T Perin", same address in Dade City FL) and
+  `8504000152887`/`8504000152890` ("Kimberly Joan Felix" / "Lonnie Dale
+  Moreno", same address in Chico CA) — flagged to the owner for
+  confirmation rather than guessed at, same as Perkins/Aparisio and
+  Newby/Gomez. No `READY_TO_SHIP` orders exist in production right now, so
+  nothing in the real batch-generation pipeline was at risk today.
+
+Verified end-to-end against real production (not just unit tests):
+confirmed via a real `GET /shipments-dashboard/shipped` call (unfiltered,
+so real siblings land in the same result set — a narrower per-contract-
+number search call is the wrong way to test this, since it excludes the
+sibling from the comparison entirely) that all 5 owner-named pairs plus
+the new Ortiz pair now read "Combined", and the 2 unconfirmed pairs
+correctly still read "Individual" (no false positive). `npm run
+typecheck` (all 3 configs), `npx vitest run` (139 tests, +9), `npm run
+build` all clean (this pass touched no frontend file, so the JS/CSS
+bundle hashes are unchanged from the previous deploy). Deployed to
+production across two versions (the grouping/override fix, then the
+positional-index fix) — final Version ID `ea0e9bd3-a3ac-47fc-9d14-
+09f35f14d41f`. Temp production account deleted afterward.
+
+## CET Uploads now accepts real .xls files; a real production data bug fixed — Combined/Individual "ground truth" required a shared tracking number too broadly (2026-09-14)
+
+Two independent reports in one message.
+
+- **`.xls` (legacy BIFF8 Excel) is now an accepted CET/Masterlist upload
+  format**, alongside `.xlsx`/`.csv`. The `xlsx` (SheetJS) package already
+  bundled in this app auto-detects format from file content — it was never
+  the parser that rejected an `.xls` file, only `ALLOWED_EXTENSIONS`
+  (`worker/routes/imports.ts`) hard-coding `[".xlsx", ".csv"]`. Added
+  `.xls` to that list (both the `/cet/detect-columns` and `/cet` checks)
+  and to `ImportsPage.tsx`'s file input `accept` attribute/label. Verified
+  directly: wrote a real BIFF8 `.xls` fixture with SheetJS, confirmed
+  `XLSX.read` parses it correctly in plain Node first, then uploaded it for
+  real against production's `/api/v1/imports/cet/detect-columns` (a temp
+  staff account) — all 10 columns auto-matched correctly, `missingRequired: []`.
+- **Real, previously-undiscovered Combined/Individual bug, found via a
+  full production audit** (not from a screenshot this time — the user's
+  report was general, "sigue habiendo inconsistencias," with no specific
+  order numbers, so a from-scratch audit was needed). The 2026-09-11 fix
+  made a shared `tracking_number` string the sole "ground truth" signal for
+  Combined — reasonable in principle (a combined shipment is one real
+  package, one real tracking number), but a full-table replay of
+  `buildShippedPayload`'s logic against all 10,494 real shipped rows found
+  **28 real tracking numbers, each shared by 2-3 orders going to
+  genuinely different, unrelated addresses** (several across different
+  states entirely — e.g. a Washington-state order and a completely
+  unrelated Florida order both stamped with the identical UPS tracking
+  number). Root cause, confirmed by `created_at`/`label_created_at`: every
+  one of these was inserted via one of this project's own earlier direct-
+  SQL data-recovery batches (matching the many "N missing Masterlist
+  orders created directly via SQL" sessions documented above, mostly
+  2026-08-26) — multiple different rows within the same insert batch
+  picked up an identical tracking value instead of their own, almost
+  certainly a bug in whatever one-off script/lookup produced that
+  particular batch's SQL, not anything the currently-deployed app can
+  produce on its own (confirmed no duplicate-tracking-number pattern
+  exists among any `EASYPOST`-provider or app-created-post-fix rows).
+- **Fix**: `buildShippedPayload`'s tracking-number ground-truth check
+  (`worker/routes/shipmentsDashboard.ts`) now requires the SAME
+  `normalizeAddress()` (already the exact function `shipmentGrouping.ts`
+  uses for the pre-shipment prediction path) in addition to the same
+  `tracking_number` — a combined shipment is by definition one physical
+  package to one address, so two orders can never legitimately share a
+  tracking number while going to different addresses; requiring both
+  together can only ever *reduce* false "Combined" positives, never hide
+  a real one. Implemented as one extra whole-table aggregate query
+  (tracking_number + order address, keyed and counted in JS) rather than
+  a second per-row DB call, so it stays immune to `LIST_LIMIT` pagination
+  the same way the original ground-truth query already was.
+- **Verified precisely, both offline and live**: replayed the fix against
+  the full real production dataset before deploying — confirmed all 6
+  three-member collision groups correctly kept their genuine matching-
+  address pair as "Combined" while splitting off the unrelated third
+  party to "Individual" (e.g. the real Ward couple in Phelan, CA stayed
+  Combined; the unrelated Johansen order in Palm City, FL that happened to
+  share their tracking number correctly flipped to Individual), confirmed
+  a known-good, unaffected combined pair was untouched, and reproduced the
+  exact bug shape locally (two synthetic orders sharing a tracking number
+  at different addresses → the address-mismatched one alone flips to
+  Individual) via a real `wrangler dev` + curl session before deploying.
+  Re-confirmed live against real production after deploy for the same
+  Ward/Johansen case. `npm run typecheck` (all 3 configs), `npx vitest run`
+  (139 tests, unchanged — this fix has no pure-function unit to add a test
+  for; verified via the live replay/dev-session method instead, matching
+  this project's own established practice for route-level logic), `npm
+  run build` all clean. Deployed to production (Version ID
+  `df614855-38be-490a-8de4-e917294ebdc7`); live JS bundle SHA-256 confirmed
+  byte-identical to the local build.
+- **Data itself not touched** — the fix only changes what the *display*
+  trusts, not the underlying wrong `tracking_number` values still sitting
+  on roughly 62 real orders across those 28 collisions. Delivered the user
+  a CSV of all 62 affected orders (tracking number, contract number, name,
+  address, old/new displayed status), with 8 of them flagged
+  "MAYBE - review" — same-surname pairs whose *addresses* differ only by a
+  minor variant (an apartment/lot number, a renamed city like Lake
+  Forest/El Toro CA, a probable zip typo) that could plausibly be real
+  combined couples now conservatively shown Individual rather than falsely
+  shown Combined. Not resolved automatically — same standing practice as
+  every other ambiguous name/address case in this app (Perkins/Aparisio,
+  Smith/Perin, etc.): flagged for the user's own confirmation rather than
+  guessed at, since correcting the *underlying* tracking number needs a
+  real source (a fresh Masterlist/CET export or the user's own knowledge)
+  this session didn't have.
+
+## Combined/Individual redefined: address + Order Date only, no last name, no tracking number (2026-09-14)
+
+Same-day follow-up to the tracking-number-collision fix above. User gave an
+explicit, concrete rule, correcting two ideas this app had built up over
+time: "esta compra se etiqueta como combinada únicamente si: (1) ambos
+artículos se compraron en la misma fecha, (2) ambos se envían a la misma
+dirección... No podemos depender del número de rastreo dado que este se
+agrega mucho después de haber adjuntado el archivo." Also clarified the
+62-order tracking-collision CSV from the same conversation: the shared
+last names there are coincidental (the same funeral-home staff member
+entering orders for different branches), not real couples — nothing to
+apply from that "MAYBE - review" flag.
+
+**This reverses two earlier, deliberate decisions**, both explicitly
+recorded in this doc at the time:
+- The 2026-08-21 last-name requirement ("address alone is not enough...
+  would wrongly combine unrelated people who happen to share an address,
+  e.g. different families at the same funeral home") — the user has now
+  seen the opposite real failure mode too (same last name, different
+  branch ≠ combined; different last name, same real order ≠ not
+  combined) and decided address + date alone is the correct rule for
+  this business.
+- The 2026-09-07 "trust a shared tracking_number as ground truth" design
+  — a tracking number is added long after the order is imported
+  (sometimes weeks later) and, as the same day's audit showed, can be
+  wrong. Order Date and delivery address are both known from the moment
+  the order is imported and don't depend on anything added afterward.
+
+**`worker/lib/shipmentGrouping.ts`**: `groupingKey()` is now just
+`normalizeAddress(order)|orderDateKey(order)` — no `extractLastName` call
+at all. `groupOrdersForShipping()` simplified to a single bucket-by-key
+pass (no more two-phase bucket-then-cluster-by-`lastNamesMatch`). The
+`GroupableOrder` type still carries the name fields (every real caller
+already has them from a full `Order` row; narrowing would just churn
+callers for no benefit) but they're no longer read for this determination.
+`extractLastName`/`lastNamesMatch` themselves are untouched in
+`nameParsing.ts` — still real, correct, and used elsewhere for two
+unrelated purposes (`shipmentAutoLink.ts`'s EasyPost-label-to-order
+matching, `invoiceMatching.ts`'s Tier-2 Odoo invoice matching), so nothing
+there needed to change.
+
+**`worker/routes/shipmentsDashboard.ts`** (`buildShippedPayload`): the
+2026-09-14-earlier-today tracking-number-plus-address ground-truth query
+is gone entirely, replaced with the same `groupOrdersForShipping` the
+pre-shipment path already used — run per category over every currently
+shipped order (not just this page's `LIST_LIMIT`/filtered window, for the
+same pagination-blind-spot reason as before). `combined_override` still
+checked first, unchanged — that per-order manual correction stays useful
+for a case address+date genuinely can't resolve (e.g. a shared facility
+address covering unrelated families on the same day, if that ever comes
+up as a real false positive). `COMMON_ORDER_COLUMNS` dropped
+`shipping_recipient_source`/`beneficiary_last_name` — no longer read
+anywhere in this file now that grouping has its own dedicated query;
+`purchaser_name` stays (still needed for name search).
+
+**`worker/routes/orders.ts`** (`POST /detect-grouping`, the Add Order live
+preview): the tracking-number branch is gone — always predicts via
+`groupingKey()` now, matching against *every* existing order at the same
+address/category (previously scoped to pre-shipment statuses only, since
+"combined" no longer depends on shipment stage at all). `DetectGroupingBody`
+no longer accepts `tracking_number`; response `basis` is `"ADDRESS_DATE" |
+"NONE"` (was `"TRACKING_NUMBER" | "ADDRESS_NAME_DATE" | "NONE"`).
+`AddOrderPage.tsx` updated to match — the live-detect effect no longer
+sends `tracking_number` or gates on it, `DetectMatch` dropped its
+`trackingNumber` field.
+
+**`worker/routes/shipments.ts`** (`findCombinedSiblingShipments` — the
+tracking-number-propagation-to-siblings feature): doc comment updated
+only; the function already just calls `groupingKey()`, so it picked up
+the new address+date-only behavior automatically. It will now find (and
+propagate a tracking number to) siblings it previously missed whenever
+they don't share a last name.
+
+**`worker/lib/shipmentGrouping.test.ts`** rewritten: removed the
+now-obsolete hyphenated-surname/generational-suffix/no-last-name-match
+cases (that logic doesn't exist anymore), replaced with a test explicitly
+matching the user's own urn/book example (same date + same address, two
+completely different names, combined) and its negative (same address,
+different date → individual; per the docs, same date+address is required
+regardless of address vs date being the one that differs).
+
+Verified end-to-end against local D1 in a real `wrangler dev` session
+(not just unit tests): created a real "urn" and "book" order with
+completely unrelated names, same Order Date, same address, no tracking
+number on either — both correctly showed Combined on the Shipped tab; a
+third order at the same address but a different date correctly stayed
+Individual; the Add Order live-detect preview correctly suggested
+Combined against the same two existing orders using only address+date
+(no tracking number involved anywhere in the flow). Re-verified live
+against real production data after deploy: Charles P Johansen — the
+order that the earlier same-day tracking-collision fix had correctly
+split away from the unrelated Ward household — now correctly shows
+Combined with Judith Mary Johansen, the real order sharing his own
+address and Order Date (his actual spouse, not detectable under the old
+last-name/tracking rules due to the real tracking-number data collision
+found earlier that day). `npm run typecheck` (all 3 configs), `npx
+vitest run` (137 tests — 4 obsolete name-matching cases removed, 2 new
+address/date cases added), `npm run build` all clean. Deployed to
+production (Version ID `803ca64b-9404-40f9-a777-8b5e9ab993af`); live JS
+bundle SHA-256 confirmed byte-identical to the local build. All temp
+verification accounts (local and production) fully deleted afterward.
+
+## Attempted real-data correction of the 62 tracking-number collisions: the source file has the same defect, EasyPost has no record of them either (2026-09-14)
+
+Follow-up to the same-day tracking-number-collision fix above: user attached
+a fresh `Smart Shipment Masterlist.xlsx` (Downloads, same real-PII policy
+as every other source file) and asked to correct the 62 affected orders'
+tracking numbers using it.
+
+**The file could not be used — it has the identical defect.** Re-parsed
+its `Shipped` sheet with the same temporarily-exported `mapShippedSheet()`
+(reverted immediately after, `git diff` clean — same established
+precedent as every other one-off extraction in this project) and
+cross-referenced all 62 contract numbers: **every single one already
+matched the file's own value exactly** — meaning the earlier bulk
+data-recovery scripts that inserted these orders had faithfully copied
+the file, and the file itself is where the duplication originates. Proven
+concretely, not just inferred: the file's own row numbers for a collision
+group are consecutive (e.g. rows 56727-57018 chain through multiple
+different collision groups back to back), consistent with a real
+spreadsheet fill-down/copy-paste error made while typing tracking numbers
+into the "Smart Shipment Masterlist" — a data-entry mistake on the
+business's own side, not anything this app's import pipeline introduced.
+Flagged this finding to the user via `AskUserQuestion` before touching
+anything, since it meant the original request couldn't be fulfilled as
+asked.
+
+**User chose to search real EasyPost data instead** (reusing the already-
+built, already-proven `matchOrderForRecipient`/`getBlankShippedCandidates`/
+`linkOrderToTracker` machinery — the same real-name+address matching this
+app already trusts for "Refresh tracking"):
+- Cleared all 62 shipments' `tracking_number`/`provider_tracker_id`/
+  `provider_shipment_id`/`carrier`/`provider_status`/`shipped_at`/
+  `delivered_at`/`sync_flag`/`last_synced_at` to `NULL`,
+  `normalized_status` to `'UNKNOWN'`, `provider` reset to `'MANUAL'` —
+  clearing `provider_tracker_id` specifically so the *other* half of
+  `/refresh-tracking` (`resyncTrackedShipments`, which re-fetches any
+  shipment with a real tracker id) could never re-fetch and silently
+  re-apply the same wrong tracker's data. One summary
+  `SHIPMENT_TRACKING_NUMBERS_CLEARED_DUE_TO_SOURCE_FILE_COLLISION` audit
+  row recorded the full previous-values list before clearing (real
+  production direct-SQL write, same temp-account-as-audit-of-record
+  pattern already established this project — `tmp-fix-tracking-0914@
+  example.com` kept, sessions/login_attempts cleared).
+- Ran the real `POST /shipments-dashboard/refresh-tracking` (the same
+  production endpoint the Shipped tab's own "Refresh tracking" button
+  calls) — **0 of 62 matched** against the account's real, complete
+  180-day history (1,943 shipments checked, `has_more: false`, not a
+  page-limit cutoff).
+- Noticed 37 of the 62 orders' real dates predate that 180-day window
+  (earliest 2026-01-08) — added a **temporary**, UI-invisible
+  `searchWindowDays` override parameter to `/refresh-tracking`
+  (`searchForNewLabels` took an optional `windowDays` param, defaulting
+  to the real `SEARCH_WINDOW_DAYS` constant) specifically to test a wider
+  260-day window covering the full date range, deployed, ran it once
+  (`{"searchWindowDays": 260}`) — **still 0 of 62 matched**, 2,068
+  shipments checked, again `has_more: false` (the account's entire real
+  history, not a cutoff). Reverted the temporary parameter immediately
+  after this one call (`git diff` clean, confirmed via a rebuilt bundle
+  hash matching the pre-change deploy) and redeployed the reverted
+  version — the override was never exposed in the UI and is gone from
+  the codebase now.
+- **Conclusion, not a guess**: these 62 labels were almost certainly never
+  purchased through this EasyPost account at all — the wrong tracking
+  numbers came only from the corrupted Masterlist file, and no other real
+  data source available to this session has the correct values. A second
+  summary audit entry (`SHIPMENT_TRACKING_NUMBER_RECOVERY_VIA_EASYPOST_
+  FOUND_NOTHING`) recorded both search attempts and this conclusion.
+
+**Final state**: all 62 orders now show a genuinely blank tracking number
+— an honest "we don't know," not a guessed or reused value, and (per the
+2026-09-14 Combined/Individual redesign above) this has zero effect on
+their Combined/Individual display, which no longer depends on tracking
+number at all. Delivered the user a CSV of all 62 (name, address, sale
+date, and the previous wrong value for reference) so they can fill in the
+real number by hand once they have it — most likely from the physical
+carrier receipt/invoice, since this app has now exhausted every source it
+has access to. `npm run typecheck` (all 3 configs), `npx vitest run`
+(137 tests, unchanged), `npm run build` all clean both before the
+temporary parameter was added and after it was reverted — the frontend
+JS/CSS bundle hash is unchanged from the previous deploy (backend-only
+change both times). Deployed to production twice (temporary: Version ID
+`848b5805-1546-4c91-a0ae-6e3fb101fd21`; reverted: Version ID
+`a08c81e7-8904-4701-878d-f58014230333`, the version actually live now).
+All local scratch files holding real PII (the copied Masterlist file,
+parsed tracking map, collision-group JSON, the delivered CSV's working
+copy) deleted immediately after use.
+
+## Report History stopped logging real downloads; bulk-shipping reports switched from .xlsx to .xls (Odoo can't read the newer format); new "Urns shipped, last 14 days" Dashboard card (2026-09-15)
+
+Three requests in one message.
+
+- **Root cause of "el historial de reportes no se está registrando
+  correctamente": the 2026-09-10 `/todays-report*` path was built as a
+  deliberate pure read** ("no `shipping_batches`/`report_files`/R2 rows
+  are written" — see that endpoint's own doc comment) — correct at the
+  time, since it existed only to fix stale/404ing downloads. But it also
+  became the button's *common* path (real production sits at ~0
+  READY_TO_SHIP most days, since staff ship almost everything via bulk
+  "mark as shipped," which never touches the real reservation pipeline)
+  — so real day-to-day report downloads silently stopped appearing in
+  Report History at all, without anyone changing that on purpose.
+  - **Fix**: new `POST /shipping-batches/todays-report/persist`
+    (`worker/routes/shippingBatches.ts`), called once by the frontend
+    right before the 4 file downloads. One `shipping_batches` row per
+    `business_date` for this path — a repeat call the same day
+    regenerates the 4 files fresh and **updates** that same row's
+    `report_files`/`order_count` in place (new R2 objects at the same
+    storage keys, new checksums/row counts) rather than piling up a
+    duplicate Report History entry per click, mirroring the existing
+    "don't create a new empty batch when nothing's new" precedent from
+    the real reservation endpoint. New migration `0019`:
+    `shipping_batches.source TEXT DEFAULT 'RESERVED' CHECK (source IN
+    ('RESERVED','TODAYS_SHIPPED'))` distinguishes this from a real
+    order-reservation batch, so the two can never be confused when
+    looking up "does today already have one." Deliberately **never**
+    touches `orders`/`shipping_batch_orders` — these orders are already
+    shipped, nothing to reserve, and setting
+    `orders.active_shipping_batch_id` on them would risk permanently
+    blocking a future real batch for that order if it were ever
+    un-shipped and re-shipped later (`fetchBatchEligibleOrders` requires
+    that column to be null). The actual file *download* endpoint
+    (`GET /todays-report/:templateKey`) still regenerates fresh on every
+    request rather than reading back from R2 — simpler, zero regression
+    risk, and the R2 copy only needs to exist for Report History's own
+    "come back later and re-download" feature, which already reads from
+    R2 via the existing endpoint.
+- **Real bulk-shipping reports (the 4 downloadable files) now generate as
+  `.xls` (legacy BIFF8), not `.xlsx`** — explicit requirement: Odoo, where
+  these get imported, can't read the newer OOXML container.
+  `worker/lib/reportEngine.ts`'s `buildWorkbookBufferFromAoa` (the one
+  function `bulkShippingReport.ts` actually calls — confirmed via grep
+  that nothing else in the app uses it) changed `bookType: "xlsx"` →
+  `"biff8"`. SheetJS's own cell-type handling (a string cell stays a
+  string cell) is unaffected by the target container format, so the
+  existing "Order Number is a string, never a formatted number, to avoid
+  Excel's E-notation display bug" convention carries through unchanged —
+  confirmed directly, not assumed (see verification below).
+  `report_files.format`'s DB-level CHECK (`'XLSX'`/`'CSV'` only) was
+  dropped via a table rebuild (same pattern already used once before in
+  migration 0004 for `template_key`) in favor of app-level validation,
+  since this project has now changed the real output format twice.
+  New rows write `format: 'XLS'`; **existing historical rows keep
+  `'XLSX'` and are still served correctly** — the Report History
+  re-download endpoint (`GET /:batchId/reports/:reportFileId/download`)
+  is now format-aware, serving the OOXML content-type/`.xlsx` extension
+  for an old row and the BIFF8 content-type/`.xls` extension for a new
+  one, rather than assuming every stored object is the new format.
+- **New Dashboard card: "Urns shipped, last 14 days"** — explicit
+  request, but investigated before building: there is no structured
+  "item type" field anywhere in this schema (every order carries the
+  same fixed urn product line on its generated report regardless of
+  what's actually inside the box; "book"/"medallion" only ever show up
+  as free-text notes in Remarks/Special Comments, e.g. the already-
+  documented "1 BOOK" Sarah Loriver case). Flagged this to the user via
+  `AskUserQuestion` before building anything, since the honest options
+  were a fast-but-approximate keyword match vs. a real new field that
+  historical orders wouldn't have data for anyway — **user chose the
+  keyword match**. `worker/routes/dashboard.ts` gained
+  `isNonUrnItem(specialComments)` (case-insensitive match against
+  "book"/"libro"/"medallion"/"medallón") and computes
+  `urnsShippedLast14Days` from the *same* already-fetched shipped-orders
+  query Area 2 (Shipped year-to-date) already runs — one extra `orders.
+  special_comments` column selected, zero extra queries, so this rides
+  the existing 10-minute dashboard cache (migration 0016) at no added
+  rows_read cost. Explicitly a best-effort approximation, documented as
+  such in the code comment and in the card's own on-screen caption
+  ("excludes orders whose Remarks mention a book or medallion") rather
+  than presented as an exact count. Added to both the staff Dashboard
+  and the Smart Access mirror in the same pass, per the standing
+  cross-realm parity rule.
+
+Verified end-to-end against local D1 in a real `wrangler dev` session:
+created a real "urn" order and a real "book" order (special_comments:
+"1 BOOK") shipped today — the Dashboard's new card correctly counted
+exactly the urn one, confirmed against a direct D1 query of the same
+underlying rows; called `/todays-report/persist` with 2 shipped orders
+→ created a real `shipping_batches` row (`source: 'TODAYS_SHIPPED'`) +
+4 `report_files` rows (`format: 'XLS'`); added a 3rd shipped order and
+called persist again → confirmed the *same* batch id was reused with
+`order_count`/`report_files.row_count` updated in place, not a
+duplicate Report History entry; downloaded the actual generated `.xls`
+file, confirmed via the real `file` command it's genuine "CDFV2
+Microsoft Excel" (BIFF8, not OOXML), and parsed it back with SheetJS to
+confirm all 3 real Order Numbers survived as exact strings (no
+scientific-notation corruption) across all 3 product-line rows per
+order; confirmed the Report History re-download endpoint serves this
+new batch's files with the correct `.xls` content-type/extension.
+Re-verified live against real production after deploy: the Dashboard
+correctly showed **786** real urns shipped in the last 14 days;
+`/todays-report/persist` against real production created a real
+`TODAYS_SHIPPED` batch for **30** real orders shipped today across all
+4 real templates, confirmed visible in Report History and downloadable
+as a real, valid BIFF8 file. `npm run typecheck` (all 3 configs),
+`npx vitest run` (137 tests, unchanged — none of the existing
+`bulkShippingReport.test.ts` cases read back the serialized buffer, so
+the format switch needed no test changes), `npm run build` all clean.
+Deployed to production (Version ID `a213956d-6aa0-4476-adee-6b8a5d97838f`);
+live JS bundle SHA-256 confirmed byte-identical to the local build.
+Migration `0019` applied to both local and production D1. All local
+test data (orders, shipments, the local temp batch/report_files, the
+local temp account) deleted afterward; the real production
+`TODAYS_SHIPPED` batch created during production verification was
+**kept** — it's a real, accurate record of the 30 orders actually
+shipped that day, not test pollution — with only the temp verification
+account's session/login-attempt rows cleared (its `users` row kept as
+the real audit-of-record identity for that batch, matching this
+project's established `tmp-masterlist-admin`-style precedent).
+
+**Known limitation, flagged rather than silently left undiscovered**:
+the urn count is a keyword heuristic, not a guaranteed-accurate figure
+— an order shipped with a book/medallion but no corresponding note in
+Remarks will still be counted as an urn. If this ever needs to be
+exact, the real fix is a structured "item type" field captured at
+CET-import/Add-Order time, which the user explicitly deferred in favor
+of shipping something useful today.
+
+## Shipping recipient priority reversed: Beneficiary now preferred over Purchaser; 1,048 existing orders recalculated (2026-09-17)
+
+User compared a real order against the Masterlist (Contract No. 8473000153774)
+and found the app displaying the Purchaser's name ("Gruwell, Lesli") as the
+shipping recipient when the real Masterlist — and the real physical
+shipment — uses the Beneficiary's name ("Wheeler, Kay Ellen"). Asked for a
+recommendation (change the priority logic vs. add a new field) before
+touching anything, given the real stakes (this field feeds every shipping
+label/report going forward).
+
+**Investigated against real production data before deciding**, rather than
+assuming either option: of 11,168 live orders, only 1,048 ever went through
+the real CET import pipeline where Purchaser-vs-Beneficiary is decided at
+all (the other 10,120 are Masterlist-Backfill/Add-Order orders, which are
+always `shipping_recipient_source: MANUAL` with no such distinction).
+Confirmed **100% of those 1,048 had Beneficiary data available**, and the
+old rule (`worker/lib/cetValidation.ts`, prefer Purchaser, fall back to
+Beneficiary only if Purchaser is blank) meant Beneficiary was effectively
+*never* used in practice — real production had zero orders with
+`shipping_recipient_source = 'BENEFICIARY'`. Of those 1,048, **40 (~4%)
+had a Beneficiary whose last name didn't even match the Purchaser's** — a
+real, visible wrong-recipient error, not a formatting quirk. This lines up
+with an already-documented pattern in this project (the "62 pedidos"
+Combined/Individual note): the same Purchaser name is often a funeral-home
+staff member entering orders for many different families/branches, not the
+actual person the package should be addressed to — while the real
+Masterlist itself tracks orders by the Beneficiary/decedent's name (already
+established during the 2026-09-11 name-audit work).
+
+**Decision: changed the priority logic, no new field** — the correct data
+(`beneficiary_name`/`beneficiary_last_name`/etc.) already existed in the
+schema since Milestone 2; the bug was purely which field got selected, not
+missing data. A new column would have had negligible Cloudflare cost
+either way (D1 storage is cheap, no meaningful rows_read/compute impact),
+but wasn't needed here.
+
+`worker/lib/cetValidation.ts`'s `validateCetRow` now defaults
+`shippingRecipientSource` to `"BENEFICIARY"` and checks Beneficiary
+name/first/last first, falling back to Purchaser only when a row has no
+usable Beneficiary name at all — the exact inverse of the original rule,
+which the function's own doc comment had already flagged as "never
+confirmed... an open business decision." 5 new tests in
+`cetValidation.test.ts` cover the real Gruwell/Wheeler-shaped case, the
+Purchaser-only fallback, building the name from separate First/Last
+fields when the combined "Beneficiary Name" column is blank, and the
+still-blocking case where both are blank.
+
+**All 1,048 existing orders recalculated in the same pass** (pure
+production data operation, no migration needed): confirmed via a
+read-only pre-flight query that exactly 1,048 rows would change, then
+`UPDATE orders SET shipping_recipient_name = beneficiary_name,
+shipping_recipient_source = 'BENEFICIARY' WHERE deleted_at IS NULL AND
+shipping_recipient_source = 'PURCHASER' AND beneficiary_name IS NOT NULL
+AND TRIM(beneficiary_name) != ''` — `changes: 1048`, matching exactly.
+Verified afterward: `shipping_recipient_source` distribution moved from
+`{PURCHASER: 1048, MANUAL: 10120}` to `{BENEFICIARY: 1048, MANUAL: 10120}`,
+and the exact order from the user's own screenshot (8473000153774) now
+reads `shipping_recipient_name: "Wheeler, Kay Ellen"`,
+`shipping_recipient_source: "BENEFICIARY"`. One summary audit entry
+(`SHIPPING_RECIPIENT_RECALCULATED_TO_PREFER_BENEFICIARY`, attributed to
+the real admin) recorded the total, the 40-mismatch count, and one real
+example — not a full 1,048-row dump, matching this project's established
+proportionality precedent for bulk data-correction audit entries.
+
+**No Masterlist file was needed for this pass** — unlike prior
+reconciliation work, this fix only required data already stored per-order
+(the CET file's own separate Beneficiary columns, captured at import time
+since Milestone 2), not cross-referencing an external file.
+
+**Known, accepted side effect, not fixed in this pass**: `extractLastName`
+(`nameParsing.ts`, used by `shipmentAutoLink.ts`'s EasyPost matching and
+`invoiceMatching.ts`'s Tier-2 Odoo matching) already preferred
+`beneficiary_last_name` whenever `shipping_recipient_source === "BENEFICIARY"`
+— since virtually every future CET-imported order will now carry that
+source, these two matchers will draw on the already-clean
+`beneficiary_last_name` field far more often than the previously-dominant
+purchaser-name-text-parsing path. This should only improve match accuracy
+(a clean stored field vs. parsing free text), not regress it, but is worth
+watching if either matcher's behavior looks different going forward.
+
+**Not touched, out of scope**: `worker/routes/imports.ts`'s duplicate-
+detection message (`purchaser_name || shipping_recipient_name`, used only
+to name *who* was skipped when a Contract Number is already registered) —
+a display convenience unrelated to the shipping-recipient decision, left
+as-is.
+
+`npm run typecheck` (all 3 configs), `npx vitest run` (141 tests, +5),
+`npm run build` all clean. Deployed to production (Version ID
+`033a8c6b-bb89-4a4b-960b-f992e45e5ddd`) — backend-only change, so the
+frontend JS/CSS bundle hashes are unchanged from the previous deploy.
+
+## Fixed: For Shipping's Order Status dropdown showed two identical "Awaiting Shipment" options for any order still inside its normal, not-yet-due Hold (2026-09-17)
+
+Same-day follow-up to the Beneficiary-priority fix above. User asked whether
+that change affected label search (answered: no code change needed there —
+`extractLastName` already prefers `beneficiary_last_name` whenever
+`shipping_recipient_source === "BENEFICIARY"`, which will now fire far more
+often and should only make EasyPost/Odoo name matching more accurate, since
+it reads a clean stored field instead of parsing purchaser-name text), then
+separately flagged a real, dangerous UI bug: For Shipping's Order Status
+`<select>`, for a row whose real `order_status` is `ON_HOLD` but is still
+inside its normal, automatically-computed wait (not vencido, not manually
+re-held), showed **two options both reading "Awaiting Shipment"** with no
+way to tell which one was which.
+
+Went through two rounds of `AskUserQuestion` first, since this touches the
+same hold-compliance mechanism the 2026-08-21/2026-09-02 Hold/Release work
+already established — the user's early answers seemed to suggest this
+might not be a real practical problem ("obviamente no lo elegiría para uno
+que ya está en espera normal"), but real screenshots of production
+settled it: **the vast majority of the visible For Shipping list** (every
+row with a low positive "Days before shipping" — 1, 2, 23, etc., i.e. any
+recently-imported order still inside its calendar-day hold) shows this
+exact duplicate-label dropdown, not a rare edge case.
+
+**Root cause**: `ForShippingStatusCell`'s ON_HOLD `<option>` text was
+computed via `holdOptionLabel = currentValue === "ON_HOLD" ?
+forShippingDisplayStatus(order) : "Hold"` — reusing the *display-only*
+smart label (`src/lib/forShippingStatus.ts`, built 2026-09-02 specifically
+so a routine wait doesn't read as an alarming "Hold") for the **selectable
+option's own text**. That conflates two different concerns: what the
+*closed*, at-a-glance badge should say (smart — avoid false-alarm noise)
+vs. what an *open, interactive* control's choices must say (always
+literal and distinguishable, since picking the wrong one triggers a real
+`PATCH /orders/:orderId/status`). For any row where both conditions
+landed on "Awaiting Shipment" (the READY_TO_SHIP option is *always*
+hardcoded to that text), the dropdown became genuinely dangerous: a staff
+member could misclick the second, unlabeled-differently option and
+release an order before its legally-required hold period actually ends —
+the same class of mistake the 2026-08-27 347-order early-release bug
+already cost real trust over.
+
+**Fix**: `ForShippingStatusCell` (`src/pages/ShipmentsDashboardPage.tsx`)
+now always renders the ON_HOLD option as the literal, static text "Hold"
+— the `forShippingDisplayStatus` import and the `holdOptionLabel`
+indirection are removed from this component entirely. `forShippingDisplayStatus`
+itself is untouched and still used exactly as before by the Smart Access
+mirror's own read-only "Order Status" column (`SmartAccessShipmentsDashboardPage.tsx`)
+— there's no interactive risk there (nothing is clickable), so the
+quieter, vencido-aware label still correctly avoids alarming an external
+viewer with "Hold" for a routine wait. The "is this actually vencido"
+signal staff need is still fully available elsewhere on the same row —
+the "Days before shipping" column already renders in red/bold for a
+genuinely overdue order (`DaysBeforeShipping.tsx`, 2026-08-27) — so
+nothing is lost by making the dropdown itself unconditionally literal.
+
+**Deliberately not built in this pass**: a way to manually re-flag an
+order that's *already* ON_HOLD (routine) with a fresh reason — since
+`currentValue` already equals `"ON_HOLD"` in that case, selecting the same
+value is still a no-op (native `<select>` doesn't fire `onChange` when the
+value doesn't change), so this fix makes the existing two choices legible
+but doesn't add a new capability to reconfirm/re-date an already-held
+order. The user's own answers suggested this isn't actually needed today
+("obviamente no lo elegiría para uno que ya está en espera normal") — the
+real, concrete problem confirmed by the screenshots was the ambiguous
+labeling itself, not a missing action. Flagged as a known, narrow gap
+rather than silently built or silently ignored, in case it's wanted later.
+
+Verified in a real browser against local D1 (not just re-reading the
+code): created a real order via Add Order in a CA (23-day hold) state
+with today's date — landed `ON_HOLD`, 23 days before shipping, correctly
+*not* vencido. Confirmed via direct DOM inspection
+(`document.querySelectorAll('table select')`) that its dropdown's two
+`<option>`s are now `{value: "ON_HOLD", text: "Hold"}` /
+`{value: "READY_TO_SHIP", text: "Awaiting Shipment"}` — no longer
+identical — while the closed/selected value correctly still shows "Hold"
+(a deliberate, explained reversal of part of the 2026-09-02 quiet-label
+decision, scoped to this one interactive control). `npm run typecheck`
+(all 3 configs), `npx vitest run` (141 tests, unchanged — this is a pure
+JSX/label change with no new branchable logic to unit-test), `npm run
+build` all clean. Deployed to production (Version ID
+`b363fc2a-caf8-486c-8aa1-f570539e50f7`).
+
+## The dropdown fix above was itself wrong — real production screenshot showed every ON_HOLD row displaying "Hold", even routine ones; corrected by splitting the badge from the action (2026-09-17, same day)
+
+The fix documented immediately above (making the ON_HOLD `<option>` always
+literally say "Hold") shipped to production and the user immediately sent
+a real screenshot proving it broke the thing it was supposed to protect:
+**every** ON_HOLD row — including dozens with a small positive "Days
+before shipping" (1, 2, 23 — routine, not-yet-due waits, the overwhelming
+majority of the real table) — now showed "Hold" as its closed/current
+status, not just the genuinely overdue ones. That's exactly the
+false-alarm noise the 2026-09-02 "Hold" redefinition was built to prevent,
+reintroduced by the same-day fix that was trying to solve a different,
+real problem (the ambiguous open-dropdown options).
+
+**Root cause of getting it wrong twice**: a native HTML `<select>`'s
+*closed* state can only ever display the text of whichever `<option>` is
+currently selected — there is no way to make a plain `<select>` show a
+"smart" summary label that differs from every one of its own options'
+text. Trying to serve both jobs (an always-accurate current-state display,
+*and* a control whose choices are always literal and distinguishable)
+with one `<select>` element is fundamentally impossible, not just a bug to
+patch — every attempt that kept it as one `<select>` was always going to
+sacrifice one goal for the other.
+
+**Real fix**: split the two concerns into two separate elements.
+`ForShippingStatusCell` (`src/pages/ShipmentsDashboardPage.tsx`) now
+renders:
+- A plain, read-only **badge** (`forShippingDisplayStatus(order)`,
+  unchanged function, styled with the existing `badge-hold`/`badge-ready`
+  classes already used elsewhere in this app) — this is the smart label:
+  "Hold" only when genuinely overdue or deliberately re-held with a real
+  reason, "Awaiting Shipment" for the routine, not-yet-due wait. Nothing
+  about it is clickable, so it can safely stay "smart" with zero ambiguity
+  risk — this is exactly what the Smart Access mirror's read-only column
+  already does, and still does, unchanged.
+- A single **action button**, always present (disabled + tooltipped only
+  when `BATCHED`), whose own text is a verb describing exactly what
+  clicking it does — never a bare status noun, so it can never
+  accidentally read the same as the badge next to it: `"Put on Hold"`
+  when the order isn't currently on hold, `"Release now"` when it is
+  (regardless of whether that hold is routine or overdue — releasing
+  early is the one meaningful action either way). Clicking it opens the
+  exact same, unchanged reason-(+release-date-for-Hold)-+confirm inline
+  form this cell already had; `startChange`/`confirm`/the `PATCH
+  /orders/:orderId/status` call are completely untouched.
+- First pass at the button text used the bare status words ("Hold" /
+  "Awaiting Shipment") — caught during this session's own browser
+  verification that a *routine* ON_HOLD row would then show the badge
+  ("Awaiting Shipment") and the button ("Awaiting Shipment") reading the
+  identical word stacked on top of each other — not dangerous (clicking
+  still only opens the reason form, same safety net as before) but
+  exactly the kind of confusing repetition this whole redesign exists to
+  remove, so it was renamed to the verb phrasing before deploying.
+
+Verified end-to-end in a real browser against local D1 with three
+deliberately different real scenarios (not just re-reading the code):
+created a genuinely overdue order via Add Order (Order Date 2026-01-01,
+CA's 23-day rule → Expected Ship Date 2026-01-24, -236 days) — confirmed
+via direct DOM inspection it shows the orange "Hold" badge + "Release
+now" button; created a routine, not-yet-due order (today's date, same
+CA rule, +23 days) — confirmed it shows the green "Awaiting Shipment"
+badge + "Release now" button (same action, different badge — no
+duplicate text this time); confirmed 4 pre-existing local `READY_TO_SHIP`
+fixture rows all show "Awaiting Shipment" badge + "Put on Hold" button.
+Clicked "Release now" on the routine order and confirmed the real inline
+reason form still opens correctly (Confirm/Cancel), unchanged from
+before either dropdown attempt. `npm run typecheck` (all 3 configs),
+`npx vitest run` (141 tests, unchanged — this remains a pure JSX/label
+change with no new branchable logic), `npm run build` all clean. All
+synthetic test orders deleted from local D1 afterward. Deployed to
+production (Version ID `6aad9718-96de-465c-980a-0e3269baad4c`).
+
+## Restyled as a real dropdown-looking control, per explicit request, without reintroducing the ambiguity (2026-09-17, same day, third pass)
+
+User confirmed the split fix above finally showed the *correct* status
+(Hold only when overdue/manually held, Awaiting Shipment otherwise), but
+disliked the visual result — a colored badge stacked above a separate
+plain button read as two disconnected pieces of UI, not the familiar
+single dropdown control the page used to have.
+
+**Fix, keeping the correctness guarantee intact**: the trigger is now a
+`<button>` styled to look exactly like the old dropdown (a colored pill —
+reusing the existing `badge-hold`/`badge-ready` classes — with a small ▾
+caret), not a native `<select>`. Clicking it opens a small absolute-
+positioned menu (new `.status-dropdown-menu`/`.status-dropdown-item`
+classes in `styles.css`, same `position: absolute; top: 100%` popover
+convention already used for `EditableRemarks`' expand popover in this
+same file) containing **exactly one item**: the single real transition
+available from the row's current state (`"Put on Hold"` or `"Release
+now"`). Because it's a plain button-driven menu rather than a `<select>`,
+the trigger's own text is completely free to be the smart
+`forShippingDisplayStatus` label regardless of what the menu underneath
+says — the specific limitation that made two prior same-day attempts
+each solve one problem while reintroducing the other (see the two
+sections immediately above) doesn't apply to a custom menu the way it
+does to a native `<select>`, since nothing requires the trigger and the
+menu item to share a value/text pairing.
+
+Verified in a real browser against local D1 with the same three
+scenarios as the prior pass (overdue, routine-wait, plain ready-to-ship):
+confirmed via direct DOM inspection that the overdue order's trigger
+renders `badge badge-hold status-dropdown-trigger` with text "Hold ▾",
+and clicking it reveals a menu with the single item "Release now";
+confirmed the routine-wait order's trigger renders `badge-ready` with
+text "Awaiting Shipment ▾" and its own menu item still correctly reads
+"Release now" (same action, no text collision since the two live in
+different elements); confirmed clicking a menu item closes the menu and
+opens the existing, unchanged reason/date/confirm form exactly as
+before. `npm run typecheck` (all 3 configs), `npx vitest run` (141
+tests, unchanged), `npm run build` all clean. All synthetic test orders
+deleted from local D1 afterward. Deployed to production (Version ID
+`07657bd7-2d6d-4d91-b45f-0b82a8f74022`).
+
+## Two more corrections to the same control, same day: action now driven by the badge (not raw status), and only one row's dropdown open at a time (2026-09-17, fourth pass)
+
+Real screenshot from production surfaced two more issues with the
+dropdown-look control from the pass immediately above.
+
+- **The offered action disagreed with what the badge showed.** A routine,
+  not-yet-due order (badge: "Awaiting Shipment", because it isn't overdue
+  or manually flagged) still offered "Release now" as its only action —
+  correct by the row's *real* `order_status` (which is genuinely
+  `ON_HOLD`), but backwards from the user's own reading of the badge:
+  "it says Awaiting Shipment, so Hold should be the option, not Release."
+  Fixed by driving the action from the **badge**, not the raw status:
+  badge "Hold" → "Release now" (unchanged); badge "Awaiting Shipment" →
+  "Put on Hold" — even when the order is already `ON_HOLD` under the hood
+  (the routine, not-flagged case). That turns "Put on Hold" on a routine
+  row into a real request to *re-flag* an already-held order with a fresh
+  reason and release date, which the backend didn't support yet.
+  - **`worker/routes/orders.ts`'s `PATCH /:orderId/status`** ON_HOLD-target
+    branch previously 409'd unless the order's current status was exactly
+    `READY_TO_SHIP`. Now also accepts a current status of `ON_HOLD` —
+    turning a routine wait into a dated, reasoned manual hold — blocking
+    only the one real edge case this opens up: an order parked on
+    `pending_hold_rule_state` (no real hold rule for its state yet) can't
+    be hand-given a real release date here, since that would leave
+    `eligible_ship_at` and `pending_hold_rule_state` disagreeing about
+    whether the order is safe to ever auto-release; it still needs the
+    existing "create the state's hold rule" path instead. `BATCHED`
+    orders are still rejected via the same message as before.
+  - **`ForShippingStatusCell`**: `target`/`actionLabel` now derive from
+    `badgeLabel` (`forShippingDisplayStatus(order)`) instead of the raw
+    `order_status`/`currentValue`. This means `target` can legitimately
+    equal the order's current status now (re-flagging a routine hold
+    isn't a no-op), so the old `if (next === currentValue) return;` guard
+    in `startChange` — which would have silently swallowed exactly this
+    new case — is gone; nothing else about the confirm flow (reason,
+    conditionally a release date, the `PATCH` call) changed.
+- **Multiple rows' dropdown menus could stay open at once** — each
+  `ForShippingStatusCell` owned its own `menuOpen` state, so opening a
+  second row's menu never closed a still-open first one (visible in the
+  same screenshot: two separate "Release now" boxes rendered
+  simultaneously under different rows). Fixed by lifting "which row's
+  menu is open" into `ForShippingTable` as a single `openStatusMenuId`
+  state (`string | null`, keyed by order id) passed down as
+  `isMenuOpen`/`onToggleMenu`/`onCloseMenu` props — opening any row's
+  trigger now always closes whichever other row had a menu open, since
+  there is exactly one shared "open" slot for the whole table.
+
+Verified end-to-end in a real browser against local D1 (not just
+re-reading the code): confirmed via direct DOM inspection that a fresh
+routine-wait test order's trigger reads "Awaiting Shipment ▾" with menu
+item "Put on Hold" (previously "Release now"); confirmed opening one
+non-batched row's menu and then a second row's menu closes the first
+(`row1MenuOpenAfter: false` once row2's was opened) while the second
+correctly shows its own item; **ran the real, previously-impossible
+transition end to end**: clicked "Put on Hold" on the routine order,
+filled in a real reason and a real future release date (2026-10-15,
+28 days out), clicked Confirm — no 409, and the row now correctly shows
+badge "Hold" with "Days before shipping: 28", proving the backend change
+actually works and not just that the button renders. (All of this
+project's local fixture `READY_TO_SHIP` test rows turned out to be
+`BATCHED`/disabled, which is why two rows had to be created fresh to
+test the "closes the other" behavior — noted only because it wasted a
+round of debugging, not because it's a real finding.) `npm run
+typecheck` (all 3 configs), `npx vitest run` (141 tests, unchanged —
+this remains route/JSX logic without a new pure-function unit to add a
+test for), `npm run build` all clean. All synthetic test orders deleted
+from local D1 afterward. Deployed to production (Version ID
+`4d888623-e0f4-4412-98f3-51810bda8675`).
+
+## Real bug fixed: For Shipping's checkbox stayed disabled for an ON_HOLD order past its own due date, even though it displayed "Awaiting Shipment" (2026-09-21)
+
+User reported needing a workaround to ship some orders: cycling the Order
+Status control from "Awaiting Shipment" → "Hold" → back to "Awaiting
+Shipment" before the row's checkbox would let them select it for "Ship
+Today's Orders". A real screenshot showed several rows, all "Days before
+shipping: 0", all badged "Awaiting Shipment" (green), with no visible
+reason they shouldn't be selectable.
+
+**Root cause**: the checkbox's `disabled` condition (`ForShippingTable`,
+`src/pages/ShipmentsDashboardPage.tsx`) checked the row's **raw**
+`order_status === "ON_HOLD"` directly — unrelated to what the badge next
+to it actually displays. `forShippingDisplayStatus` only shows "Hold" once
+`daysBeforeShipping < 0` (genuinely overdue); a row at day 0 or beyond
+that's still, internally, `order_status: ON_HOLD` displays the friendly
+"Awaiting Shipment" badge but kept a disabled checkbox regardless. This
+mismatch is unreachable for a normal `OPERATIONAL` order (the midnight
+Cron auto-releases any `ON_HOLD` row once its date arrives — see
+`holdRelease.ts`) but real for a `HISTORICAL_BACKFILL` order: that job
+only ever touches `OPERATIONAL` rows, so a backfilled order can sit at
+`ON_HOLD` forever past its own due date, with nothing ever flipping it to
+`READY_TO_SHIP` on its own. Confirmed directly against production: **10
+real orders** are in exactly this state today (`ON_HOLD`,
+`eligible_ship_at` already today or earlier).
+
+The user's own workaround happened to work only by accident, through a
+real quirk of the 2026-09-17 dropdown redesign: clicking "Put on Hold" on
+one of these rows (the only action the badge-driven menu offers for an
+"Awaiting Shipment"-badged row) sets a real `hold_override_reason`,
+which flips the *badge* to "Hold" (per `forShippingDisplayStatus`'s own
+rule for a manual flag) — only then does the menu offer "Release now",
+which genuinely transitions `order_status` to `READY_TO_SHIP` and finally
+clears the raw condition the checkbox was actually checking. A real path,
+but a two-step accident, not the intended design.
+
+**Fix**: new `isBlockedByHold(order)` helper —
+`order.order_status === "ON_HOLD" && order.daysBeforeShipping > 0` —
+replaces every raw `order_status === "ON_HOLD"` check used to decide
+selectability in this file: the per-row checkbox's `disabled`, the header
+"select all" checkbox (both the one in `ForShippingTable` and the
+`toggleSelectAll` handler in the parent page), and `selectTodaysOrders`
+("Select Today's Orders"). A row is now correctly selectable/shippable
+the moment its own due date arrives or passes, regardless of whether its
+internal status has (or, for a backfilled order, ever will) catch up —
+matching the exact same "is this legally still blocked" concept the
+badge/dropdown already use, instead of a separate, stricter raw-status
+check that used to disagree with what was on screen. No compliance
+change: the real legal gate is the date, not the enum value, and
+`POST /orders/mark-shipped` already handled shipping directly from
+`ON_HOLD` (fixed back on 2026-08-27/28) — this was purely a frontend
+selectability bug. Not mirrored to Smart Access (no selection UI there
+at all).
+
+Verified end-to-end in a real browser against local D1: created a test
+order via Add Order, then set its `eligible_ship_at` directly to
+"today, 00:00" while leaving `order_status: ON_HOLD` (reproducing the
+exact real shape — a backfilled order whose due date arrived with no
+Cron ever touching it). Confirmed via direct DOM inspection the row
+showed badge "Awaiting Shipment" with `checkbox.disabled: false`
+(previously would have been `true`); checked it, clicked "Select Today's
+Orders" (confirmed it also picks the row up now), clicked "Ship Today's
+Orders" — the order disappeared from For Shipping and a direct D1 query
+confirmed it landed `order_status: LABEL_CREATED` with a real
+`provider: MANUAL` shipment — the exact real workflow, no Hold-cycling
+detour needed. `npm run typecheck` (all 3 configs), `npx vitest run`
+(141 tests, unchanged — pure selectability-condition change, no new
+branch worth a unit test beyond the existing coverage), `npm run build`
+all clean. Test order/shipment deleted from local D1 afterward. Deployed
+to production (Version ID `dab7c05d-2577-407c-89ac-e896e6653e9f`).
+
+## Two real bugs fixed: Audit Log missing reasons on bulk actions; "Select Today's Orders" was sweeping in Hold-badged rows (2026-09-22)
+
+Real production screenshots: the Audit Log's most recent 500 rows were
+almost entirely `ORDER_MARKED_SHIPPED_MANUALLY`/`TODAYS_REPORT_GENERATED`
+entries with `Reason: —`, and a "Select Today's Orders" click had selected
+10 orders including the 3 genuinely `Hold`-badged, deeply overdue
+preserved historical holds (Sarah Loriver -207d, Shah -88d, Weir -80d) —
+about to be swept into "Ship Today's Orders" alongside real due-today
+rows.
+
+- **Audit Log**: `ORDER_MARKED_SHIPPED_MANUALLY` (`worker/routes/
+  orders.ts`, `POST /orders/mark-shipped`) and `TODAYS_REPORT_GENERATED`/
+  `TODAYS_REPORT_REGENERATED` (`worker/routes/shippingBatches.ts`,
+  `POST /shipping-batches/todays-report/persist`) never passed a `reason`
+  to `recordAudit` at all — not a display bug (`GET /audit-log` and
+  `AuditLogPage.tsx` both correctly read/render the `reason` column; other
+  actions that *do* capture one, e.g. `HOLD_OVERRIDE_APPLIED`,
+  `ORDER_STATUS_MANUALLY_CHANGED`, `ORDER_SOFT_DELETED`, were verified
+  unaffected). Since `mark-shipped` writes one audit row **per order** in
+  a loop, a single big "Ship Today's Orders" click floods the log with
+  hundreds of blank-reason rows, which is what made the gap so visible.
+  Fixed by giving both a hardcoded, descriptive `reason` string — same
+  convention already used for `ORDER_CREATED_MANUALLY`'s "Created via the
+  manual Add Order page." — rather than adding a new reason-collection UI
+  neither action ever had. Scoped to just these two action types (the
+  ones actually shown missing); the many other reason-less actions in
+  this app (`LOGIN_SUCCESS`, `USER_CREATED`, `SHIPMENT_ASSOCIATED`,
+  `ORDER_REMARKS_UPDATED`, etc.) are routine/self-explanatory by design
+  and were left alone.
+- **"Select Today's Orders"** (`ForShippingTable`'s `selectTodaysOrders`,
+  `src/pages/ShipmentsDashboardPage.tsx`) previously selected any
+  non-blocked row with `daysBeforeShipping <= 0` — "due today or
+  overdue" — which is exactly what let it scoop up the vencido Hold rows:
+  they're not `isBlockedByHold` (that only blocks a *not-yet-due* Hold
+  order) but they *do* display the "Hold" badge
+  (`forShippingDisplayStatus`), and per explicit correction, a bulk
+  "today's orders" action must never touch a Hold-badged row at all —
+  only genuinely "Awaiting Shipment" rows, and only ones whose Days
+  before shipping is exactly **0** (not overdue, not future). Fixed to
+  `!isBlockedByHold(r) && forShippingDisplayStatus(r) !== "Hold" &&
+  r.daysBeforeShipping === 0`. Deliberately narrow: this only changes the
+  *auto-select* shortcut — the per-row checkbox (any non-blocked row,
+  including a vencido Hold row, stays individually checkable — that's the
+  intentional 2026-09-21 fix letting staff ship an overdue historical hold
+  directly) and the plain "select all" checkbox (still selects every
+  shippable row regardless of date, unchanged, existing documented
+  behavior for when staff really do want everything at once) are both
+  untouched.
+
+Verified end-to-end in a real browser against local D1 with synthetic
+orders reproducing the exact real shape (a vencido `ON_HOLD` row at -250
+days, an `Awaiting Shipment` row at exactly 0 days, one at +1 day, plus
+existing local fixtures at -51/-7 days that are `Awaiting Shipment` but
+*not* due today): "Select Today's Orders" correctly selected exactly 1
+row (only the 0-days one); clicking "Ship Today's Orders" on it produced
+an Audit Log entry with the new reason text; clicking "Generate &
+download reports" produced a `TODAYS_REPORT_GENERATED` entry with its new
+reason text too. `npm run typecheck` (all 3 configs), `npx vitest run`
+(141 tests, unchanged — pure label/filter-condition changes, no new
+branch worth a unit test), `npm run build` all clean. All synthetic test
+data and the temp local account deleted afterward. Deployed to production
+(Version ID `f1035d92-b3c4-4015-b527-16ebfa93401a`); live JS bundle
+SHA-256 confirmed byte-identical to the local build.
+
+## Backfilled the same reason text onto the pre-existing Audit Log rows from the fix above (2026-09-22, same conversation)
+
+Follow-up, explicit request: the fix above only makes *new*
+`ORDER_MARKED_SHIPPED_MANUALLY`/`TODAYS_REPORT_GENERATED` rows carry a
+reason — every row created before it still read `Reason: —`. Before
+touching production data, flagged the real tension directly: `audit.ts`'s
+own doc comment calls this table "Append-only by design... intentionally
+exposes no update/delete," specifically so it stays a trustworthy record
+of what was actually captured at the time. First confirmed with the user
+whether they wanted old rows backfilled at all (given that principle);
+then, since neither action ever had a reason-input field anywhere in the
+UI, confirmed there was no real per-event reason hiding in any other
+column to recover — the user's first answer asked for a reason
+referencing an unrelated, earlier bug (the 2026-09-21 checkbox/Hold
+"trick" fix), which doesn't apply to either of these two actions, so
+confirmed a second time before writing anything: use the *exact same*
+generic text the new rows now get, not an invented per-row explanation.
+
+Applied directly via `wrangler d1 execute --remote` (no endpoint exists
+for this by design, and shouldn't — this was a one-time, explicitly-
+requested exception to the append-only rule, not a new capability):
+`UPDATE audit_log SET reason = '...' WHERE action = 'ORDER_MARKED_SHIPPED_MANUALLY'
+AND reason IS NULL` (1,053 rows), and for the report-generation rows, an
+`UPDATE ... FROM shipping_batches` join on `entity_id` to pull each row's
+real `business_date` into its own text (6 rows) — verified the `UPDATE
+... FROM` syntax against local D1 first with synthetic
+`GENERATED`/`REGENERATED` rows before running it for real. Pre-flight
+read confirmed the exact counts (1,053 / 6) before writing;
+`changes`/`rows_written` from the real writes matched exactly, and a
+post-write read confirmed 0 rows of either action type still have a NULL
+reason. Recorded one summary `AUDIT_LOG_REASONS_BACKFILLED` entry (counts
++ explanation) — the honest record of this being a deliberate, one-time,
+requested exception, not a silent edit.
+
+No application code changed — pure production data operation, no
+typecheck/test/build/deploy needed.

@@ -1,4 +1,5 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Link } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import { api, ApiError } from "../lib/api";
 import StatusBadge from "../components/StatusBadge";
@@ -32,6 +33,33 @@ interface ColumnPreview {
   missingRequired: { key: string; displayName: string }[];
 }
 
+/** One skipped duplicate, as reported by POST /imports/cet. */
+interface DuplicateDetail {
+  contractNumber: string;
+  name: string | null;
+  reason: "ALREADY_REGISTERED" | "REPEATED_IN_FILE";
+  rowNumber: number;
+}
+
+/**
+ * Real CET files are always named "SMART FILE_..." or
+ * "Legacy Link - SMART FILE_..." (CLAUDE.md's own documented convention) —
+ * note the Legacy name still contains "SMART FILE" as a substring, so
+ * "legacy" must be checked first or every Legacy file would misdetect as
+ * Smart. Returns null for a filename that names neither (nothing to
+ * auto-select or warn about, rather than guessing).
+ *
+ * 2026-09-11: real production orders were found imported as the wrong
+ * category (a Legacy order recorded as Smart) — staff selecting the File
+ * type dropdown by hand occasionally picks the wrong one. This drives both
+ * the auto-select-on-file-choice below and the mismatch warning at submit.
+ */
+function detectCategoryFromFilename(filename: string): "SMART" | "LEGACY" | null {
+  if (/legacy/i.test(filename)) return "LEGACY";
+  if (/smart/i.test(filename)) return "SMART";
+  return null;
+}
+
 export default function ImportsPage() {
   const { user } = useAuth();
   const [batches, setBatches] = useState<ImportBatch[] | null>(null);
@@ -40,6 +68,13 @@ export default function ImportsPage() {
   const [file, setFile] = useState<File | null>(null);
   const [importMode, setImportMode] = useState<"OPERATIONAL" | "HISTORICAL_BACKFILL">("OPERATIONAL");
   const [category, setCategory] = useState<"SMART" | "LEGACY">("SMART");
+  // What the file's own name suggests, computed once per file selection —
+  // compared against `category` (which the user can still change by hand)
+  // to catch exactly the real bug this was built for: someone picks the
+  // wrong File type from the dropdown despite the filename saying otherwise.
+  const [detectedCategory, setDetectedCategory] = useState<"SMART" | "LEGACY" | null>(null);
+  const [categoryMismatchConfirmed, setCategoryMismatchConfirmed] = useState(false);
+  const categoryMismatch = detectedCategory !== null && detectedCategory !== category;
   const [confirmDuplicate, setConfirmDuplicate] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<Record<string, unknown> | null>(null);
@@ -51,6 +86,17 @@ export default function ImportsPage() {
   const [pendingDelete, setPendingDelete] = useState<ImportBatch | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  // The confirm panel renders after the (potentially long) Recent imports
+  // table, so with enough history it opens off-screen with no visible
+  // change at all — from the user's seat, clicking "Delete" looks like it
+  // does nothing (2026-09-01: real report, confirmed the click handler
+  // itself was working fine — this was a pure visibility bug). Scrolled
+  // into view below instead of restructuring the panel's position.
+  const deleteConfirmRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (pendingDelete) deleteConfirmRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [pendingDelete]);
 
   const [checkingColumns, setCheckingColumns] = useState(false);
   const [columnPreview, setColumnPreview] = useState<ColumnPreview | null>(null);
@@ -68,9 +114,23 @@ export default function ImportsPage() {
     loadBatches();
   }, []);
 
-  async function handleUpload(e: FormEvent) {
+  function handleUpload(e: FormEvent) {
     e.preventDefault();
+    void runUpload();
+  }
+
+  // Split from the form's onSubmit (same stale-closure reason the
+  // duplicate-file "Upload anyway" button already documents below):
+  // `bypassCategoryMismatch` lets the mismatch-warning button confirm and
+  // proceed in one click, without waiting a render for
+  // `categoryMismatchConfirmed` to actually update.
+  async function runUpload(bypassCategoryMismatch?: boolean) {
     if (!file) return;
+    // Real bug, 2026-09-11: some Legacy orders got imported as Smart
+    // because the File type dropdown was left on (or switched to) the
+    // wrong value. Block here — before even checking columns — unless the
+    // mismatch was already explicitly confirmed for this exact selection.
+    if (categoryMismatch && !categoryMismatchConfirmed && !bypassCategoryMismatch) return;
     setSubmitError(null);
     setDuplicateNotice(null);
     setResult(null);
@@ -102,7 +162,17 @@ export default function ImportsPage() {
     await submitImport();
   }
 
-  async function submitImport(columnMapping?: Record<string, string>) {
+  // confirmDuplicateOverride is a real parameter, not just a fallback to
+  // the confirmDuplicate *state* below — "Upload anyway" needs to send
+  // this resubmission with the flag already true in the very same click,
+  // and setState + immediately reading that state back in the same
+  // handler is a classic stale-closure bug (the update isn't visible
+  // until the next render). Found and fixed 2026-09-01: the previous
+  // "Upload anyway" button only ever called setConfirmDuplicate(true) and
+  // never actually resubmitted anything — clicking it visibly cleared the
+  // warning banner but made no new request at all (confirmed against real
+  // production: zero new import_batches rows after a real click).
+  async function submitImport(columnMapping?: Record<string, string>, confirmDuplicateOverride?: boolean) {
     if (!file) return;
     setSubmitting(true);
     setSubmitError(null);
@@ -114,7 +184,7 @@ export default function ImportsPage() {
     form.append("file", file);
     form.append("import_mode", importMode);
     form.append("category", category);
-    if (confirmDuplicate) form.append("confirm_duplicate_file", "true");
+    if (confirmDuplicateOverride ?? confirmDuplicate) form.append("confirm_duplicate_file", "true");
     if (columnMapping) form.append("column_mapping", JSON.stringify(columnMapping));
 
     try {
@@ -181,18 +251,37 @@ export default function ImportsPage() {
         <form onSubmit={handleUpload} className="stack">
           <div className="row">
             <div className="field" style={{ flex: 1, minWidth: "16rem", marginBottom: 0 }}>
-              <label htmlFor="cet-file">CET file (.xlsx or .csv)</label>
+              <label htmlFor="cet-file">CET file (.xlsx, .xls, or .csv)</label>
               <input
                 id="cet-file"
                 type="file"
-                accept=".xlsx,.csv"
+                accept=".xlsx,.xls,.csv"
                 required
-                onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+                onChange={(e) => {
+                  const f = e.target.files?.[0] ?? null;
+                  setFile(f);
+                  setCategoryMismatchConfirmed(false);
+                  // Auto-select File type from the filename — "funciona
+                  // automáticamente" for the normal case where the file is
+                  // named the usual way; left as-is (and flagged below via
+                  // categoryMismatch) when the name gives no signal or the
+                  // user later overrides it by hand.
+                  const detected = f ? detectCategoryFromFilename(f.name) : null;
+                  setDetectedCategory(detected);
+                  if (detected) setCategory(detected);
+                }}
               />
             </div>
             <div className="field" style={{ marginBottom: 0 }}>
               <label htmlFor="import-category">File type</label>
-              <select id="import-category" value={category} onChange={(e) => setCategory(e.target.value as "SMART" | "LEGACY")}>
+              <select
+                id="import-category"
+                value={category}
+                onChange={(e) => {
+                  setCategory(e.target.value as "SMART" | "LEGACY");
+                  setCategoryMismatchConfirmed(false);
+                }}
+              >
                 <option value="SMART">Smart file</option>
                 <option value="LEGACY">Legacy Link - Smart file</option>
               </select>
@@ -209,23 +298,65 @@ export default function ImportsPage() {
                 {user?.role === "ADMIN" && <option value="HISTORICAL_BACKFILL">Historical backfill (admin only)</option>}
               </select>
             </div>
-            <button type="submit" className="btn btn-primary" disabled={!file || submitting || checkingColumns} style={{ alignSelf: "flex-end" }}>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={!file || submitting || checkingColumns || (categoryMismatch && !categoryMismatchConfirmed)}
+              title={categoryMismatch && !categoryMismatchConfirmed ? "Resolve the File type mismatch below first." : undefined}
+              style={{ alignSelf: "flex-end" }}
+            >
               {checkingColumns ? "Checking columns…" : submitting ? "Uploading…" : "Upload"}
             </button>
           </div>
 
+          {categoryMismatch && detectedCategory && (
+            <div className="banner banner-warning row" style={{ justifyContent: "space-between" }}>
+              <span>
+                This file's name suggests it's a <strong>{detectedCategory === "LEGACY" ? "Legacy" : "Smart"}</strong> file,
+                but File type is set to <strong>{category === "LEGACY" ? "Legacy" : "Smart"}</strong>.
+              </span>
+              <div className="row" style={{ gap: "0.5rem" }}>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={submitting || checkingColumns}
+                  onClick={() => {
+                    setCategory(detectedCategory);
+                    setCategoryMismatchConfirmed(false);
+                  }}
+                >
+                  Use {detectedCategory === "LEGACY" ? "Legacy" : "Smart"}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={submitting || checkingColumns}
+                  onClick={() => {
+                    setCategoryMismatchConfirmed(true);
+                    void runUpload(true);
+                  }}
+                >
+                  Upload as {category === "LEGACY" ? "Legacy" : "Smart"} anyway
+                </button>
+              </div>
+            </div>
+          )}
           {duplicateNotice && (
             <div className="banner banner-warning row" style={{ justifyContent: "space-between" }}>
               <span>{duplicateNotice}</span>
               <button
                 type="button"
                 className="btn"
+                disabled={submitting}
                 onClick={() => {
                   setConfirmDuplicate(true);
-                  setDuplicateNotice(null);
+                  // Pass true directly rather than relying on the setState
+                  // above having landed yet — see the comment on
+                  // submitImport for why that would silently no-op.
+                  submitImport(undefined, true);
                 }}
               >
-                Upload anyway
+                {submitting ? "Uploading…" : "Upload anyway"}
               </button>
             </div>
           )}
@@ -284,6 +415,58 @@ export default function ImportsPage() {
             )}
           </div>
         )}
+        {result && Array.isArray(result.duplicates) && (result.duplicates as DuplicateDetail[]).length > 0 && (
+          <div className="banner banner-warning" style={{ marginTop: "0.5rem" }}>
+            <div style={{ marginBottom: "0.4rem" }}>
+              Skipped as duplicate{(result.duplicates as DuplicateDetail[]).length === 1 ? "" : "s"} — these were{" "}
+              <strong>not</strong> imported:
+            </div>
+            <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+              {(result.duplicates as DuplicateDetail[]).map((d) => (
+                <li key={`${d.reason}-${d.rowNumber}-${d.contractNumber}`}>
+                  <strong>{d.name ?? "(no name on record)"}</strong> — Order Number {d.contractNumber} ·{" "}
+                  {d.reason === "ALREADY_REGISTERED"
+                    ? "already registered in the system"
+                    : `repeated within this file (row ${d.rowNumber})`}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {result &&
+          Array.isArray(result.pendingHoldRuleStates) &&
+          (result.pendingHoldRuleStates as string[]).length > 0 && (
+            <div className="banner banner-warning" style={{ marginTop: "0.5rem" }}>
+              This file included order(s) for state(s) with no hold rule configured yet:{" "}
+              <strong>{(result.pendingHoldRuleStates as string[]).join(", ")}</strong>. They were imported and are on
+              hold — they can't ship until a hold period is set for {(result.pendingHoldRuleStates as string[]).length === 1 ? "it" : "each of them"}.{" "}
+              {user?.role === "ADMIN" ? (
+                <Link to="/admin/hold-rules">Set it on the Hold Rules page →</Link>
+              ) : (
+                "Ask an Admin to set it on the Hold Rules page."
+              )}
+            </div>
+          )}
+        {result &&
+          Array.isArray(result.autoCreatedHoldRuleStates) &&
+          (result.autoCreatedHoldRuleStates as string[]).length > 0 && (
+            <div className="banner banner-warning" style={{ marginTop: "0.5rem" }}>
+              This file included order(s) for state(s) with no hold rule configured yet:{" "}
+              <strong>{(result.autoCreatedHoldRuleStates as string[]).join(", ")}</strong>. They were imported and are
+              on hold with a default of{" "}
+              <strong>
+                {String(result.autoCreatedHoldRuleDays ?? 1)} day
+                {Number(result.autoCreatedHoldRuleDays ?? 1) === 1 ? "" : "s"}
+              </strong>{" "}
+              assigned automatically — set the real hold period for{" "}
+              {(result.autoCreatedHoldRuleStates as string[]).length === 1 ? "it" : "each of them"}.{" "}
+              {user?.role === "ADMIN" ? (
+                <Link to="/admin/hold-rules">Set it on the Hold Rules page →</Link>
+              ) : (
+                "Ask an Admin to set it on the Hold Rules page."
+              )}
+            </div>
+          )}
         {resultIssues && resultIssues.length > 0 && <IssuesTable issues={resultIssues} />}
       </div>
 
@@ -350,7 +533,7 @@ export default function ImportsPage() {
       </div>
 
       {pendingDelete && (
-        <div className="card stack">
+        <div className="card stack" ref={deleteConfirmRef}>
           <h3>Delete "{pendingDelete.original_filename}"?</h3>
           <p className="ui-label">
             This permanently deletes this upload and every order it produced (import history, issues, and the original file).

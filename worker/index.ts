@@ -14,6 +14,8 @@ import { anomaliesRoutes } from "./routes/anomalies";
 import { dashboardRoutes } from "./routes/dashboard";
 import { shipmentsDashboardRoutes } from "./routes/shipmentsDashboard";
 import { smartChargesRoutes } from "./routes/smartCharges";
+import { inventoryRoutes } from "./routes/inventory";
+import { invoicesRoutes } from "./routes/invoices";
 import { trackRoutes } from "./routes/track";
 import { smartAccessRoutes } from "./routes/smartAccess";
 import { getDb } from "./db/client";
@@ -48,6 +50,8 @@ app.route("/api/v1/anomalies", anomaliesRoutes);
 app.route("/api/v1/dashboard", dashboardRoutes);
 app.route("/api/v1/shipments-dashboard", shipmentsDashboardRoutes);
 app.route("/api/v1/smart-charges", smartChargesRoutes);
+app.route("/api/v1/inventory", inventoryRoutes);
+app.route("/api/v1/invoices", invoicesRoutes);
 
 // Customer-facing tracking: a fully public, anonymous lookup by Order
 // Number — no accounts (the old login/registration system was decommissioned,

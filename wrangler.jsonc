@@ -20,7 +20,16 @@
     }
   ],
   "r2_buckets": [
-    { "binding": "FILES", "bucket_name": "order-shipment-files" }
+    // 2026-09-01: switched from "order-shipment-files" to this bucket after
+    // the original got stuck in a broken state from a real Cloudflare R2
+    // account-level incident — Cloudflare's own dashboard/CLI disagreed on
+    // whether it was empty (bucket info said 0 objects, but bucket delete
+    // refused with "not empty" [code: 10008]), blocking every deploy with a
+    // "Please enable R2 through the Cloudflare Dashboard" [code: 10136]
+    // error. The old bucket held 0 real objects (confirmed via `wrangler r2
+    // bucket info` before switching) and is left orphaned/unused rather than
+    // fought further — see CLAUDE.md for the full investigation.
+    { "binding": "FILES", "bucket_name": "order-shipment-files-v2" }
   ],
   "triggers": {
     "crons": ["*/15 * * * *"]

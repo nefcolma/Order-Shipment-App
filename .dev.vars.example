@@ -18,3 +18,11 @@ ANTHROPIC_API_KEY=
 # read-only entry into Home/Shipments Dashboard for a small, known external
 # group. No individual accounts; one password for everyone with the link.
 SMART_ACCESS_PASSWORD=
+
+# Odoo (worker/lib/odoo.ts) — read-only JSON-RPC access used by the
+# Inventory page (worker/routes/inventory.ts) to look up the "Smartbook"
+# product's on-hand stock. Server-side only, never sent to the frontend.
+ODOO_URL=
+ODOO_DB=
+ODOO_USERNAME=
+ODOO_API_KEY=

@@ -4,9 +4,9 @@ import { getDb } from "../db/client";
 import { recordAudit } from "../lib/audit";
 import { getTracker, createTracker, EasyPostError } from "../lib/easypost";
 import { applyTrackerSnapshot } from "../lib/shipmentSync";
-import { extractLastName } from "../lib/nameParsing";
-import { normalizeAddress } from "../lib/shipmentGrouping";
+import { groupingKey } from "../lib/shipmentGrouping";
 import { requireAuth, type AppEnv } from "../middleware/auth";
+import { runAtomicBatch } from "../db/batch";
 import type { Database, Order } from "../db/types";
 
 // Mounted at /api/v1/shipments — see orders.ts for shipment *creation*
@@ -143,8 +143,14 @@ shipmentsRoutes.post("/:shipmentId/dismiss-sync-flag", async (c) => {
  * entry, tagged with whichever `auditAction`/`auditReason` the caller
  * supplies so a combined-shipment propagation (see below) is
  * distinguishable in the log from a direct edit.
+ *
+ * Exported 2026-09-08 so the manual "Add Order" endpoint
+ * (worker/routes/orders.ts) can reuse it for a brand-new order created
+ * with a tracking number already known — same graceful-on-EasyPost-
+ * failure behavior, not the stricter POST /:orderId/shipments pattern
+ * which hard-fails the whole request if EasyPost is briefly down.
  */
-async function applyTrackingNumberToShipment(
+export async function applyTrackingNumberToShipment(
   db: Kysely<Database>,
   apiKey: string | undefined,
   shipmentId: string,
@@ -195,13 +201,15 @@ async function applyTrackingNumberToShipment(
 
 /**
  * Finds other orders that ship *combined* with the given one — same
- * category, same last name, same normalized delivery address (the exact
- * rule already proven for the real generated reports' Combined/Individual
- * column, worker/lib/shipmentGrouping.ts) — and that already have their
- * own shipments row. A combined shipment is physically one package, so it
- * can only ever have one real tracking number; this is how the tracking-
- * number endpoint below finds the sibling shipment(s) to keep in sync
- * rather than letting them silently drift to different numbers.
+ * category, same normalized delivery address, same order date (2026-09-14:
+ * no longer also same last name — explicit user correction, see
+ * groupingKey()'s own doc comment in worker/lib/shipmentGrouping.ts, shared
+ * here so this can never drift from that one definition) — and that
+ * already have their own shipments row. A combined
+ * shipment is physically one package, so it can only ever have one real
+ * tracking number; this is how the tracking-number endpoint below finds
+ * the sibling shipment(s) to keep in sync rather than letting them
+ * silently drift to different numbers.
  */
 async function findCombinedSiblingShipments(db: Kysely<Database>, order: Order) {
   if (!order.category) return [];
@@ -216,9 +224,8 @@ async function findCombinedSiblingShipments(db: Kysely<Database>, order: Order) 
     .where("zip", "=", order.zip)
     .execute();
 
-  const lastName = extractLastName(order);
-  const addressKey = normalizeAddress(order);
-  const siblingOrders = candidates.filter((o) => extractLastName(o) === lastName && normalizeAddress(o) === addressKey);
+  const key = groupingKey(order);
+  const siblingOrders = candidates.filter((o) => groupingKey(o) === key);
   if (siblingOrders.length === 0) return [];
 
   const siblingShipments = await db
@@ -255,7 +262,43 @@ shipmentsRoutes.patch("/:shipmentId/tracking-number", async (c) => {
   const body = await c.req.json().catch(() => null);
   const trackingNumber = typeof body?.tracking_number === "string" ? body.tracking_number.trim() : "";
   const carrier = typeof body?.carrier === "string" ? body.carrier.trim() : "";
-  if (!trackingNumber) return c.json({ error: "INVALID_INPUT", message: "tracking_number is required." }, 400);
+
+  // Clearing the tracking number to blank undoes the shipment entirely —
+  // "al eliminar el Tracking Number... regresa el pedido para For
+  // Shipping" — rather than just blanking the field on a shipments row
+  // that would then float around meaning "shipped, but no label," which
+  // isn't a real state anything else in this app expects. Deletes the
+  // shipment (and its shipment_events — same FK-order lesson as the
+  // permanent-delete cascade above) and resets order_status to
+  // READY_TO_SHIP, the same status "mark as shipped" always transitions
+  // *from*, regardless of whatever normalized_status a real EasyPost
+  // tracker had progressed the shipment to before this. Deliberately
+  // scoped to just this one shipment/order — a Combined sibling's own
+  // shipment is left untouched, since undoing one mistaken entry
+  // shouldn't silently undo a sibling's real shipment too.
+  if (!trackingNumber) {
+    const eventCount = (
+      await db.selectFrom("shipment_events").select(({ fn }) => fn.countAll<number>().as("count")).where("shipment_id", "=", shipmentId).executeTakeFirstOrThrow()
+    ).count;
+
+    await runAtomicBatch(c.env.DB, [
+      db.deleteFrom("shipment_events").where("shipment_id", "=", shipmentId).compile(),
+      db.deleteFrom("shipments").where("id", "=", shipmentId).compile(),
+      db.updateTable("orders").set({ order_status: "READY_TO_SHIP", updated_at: new Date().toISOString() }).where("id", "=", shipment.order_id).compile(),
+    ]);
+
+    await recordAudit(db, {
+      userId: c.get("user").id,
+      action: "SHIPMENT_TRACKING_NUMBER_CLEARED_REVERTED_TO_FOR_SHIPPING",
+      entityType: "SHIPMENT",
+      entityId: shipmentId,
+      previousValues: { shipment, shipmentEventCount: eventCount },
+      newValues: { order_status: "READY_TO_SHIP" },
+      correlationId: c.get("correlationId"),
+    });
+
+    return c.json({ reverted: true, orderId: shipment.order_id });
+  }
 
   const isEdit = Boolean(shipment.tracking_number);
   const user = c.get("user");

@@ -4,6 +4,25 @@ function normalizeName(s: string): string {
   return s.trim().toUpperCase();
 }
 
+// A trailing generational suffix on a plain, comma-free "First Middle Last
+// Suffix" name (e.g. "Jose A Ortiz Jr.") isn't the surname — but the naive
+// "take the last whitespace token" heuristic used below can't tell the
+// difference without this list. Found 2026-09-11: "Jose A Ortiz Jr." was
+// extracting "JR." as the last name, silently failing to match his own
+// spouse "Jacqueline E Ortiz" for Combined/Individual grouping.
+const GENERATIONAL_SUFFIXES = new Set(["JR", "SR", "II", "III", "IV", "V"]);
+
+function isGenerationalSuffix(token: string): boolean {
+  return GENERATIONAL_SUFFIXES.has(token.trim().toUpperCase().replace(/\.$/, ""));
+}
+
+/** The last whitespace-separated token, skipping a trailing suffix like "Jr." */
+function lastNameToken(parts: string[]): string {
+  let i = parts.length - 1;
+  while (i > 0 && isGenerationalSuffix(parts[i] ?? "")) i--;
+  return parts[i] ?? "";
+}
+
 /**
  * Extracts a normalized last name for Combined/Individual grouping (spec
  * clarification: same last name + same delivery address = ship together).
@@ -25,11 +44,29 @@ export function extractLastName(
       return normalizeName(order.purchaser_name.slice(0, commaIndex));
     }
     const parts = order.purchaser_name.trim().split(/\s+/);
-    if (parts.length > 0) return normalizeName(parts[parts.length - 1] ?? "");
+    if (parts.length > 0) return normalizeName(lastNameToken(parts));
   }
 
   const parts = order.shipping_recipient_name.trim().split(/\s+/);
-  return normalizeName(parts[parts.length - 1] ?? "");
+  return normalizeName(lastNameToken(parts));
+}
+
+/**
+ * Whether two already-extracted (normalized/uppercased) last names should
+ * be treated as "the same family" for Combined/Individual purposes. Exact
+ * match is the common case; also matches when one is a hyphenated compound
+ * containing the other as a whole segment (e.g. "FOSTER-TURLEY" and
+ * "TURLEY" — a spouse who kept a hyphenated maiden+married name next to one
+ * who uses only one part). Found 2026-09-11 across 3 real family pairs in
+ * the same bulk-shipped batch, none of which an exact string comparison
+ * could ever catch. Deliberately a whole-segment match, not a substring
+ * one, so e.g. "WILLIAM" never incorrectly matches "WILLIAMS".
+ */
+export function lastNamesMatch(a: string, b: string): boolean {
+  if (a === b) return true;
+  const aParts = a.split("-");
+  const bParts = b.split("-");
+  return aParts.includes(b) || bParts.includes(a);
 }
 
 /**

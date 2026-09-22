@@ -10,8 +10,12 @@ import HomePage from "./pages/HomePage";
 import ShipmentsDashboardPage from "./pages/ShipmentsDashboardPage";
 import ReportHistoryPage from "./pages/ReportHistoryPage";
 import SmartChargesPage from "./pages/SmartChargesPage";
+import InventoryPage from "./pages/InventoryPage";
+import InvoicesPage from "./pages/InvoicesPage";
+import AddOrderPage from "./pages/AddOrderPage";
 import AnomaliesPage from "./pages/AnomaliesPage";
 import ImportsPage from "./pages/ImportsPage";
+import DeletedOrdersPage from "./pages/admin/DeletedOrdersPage";
 import AccountSettingsPage from "./pages/AccountSettingsPage";
 import HoldRulesPage from "./pages/admin/HoldRulesPage";
 import UsersPage from "./pages/admin/UsersPage";
@@ -86,17 +90,18 @@ export default function App() {
             <Route path="/shipments-dashboard" element={<ShipmentsDashboardPage />} />
             <Route path="/report-history" element={<ReportHistoryPage />} />
             <Route path="/smart-charges" element={<SmartChargesPage />} />
+            <Route path="/inventory" element={<InventoryPage />} />
+            <Route path="/invoices" element={<InvoicesPage />} />
+            <Route path="/add-order" element={<AddOrderPage />} />
             <Route path="/anomalies" element={<AnomaliesPage />} />
             <Route path="/imports" element={<ImportsPage />} />
+            <Route path="/deleted-orders" element={<DeletedOrdersPage />} />
             <Route path="/account" element={<AccountSettingsPage />} />
-            <Route
-              path="/admin/hold-rules"
-              element={
-                <RequireAdmin>
-                  <HoldRulesPage />
-                </RequireAdmin>
-              }
-            />
+            {/* Not RequireAdmin — viewing hold periods is open to any
+                authenticated staff (2026-08-27 explicit request); the
+                page itself renders read-only for non-Admin, and the
+                PATCH endpoint stays ADMIN-only server-side regardless. */}
+            <Route path="/admin/hold-rules" element={<HoldRulesPage />} />
             <Route
               path="/admin/users"
               element={

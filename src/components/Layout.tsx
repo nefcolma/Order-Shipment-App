@@ -2,9 +2,10 @@ import { useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import BrandLogos from "./BrandLogos";
+import SidebarNavItem, { type SidebarNavItemDef } from "./SidebarNavGroup";
 import {
   HomeIcon,
-  ShipmentsIcon,
+  TruckIcon,
   ReportHistoryIcon,
   SmartChargesIcon,
   UploadIcon,
@@ -14,19 +15,64 @@ import {
   AuditLogIcon,
   SettingsIcon,
   LogoutIcon,
+  TrashIcon,
+  PackageIcon,
 } from "./icons";
 
-const NAV_ITEMS = [
+// "Shipments" is the one item that renders as a collapsible sidebar
+// dropdown (SidebarNavGroup.tsx) instead of a plain link — clicking it
+// both navigates to For Shipping (the page's own default when no `?tab=`
+// is present) and reveals these as sub-links, per explicit 2026-08-28
+// request to move tab-switching out of the page's own bottom sheet-tab
+// strip (removed from ShipmentsDashboardPage.tsx) and into the nav.
+//
+// "Invoices" joined this group 2026-09-07 (explicit request: "que se
+// despliegue al abrir el modal [de Shipments]") even though it's a
+// genuinely separate route (`/invoices`, its own top-level page), not
+// another `?tab=` on `/shipments-dashboard` like the first 3 — supported
+// by SidebarNavGroup.tsx's per-child pathname-vs-tab matching. It keeps
+// its own icon-free plain-link rendering like every other sub-item; no
+// longer a top-level NAV_ITEMS entry.
+//
+// "Add Order" joined 2026-09-08 the same way, as the *first* child
+// (explicit request: shown before "For Shipping") — a manual order-entry
+// tool for a real order that's simply missing from the app (never came
+// through a CET/Masterlist import). Own route (`/add-order`), same
+// distinct-pathname-child mechanism Invoices already proved.
+const SHIPMENTS_CHILDREN = [
+  { tabKey: "add-order", to: "/add-order", label: "Add Order" },
+  { tabKey: "for-shipping", to: "/shipments-dashboard?tab=for-shipping", label: "For Shipping" },
+  { tabKey: "shipped", to: "/shipments-dashboard?tab=shipped", label: "Shipped" },
+  { tabKey: "removed-cancelled", to: "/shipments-dashboard?tab=removed-cancelled", label: "Removed/Cancelled" },
+  { tabKey: "invoices", to: "/invoices", label: "Invoices" },
+];
+
+const NAV_ITEMS: SidebarNavItemDef[] = [
   { to: "/home", label: "Dashboard", icon: HomeIcon },
-  { to: "/shipments-dashboard", label: "Shipments", icon: ShipmentsIcon },
+  // TruckIcon, not the old box-shaped ShipmentsIcon — that one looked too
+  // close to Inventory's PackageIcon in the sidebar (both cube outlines);
+  // reused from the Dashboard's own "Awaiting tracking number" KPI card.
+  { to: "/shipments-dashboard", label: "Shipments", icon: TruckIcon, children: SHIPMENTS_CHILDREN },
   { to: "/report-history", label: "Report History", icon: ReportHistoryIcon },
   { to: "/smart-charges", label: "Smart Charges", icon: SmartChargesIcon },
+  // Read-only stock lookup for one specific piece ("Smartbook"), read live
+  // from Odoo (worker/lib/odoo.ts) — see 2026-08-28 note in CLAUDE.md.
+  { to: "/inventory", label: "Inventory", icon: PackageIcon },
   { to: "/imports", label: "CET Uploads", icon: UploadIcon },
   { to: "/anomalies", label: "Anomalies", icon: AnomaliesIcon },
+  // Not under ADMIN below — restoring is open to any staff, matching the
+  // delete button itself (POST /:orderId/soft-delete has no role gate,
+  // since it's reversible — see worker/routes/orders.ts).
+  { to: "/deleted-orders", label: "Deleted Orders", icon: TrashIcon },
+  // Also not under ADMIN — explicit 2026-08-27 request: any staff can see
+  // the current per-state hold periods, confirmed read-only (not
+  // editable) for non-Admin via AskUserQuestion. HoldRulesPage itself
+  // hides the Save controls for a non-Admin viewer; the PATCH endpoint
+  // stays ADMIN-only server-side regardless (worker/routes/admin/holdRules.ts).
+  { to: "/admin/hold-rules", label: "Hold Rules", icon: HoldRulesIcon },
 ];
 
 const ADMIN_NAV_ITEMS = [
-  { to: "/admin/hold-rules", label: "Hold Rules", icon: HoldRulesIcon },
   { to: "/admin/users", label: "Users", icon: UsersIcon },
   { to: "/admin/audit-log", label: "Audit Log", icon: AuditLogIcon },
   { to: "/admin/masterlist-import", label: "Masterlist Backfill", icon: UploadIcon },
@@ -71,15 +117,7 @@ export default function Layout() {
         </div>
         <nav className="sidebar-nav">
           {NAV_ITEMS.map((item) => (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              className={({ isActive }) => `sidebar-link${isActive ? " active" : ""}`}
-              title={collapsed ? item.label : undefined}
-            >
-              <item.icon />
-              {!collapsed && <span>{item.label}</span>}
-            </NavLink>
+            <SidebarNavItem key={item.to} item={item} collapsed={collapsed} />
           ))}
           {user?.role === "ADMIN" && (
             <>
@@ -91,15 +129,7 @@ export default function Layout() {
                 </div>
               )}
               {ADMIN_NAV_ITEMS.map((item) => (
-                <NavLink
-                  key={item.to}
-                  to={item.to}
-                  className={({ isActive }) => `sidebar-link${isActive ? " active" : ""}`}
-                  title={collapsed ? item.label : undefined}
-                >
-                  <item.icon />
-                  {!collapsed && <span>{item.label}</span>}
-                </NavLink>
+                <SidebarNavItem key={item.to} item={item} collapsed={collapsed} />
               ))}
             </>
           )}

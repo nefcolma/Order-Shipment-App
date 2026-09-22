@@ -23,6 +23,13 @@ export async function runHoldReleaseJob(db: Kysely<Database>): Promise<{ release
       .where("order_status", "=", "ON_HOLD")
       .where("import_mode", "=", "OPERATIONAL")
       .where("eligible_ship_at", "<=", nowIso)
+      .where("deleted_at", "is", null)
+      // Belt-and-suspenders alongside the far-future placeholder
+      // eligible_ship_at these orders already carry (PENDING_HOLD_RULE_
+      // ELIGIBLE_SHIP_AT in holdEngine.ts) — an order still waiting on its
+      // state's hold rule must never auto-release, full stop, regardless
+      // of what its placeholder date happens to be.
+      .where("pending_hold_rule_state", "is", null)
       .execute();
 
     for (const order of overdue) {

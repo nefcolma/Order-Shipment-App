@@ -4,8 +4,8 @@ import { getDb } from "../db/client";
 import { recordAudit } from "../lib/audit";
 import { timingSafeEqualStr } from "../lib/easypostWebhook";
 import { createSmartAccessSession, destroySmartAccessSession, isValidSmartAccessSession } from "../lib/smartAccessSessions";
-import { buildDashboardPayload } from "./dashboard";
-import { buildForShippingPayload, buildShippedPayload, buildTrackingPayload, buildRemovedCancelledPayload } from "./shipmentsDashboard";
+import { getCachedDashboardPayload } from "./dashboard";
+import { buildForShippingPayload, buildShippedPayload, buildTrackingPayload, buildRemovedCancelledPayload, buildLocatePayload, parseDashboardFilters } from "./shipmentsDashboard";
 import { SMART_ACCESS_SESSION_COOKIE, requireSmartAccess, type SmartAccessAppEnv } from "../middleware/smartAccess";
 
 const MAX_FAILED_ATTEMPTS = 10;
@@ -109,8 +109,13 @@ smartAccessRoutes.get("/me", async (c) => {
 });
 
 smartAccessRoutes.use("/data/*", requireSmartAccess);
-smartAccessRoutes.get("/data/dashboard", async (c) => c.json(await buildDashboardPayload(getDb(c.env.DB))));
-smartAccessRoutes.get("/data/shipments-dashboard/for-shipping", async (c) => c.json(await buildForShippingPayload(getDb(c.env.DB))));
-smartAccessRoutes.get("/data/shipments-dashboard/shipped", async (c) => c.json(await buildShippedPayload(getDb(c.env.DB))));
+smartAccessRoutes.get("/data/dashboard", async (c) => c.json(await getCachedDashboardPayload(getDb(c.env.DB))));
+smartAccessRoutes.get("/data/shipments-dashboard/for-shipping", async (c) => c.json(await buildForShippingPayload(getDb(c.env.DB), parseDashboardFilters(c))));
+smartAccessRoutes.get("/data/shipments-dashboard/shipped", async (c) => c.json(await buildShippedPayload(getDb(c.env.DB), parseDashboardFilters(c))));
 smartAccessRoutes.get("/data/shipments-dashboard/tracking", async (c) => c.json(await buildTrackingPayload(getDb(c.env.DB))));
-smartAccessRoutes.get("/data/shipments-dashboard/removed-cancelled", async (c) => c.json(await buildRemovedCancelledPayload(getDb(c.env.DB))));
+smartAccessRoutes.get("/data/shipments-dashboard/removed-cancelled", async (c) => c.json(await buildRemovedCancelledPayload(getDb(c.env.DB), parseDashboardFilters(c))));
+smartAccessRoutes.get("/data/shipments-dashboard/locate", async (c) => {
+  const q = (c.req.query("q") ?? "").trim();
+  if (!q) return c.json({ forShipping: false, shipped: false, removedCancelled: false });
+  return c.json(await buildLocatePayload(getDb(c.env.DB), q));
+});

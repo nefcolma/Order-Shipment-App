@@ -1,14 +1,26 @@
 import { Hono } from "hono";
 import { getDb } from "../db/client";
 import { recordAudit } from "../lib/audit";
-import { calculateReleaseDate, nextBusinessDay, previousBusinessDay } from "../lib/holdEngine";
+import {
+  calculateReleaseDate,
+  nextBusinessDay,
+  previousBusinessDay,
+  computeHoldOutcome,
+  resolveHoldStartDateKey,
+  DEFAULT_AUTO_HOLD_BUSINESS_DAYS,
+} from "../lib/holdEngine";
 import { zonedMidnightToUtc, currentCentralDateKey, CENTRAL_TZ } from "../lib/centralTime";
 import { createTracker, EasyPostError } from "../lib/easypost";
 import { normalizeEasyPostStatus } from "../lib/shipmentStatus";
 import { applyTrackerSnapshot } from "../lib/shipmentSync";
+import { groupingKey, type GroupableOrder } from "../lib/shipmentGrouping";
+import { guessCarrierFromTrackingNumber } from "../lib/carrierGuess";
+import { ensureActiveHoldRuleForState } from "./admin/holdRules";
+import { shipToName } from "./shipmentsDashboard";
+import { applyTrackingNumberToShipment } from "./shipments";
 import { requireAuth, requireRole, type AppEnv } from "../middleware/auth";
 import { runAtomicBatch } from "../db/batch";
-import type { OrderStatus } from "../db/types";
+import type { OrderStatus, OrderCategory, NewOrder } from "../db/types";
 
 export const ordersRoutes = new Hono<AppEnv>();
 ordersRoutes.use("*", requireAuth);
@@ -27,11 +39,36 @@ const ORDER_STATUSES: OrderStatus[] = [
   "CANCELED",
 ];
 
+// Soft-deleted orders (a reversible "delete" — see /:orderId/soft-delete
+// below) are hidden from every normal read, including this one — listed
+// before /:orderId so a literal "deleted" segment can't be mistaken for
+// an order id regardless of router-matching order.
+// 'CANCELLED'-kind soft-deletes deliberately excluded here — per explicit
+// user instruction they surface in Shipments' existing Removed/Cancelled
+// tab instead (see buildRemovedCancelledPayload), not mixed into this
+// page. `is not distinct from` isn't available in Kysely's SQLite dialect,
+// so pre-migration-0012 rows (soft_delete_kind still NULL) are matched
+// explicitly alongside 'DELETED' rather than relying on a NULL default.
+ordersRoutes.get("/deleted", async (c) => {
+  const db = getDb(c.env.DB);
+  const rows = await db
+    .selectFrom("orders")
+    .leftJoin("users", "users.id", "orders.deleted_by")
+    .selectAll("orders")
+    .select(["users.email as deletedByEmail"])
+    .where("orders.deleted_at", "is not", null)
+    .where((eb) => eb.or([eb("orders.soft_delete_kind", "=", "DELETED"), eb("orders.soft_delete_kind", "is", null)]))
+    .orderBy("orders.deleted_at", "desc")
+    .limit(500)
+    .execute();
+  return c.json(rows);
+});
+
 ordersRoutes.get("/", async (c) => {
   const db = getDb(c.env.DB);
   const q = c.req.query();
 
-  let query = db.selectFrom("orders").selectAll();
+  let query = db.selectFrom("orders").selectAll().where("deleted_at", "is", null);
 
   if (q.contract_number) query = query.where("contract_number", "=", q.contract_number.trim());
   if (q.state) query = query.where("state", "=", q.state.trim().toUpperCase());
@@ -63,6 +100,348 @@ ordersRoutes.get("/", async (c) => {
   ]);
 
   return c.json({ orders: rows, total: totalRow?.count ?? 0, limit, offset });
+});
+
+interface DetectGroupingBody {
+  category: OrderCategory;
+  purchaser_name?: string;
+  shipping_recipient_name: string;
+  primary_street_address?: string;
+  city: string;
+  state: string;
+  zip: string;
+  sale_date: string;
+}
+
+/**
+ * Live preview for the manual "Add Order" page: as staff type a new
+ * order's details, this predicts Combined/Individual the same way the app
+ * would once the order actually exists — never writes anything (fires on
+ * every debounced keystroke, including abandoned form state).
+ *
+ * 2026-09-14: uses the one, single, app-wide definition of "combined" —
+ * groupingKey() (same Order Date + same delivery address,
+ * worker/lib/shipmentGrouping.ts) — the same rule buildShippedPayload
+ * (worker/routes/shipmentsDashboard.ts) now uses for its own display.
+ * Previously had a separate tracking-number-based path when staff typed a
+ * tracking number in at creation time; dropped per explicit user
+ * correction — a tracking number isn't a reliable signal for this (see the
+ * 2026-09-14 note on groupingKey's own doc comment), and having two
+ * different rules here and on the Shipped tab is exactly the kind of
+ * duplicated-logic-drifts-apart risk this app has been burned by before.
+ * Matches against every existing order at the same address/date/category —
+ * not just pre-shipment ones — since the rule no longer depends on
+ * shipment status at all.
+ *
+ * Deliberately does not consult any existing order's `combined_override`
+ * — that column only corrects one order's own Shipped-tab display after
+ * the fact; it says nothing about whether a brand-new order should
+ * predict as combined with it.
+ */
+ordersRoutes.post("/detect-grouping", async (c) => {
+  const db = getDb(c.env.DB);
+  const body = (await c.req.json().catch(() => null)) as DetectGroupingBody | null;
+  if (!body) return c.json({ error: "INVALID_INPUT" }, 400);
+
+  const state = (body.state ?? "").trim().toUpperCase();
+  const city = (body.city ?? "").trim();
+  const zip = (body.zip ?? "").trim();
+  if (!state || !city || !zip || !body.category) {
+    return c.json({ suggested: "INDIVIDUAL", basis: "NONE", matches: [] });
+  }
+
+  const draft: GroupableOrder = {
+    shipping_recipient_source: "MANUAL",
+    beneficiary_last_name: null,
+    purchaser_name: body.purchaser_name?.trim() || null,
+    shipping_recipient_name: body.shipping_recipient_name?.trim() || "",
+    primary_street_address: body.primary_street_address?.trim() || null,
+    city,
+    state,
+    zip,
+    sale_date: body.sale_date || null,
+    sale_entry_date: body.sale_date || "",
+  };
+  const draftKey = groupingKey(draft);
+
+  const candidates = await db
+    .selectFrom("orders")
+    .select([
+      "id",
+      "contract_number",
+      "shipping_recipient_name",
+      "category",
+      "shipping_recipient_source",
+      "beneficiary_last_name",
+      "purchaser_name",
+      "primary_street_address",
+      "city",
+      "state",
+      "zip",
+      "sale_date",
+      "sale_entry_date",
+    ])
+    .where("category", "=", body.category)
+    .where("deleted_at", "is", null)
+    .where("city", "=", city)
+    .where("state", "=", state)
+    .where("zip", "=", zip)
+    .execute();
+
+  const matches = candidates.filter((o) => groupingKey(o) === draftKey);
+
+  return c.json({
+    suggested: matches.length > 0 ? "COMBINED" : "INDIVIDUAL",
+    basis: matches.length > 0 ? "ADDRESS_DATE" : "NONE",
+    matches: matches.map((o) => ({ orderId: o.id, contractNumber: o.contract_number, name: shipToName(o) })),
+  });
+});
+
+/**
+ * Creates a single, brand-new real order — the manual "Add Order" page's
+ * only backend call. For a genuinely missing real order (the exact gap
+ * this app's own reconciliation work kept running into: real orders that
+ * exist in the business but never came through a CET/Masterlist import).
+ *
+ * Any authenticated staff (no ADMIN gate) — matches this app's consistent
+ * precedent for order-mutation endpoints (Hold/Release, mark-shipped,
+ * soft-delete, remarks all follow this; only the permanent hard-delete and
+ * the ±1-day hold override stay ADMIN-only).
+ *
+ * Real hold data is always computed via the same shared logic the CET
+ * import uses (ensureActiveHoldRuleForState + computeHoldOutcome,
+ * worker/lib/holdEngine.ts / worker/routes/admin/holdRules.ts) — even
+ * when a tracking number is supplied, so the order has real, meaningful
+ * hold history — but order_status is then force-set to LABEL_CREATED
+ * (queue_entered_at cleared), the same "a real shipment overrides our own
+ * hold bookkeeping" rule POST /mark-shipped already applies.
+ *
+ * Every order needs a real source_import_batch_id (NOT NULL FK) — one
+ * fresh import_batches row is created per submission, named so it's
+ * self-explanatory in the CET Uploads "Recent imports" list rather than
+ * hidden there.
+ */
+ordersRoutes.post("/", async (c) => {
+  const db = getDb(c.env.DB);
+  const user = c.get("user");
+  const body = await c.req.json().catch(() => null);
+
+  const contractNumber = typeof body?.contract_number === "string" ? body.contract_number.trim() : "";
+  const category = body?.category === "SMART" || body?.category === "LEGACY" ? (body.category as OrderCategory) : null;
+  const shippingRecipientName = typeof body?.shipping_recipient_name === "string" ? body.shipping_recipient_name.trim() : "";
+  const saleDate = typeof body?.sale_date === "string" ? body.sale_date.trim() : "";
+  const primaryStreetAddress = typeof body?.primary_street_address === "string" ? body.primary_street_address.trim() : "";
+  const city = typeof body?.city === "string" ? body.city.trim() : "";
+  const state = typeof body?.state === "string" ? body.state.trim().toUpperCase() : "";
+  const zip = typeof body?.zip === "string" ? body.zip.trim() : "";
+  const purchaserName = typeof body?.purchaser_name === "string" ? body.purchaser_name.trim() : "";
+  const primaryPhoneRaw = typeof body?.primary_phone_raw === "string" ? body.primary_phone_raw.trim() : "";
+  const specialComments = typeof body?.special_comments === "string" ? body.special_comments.trim() : "";
+  const trackingNumber = typeof body?.tracking_number === "string" ? body.tracking_number.trim() : "";
+  const carrier = typeof body?.carrier === "string" ? body.carrier.trim() : "";
+  const combinedOverride = body?.combined_override === "COMBINED" || body?.combined_override === "INDIVIDUAL" ? body.combined_override : null;
+
+  if (
+    !contractNumber ||
+    !category ||
+    !shippingRecipientName ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(saleDate) ||
+    !primaryStreetAddress ||
+    !city ||
+    !/^[A-Z]{2}$/.test(state) ||
+    !zip
+  ) {
+    return c.json(
+      {
+        error: "INVALID_INPUT",
+        message: "Order Number, Category, Ship To - Name, Order Date, Street Address, City, State (2-letter), and ZIP are required.",
+      },
+      400,
+    );
+  }
+
+  const existing = await db.selectFrom("orders").select(["id", "deleted_at"]).where("contract_number", "=", contractNumber).executeTakeFirst();
+  if (existing) {
+    return c.json(
+      {
+        error: "DUPLICATE_CONTRACT_NUMBER",
+        message: existing.deleted_at
+          ? `Order Number ${contractNumber} already exists but was deleted — restore it from Deleted Orders instead of creating a new one.`
+          : `Order Number ${contractNumber} already exists.`,
+      },
+      409,
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  const todayKey = currentCentralDateKey();
+  const correlationId = c.get("correlationId");
+
+  const { rule, autoCreated } = await ensureActiveHoldRuleForState(db, state, todayKey, user.id, correlationId, {
+    action: "HOLD_RULE_AUTO_CREATED_FROM_MANUAL_ORDER",
+    reason: `State "${state}" had no hold rule configured when Order ${contractNumber} was added manually — auto-created at ${DEFAULT_AUTO_HOLD_BUSINESS_DAYS} nominal business day(s) as a placeholder so the order isn't blocked. Review and set this state's real hold period on the Hold Rules page.`,
+  });
+
+  const outcome = computeHoldOutcome({
+    importMode: "OPERATIONAL",
+    hasActiveRule: true,
+    rule,
+    state,
+    // Manual Add Order has no separate "Sale Entry" concept — the one date
+    // the user types is the Order Date, and the hold counts forward from it
+    // (2026-09-10, see resolveHoldStartDateKey).
+    holdStartDateKey: saleDate,
+    nowIso,
+  });
+
+  const hasTracking = Boolean(trackingNumber);
+  const orderStatus = hasTracking ? "LABEL_CREATED" : outcome.orderStatus;
+  const queueEnteredAt = hasTracking ? null : outcome.queueEnteredAt;
+
+  const orderId = crypto.randomUUID();
+  const importBatchId = crypto.randomUUID();
+  const shipmentId = hasTracking ? crypto.randomUUID() : null;
+
+  const rawSourceRow = JSON.stringify({
+    contract_number: contractNumber,
+    category,
+    purchaser_name: purchaserName || null,
+    shipping_recipient_name: shippingRecipientName,
+    sale_date: saleDate,
+    primary_street_address: primaryStreetAddress,
+    city,
+    state,
+    zip,
+    primary_phone_raw: primaryPhoneRaw || null,
+    special_comments: specialComments || null,
+    tracking_number: trackingNumber || null,
+    carrier: carrier || null,
+  });
+
+  const newOrder: NewOrder = {
+    id: orderId,
+    contract_number: contractNumber,
+    sale_date: saleDate,
+    sale_entry_date: saleDate,
+    purchaser_name: purchaserName || null,
+    primary_street_address: primaryStreetAddress,
+    secondary_address: null,
+    city,
+    state_raw: state,
+    state,
+    zip: zip || null,
+    primary_phone_raw: primaryPhoneRaw || null,
+    primary_phone_normalized: primaryPhoneRaw ? primaryPhoneRaw.replace(/\D/g, "") : null,
+    email_raw: null,
+    email_normalized: null,
+    beneficiary_name: null,
+    beneficiary_last_name: null,
+    beneficiary_first_name: null,
+    beneficiary_middle_name: null,
+    beneficiary_prefix: null,
+    sales_type_cd: null,
+    sales_status_cd: null,
+    sales_need_type_cd: null,
+    special_comments: specialComments || null,
+    shipping_recipient_name: shippingRecipientName,
+    shipping_recipient_source: "MANUAL",
+    hold_rule_id: rule.id,
+    hold_days_applied: outcome.holdDays,
+    eligible_ship_at: outcome.eligibleShipAt,
+    queue_entered_at: queueEnteredAt,
+    order_status: orderStatus,
+    import_mode: "OPERATIONAL",
+    category,
+    source_import_batch_id: importBatchId,
+    source_row_number: 1,
+    raw_source_row: rawSourceRow,
+    combined_override: combinedOverride,
+  };
+
+  const queries = [
+    db
+      .insertInto("import_batches")
+      .values({
+        id: importBatchId,
+        import_mode: "OPERATIONAL",
+        category,
+        original_filename: `Manual entry — Order ${contractNumber}`,
+        file_hash: `MANUAL_ENTRY:${crypto.randomUUID()}`,
+        storage_location: "manual-entry/no-file",
+        uploaded_by: user.id,
+        status: "IMPORTED",
+        total_rows: 1,
+        imported_rows: 1,
+        duplicate_rows: 0,
+        error_rows: 0,
+        immediate_queue_rows: orderStatus === "READY_TO_SHIP" ? 1 : 0,
+        held_rows: orderStatus === "ON_HOLD" ? 1 : 0,
+        completed_at: nowIso,
+      })
+      .compile(),
+    db.insertInto("orders").values(newOrder).compile(),
+  ];
+
+  if (hasTracking && shipmentId) {
+    queries.push(
+      db
+        .insertInto("shipments")
+        .values({
+          id: shipmentId,
+          order_id: orderId,
+          provider: "MANUAL",
+          tracking_number: null,
+          normalized_status: "UNKNOWN",
+          label_created_at: nowIso,
+        })
+        .compile(),
+    );
+  }
+
+  await runAtomicBatch(c.env.DB, queries);
+
+  let easypostRegistered = false;
+  let easypostError: string | null = null;
+  if (hasTracking && shipmentId) {
+    const guessedCarrier = carrier || guessCarrierFromTrackingNumber(trackingNumber) || "";
+    const result = await applyTrackingNumberToShipment(
+      db,
+      c.env.EASYPOST_API_KEY,
+      shipmentId,
+      trackingNumber,
+      guessedCarrier,
+      user.id,
+      correlationId,
+      "SHIPMENT_ASSOCIATED_MANUAL_ORDER_CREATION",
+      `Tracking number entered while manually adding Order ${contractNumber}.`,
+    );
+    easypostRegistered = result.easypostRegistered;
+    easypostError = result.easypostError;
+  }
+
+  await recordAudit(db, {
+    userId: user.id,
+    action: "ORDER_CREATED_MANUALLY",
+    entityType: "ORDER",
+    entityId: orderId,
+    newValues: newOrder,
+    reason: "Created via the manual Add Order page.",
+    correlationId,
+  });
+
+  const createdOrder = await db.selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirstOrThrow();
+  const createdShipment = shipmentId ? await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirst() : null;
+
+  return c.json(
+    {
+      order: createdOrder,
+      shipment: createdShipment,
+      easypostRegistered,
+      easypostError,
+      holdRuleAutoCreated: autoCreated ? { state, nominalBusinessDays: rule.nominal_business_days } : null,
+    },
+    201,
+  );
 });
 
 ordersRoutes.get("/:orderId", async (c) => {
@@ -115,14 +494,18 @@ ordersRoutes.post("/:orderId/hold-override", requireRole("ADMIN"), async (c) => 
     return c.json({ error: "INVALID_INPUT", message: "revised_date (YYYY-MM-DD) and reason are required." }, 400);
   }
 
-  const nominalDate = calculateReleaseDate(order.sale_entry_date, order.hold_days_applied);
+  // Both the nominal release date and the floor below count from the Order
+  // Date (Sale Date), matching the hold engine's own start-of-count as of
+  // 2026-09-10 — see resolveHoldStartDateKey.
+  const holdStartDateKey = resolveHoldStartDateKey(order);
+  const nominalDate = calculateReleaseDate(holdStartDateKey, order.hold_days_applied);
 
-  // Never negative (spec §3): the revised date can't be earlier than Sale
-  // Entry — which for a zero-day-hold state (nominal === sale entry) means
-  // no earlier than the nominal date itself.
-  if (revisedDate < order.sale_entry_date) {
+  // Never negative (spec §3): the revised date can't be earlier than the
+  // Order Date — which for a zero-day-hold state (nominal === order date)
+  // means no earlier than the nominal date itself.
+  if (revisedDate < holdStartDateKey) {
     return c.json(
-      { error: "INVALID_OVERRIDE", message: "The revised date cannot be earlier than the Sale Entry date." },
+      { error: "INVALID_OVERRIDE", message: "The revised date cannot be earlier than the Order Date." },
       422,
     );
   }
@@ -204,6 +587,15 @@ ordersRoutes.patch("/:orderId/status", async (c) => {
     if (order.order_status !== "ON_HOLD") {
       return c.json({ error: "INVALID_STATE", message: "Only an order currently on Hold can be released this way." }, 409);
     }
+    if (order.pending_hold_rule_state) {
+      return c.json(
+        {
+          error: "PENDING_HOLD_RULE",
+          message: `This order can't be released — state "${order.pending_hold_rule_state}" doesn't have a hold rule configured yet. Set one on the Hold Rules page first.`,
+        },
+        409,
+      );
+    }
     await db
       .updateTable("orders")
       .set({
@@ -218,14 +610,36 @@ ordersRoutes.patch("/:orderId/status", async (c) => {
       .where("id", "=", orderId)
       .execute();
   } else {
-    if (order.order_status !== "READY_TO_SHIP") {
+    // 2026-09-17: also allow this from ON_HOLD, not just READY_TO_SHIP —
+    // lets staff turn a routine, not-yet-due wait (which displays as
+    // "Awaiting Shipment" per forShippingDisplayStatus, so the For
+    // Shipping dropdown's "Put on Hold" action must actually work on it)
+    // into a real, dated, reason-carrying manual hold. Previously this
+    // 409'd for any order that wasn't exactly READY_TO_SHIP.
+    if (order.order_status !== "READY_TO_SHIP" && order.order_status !== "ON_HOLD") {
       return c.json(
         {
           error: "INVALID_STATE",
           message:
             order.order_status === "BATCHED"
               ? "This order is already reserved in a shipping batch — void the batch first to change its status."
-              : "Only an order currently Awaiting Shipment can be put back on Hold.",
+              : "Only an order currently Awaiting Shipment or already on Hold can be put on Hold.",
+        },
+        409,
+      );
+    }
+    // A parked order (no real hold rule for its state yet) has no real
+    // release date to move — resolving that has its own path (creating
+    // the state's hold rule, which auto-releases everything parked on
+    // it). Let staff hand-editing this one order's date create a
+    // real-looking `eligible_ship_at` while `pending_hold_rule_state`
+    // stays set would leave those two fields disagreeing about whether
+    // this order is safe to ever auto-release.
+    if (order.order_status === "ON_HOLD" && order.pending_hold_rule_state) {
+      return c.json(
+        {
+          error: "PENDING_HOLD_RULE",
+          message: `This order is parked waiting on a hold rule for state "${order.pending_hold_rule_state}" — set one on the Hold Rules page first.`,
         },
         409,
       );
@@ -357,8 +771,20 @@ ordersRoutes.delete("/:orderId", requireRole("ADMIN"), async (c) => {
   const order = await db.selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirst();
   if (!order) return c.json({ error: "NOT_FOUND" }, 404);
 
-  const hasShipment = await db.selectFrom("shipments").select("id").where("order_id", "=", orderId).executeTakeFirst();
-  if (hasShipment) {
+  const body = await c.req.json().catch(() => null);
+  const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
+  if (!reason) return c.json({ error: "INVALID_INPUT", message: "reason is required." }, 400);
+
+  // The shipment-presence guard exists to stop an accidental hard delete of
+  // a *live* order's only shipment record. It's skipped when the order is
+  // already soft-deleted (deleted_at set) — that staging step is itself the
+  // deliberate review this guard exists to force, so requiring it *again*
+  // here would make "permanently delete" from the Deleted Orders page
+  // (where every listed row already has a real shipment/label, by design —
+  // see DeleteOrderButton's "more permissive than hard delete" note) always
+  // fail with no way to actually complete the action it's the button for.
+  const existingShipment = await db.selectFrom("shipments").selectAll().where("order_id", "=", orderId).executeTakeFirst();
+  if (!order.deleted_at && existingShipment) {
     return c.json(
       {
         error: "ORDER_ALREADY_SHIPPED",
@@ -374,9 +800,32 @@ ordersRoutes.delete("/:orderId", requireRole("ADMIN"), async (c) => {
     .where("order_id", "=", orderId)
     .execute();
 
+  // Real bug found live in production: shipment_events (the per-webhook
+  // tracking history for a shipment) also has a hard FK to shipments(id)
+  // with no ON DELETE CASCADE — missed in the first pass over this cascade
+  // because that pass only searched for tables referencing orders(id), not
+  // ones referencing shipments(id) a level down. A real shipment with any
+  // tracking history at all (confirmed against production: 3 of the first
+  // 7 rows this button was tried on had 10 events each) failed this exact
+  // FK check the moment shipments.deleteFrom ran, one row before the fix.
+  const eventCount = existingShipment
+    ? (await db.selectFrom("shipment_events").select(({ fn }) => fn.countAll<number>().as("count")).where("shipment_id", "=", existingShipment.id).executeTakeFirstOrThrow()).count
+    : 0;
+
   const deleteQueries = [
     db.deleteFrom("shipping_batch_orders").where("order_id", "=", orderId).compile(),
     db.updateTable("import_issues").set({ existing_order_id: null }).where("existing_order_id", "=", orderId).compile(),
+    // Only reached when order.deleted_at was set (the guard above already
+    // rejects a real shipment on a still-live order) — neither FK has an
+    // ON DELETE CASCADE, so both have to go before the order below, and
+    // shipment_events before shipments specifically (it's the one
+    // referencing shipments, not the other way around).
+    ...(existingShipment
+      ? [
+          db.deleteFrom("shipment_events").where("shipment_id", "=", existingShipment.id).compile(),
+          db.deleteFrom("shipments").where("order_id", "=", orderId).compile(),
+        ]
+      : []),
     db.deleteFrom("orders").where("id", "=", orderId).compile(),
   ];
 
@@ -404,11 +853,104 @@ ordersRoutes.delete("/:orderId", requireRole("ADMIN"), async (c) => {
     action: "ORDER_DELETED",
     entityType: "ORDER",
     entityId: orderId,
-    previousValues: order,
+    // Includes the shipment row (when one existed) — this is the only
+    // remaining record of it once this batch commits, same "audit_log is
+    // the only surviving record" reasoning already used elsewhere for a
+    // permanent delete.
+    // A count, not the full events (a well-tracked shipment can have many,
+    // each with its own raw_payload JSON — dumping all of them into one
+    // audit_log column isn't practical, same reasoning already used
+    // elsewhere in this app for a large bulk action's audit entry).
+    previousValues: existingShipment ? { order, shipment: existingShipment, shipmentEventCount: eventCount } : order,
+    reason,
     correlationId: c.get("correlationId"),
   });
 
   return c.json({ deleted: true });
+});
+
+/**
+ * Reversible "soft delete" — the everyday-use alternative to the hard
+ * DELETE above. Open to any authenticated staff (not ADMIN-only) since
+ * being undoable removes the reason the hard delete is restricted, the
+ * same reasoning already used for PATCH /:orderId/status re-applying
+ * Hold/Release. Deliberately more permissive than the hard delete: no
+ * shipment-presence block, since nothing is actually destroyed and a
+ * mistake can always be undone from the Deleted Orders page. Still blocks
+ * BATCHED, matching PATCH /:orderId/status's own precedent — an order
+ * reserved in an active shipping batch needs the batch voided first, not
+ * a status/visibility change out from under that reservation.
+ */
+ordersRoutes.post("/:orderId/soft-delete", async (c) => {
+  const db = getDb(c.env.DB);
+  const orderId = c.req.param("orderId");
+  if (!orderId) return c.json({ error: "INVALID_INPUT" }, 400);
+
+  const order = await db.selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirst();
+  if (!order) return c.json({ error: "NOT_FOUND" }, 404);
+  if (order.deleted_at) return c.json({ error: "ALREADY_DELETED", message: "This order is already deleted." }, 409);
+  if (order.order_status === "BATCHED") {
+    return c.json(
+      { error: "INVALID_STATE", message: "This order is already reserved in a shipping batch — void the batch first." },
+      409,
+    );
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
+  if (!reason) return c.json({ error: "INVALID_INPUT", message: "reason is required." }, 400);
+  const kind = body?.kind === "CANCELLED" ? "CANCELLED" : "DELETED";
+
+  const user = c.get("user");
+  const nowIso = new Date().toISOString();
+  await db
+    .updateTable("orders")
+    .set({ deleted_at: nowIso, deleted_by: user.id, deleted_reason: reason, soft_delete_kind: kind, updated_at: nowIso })
+    .where("id", "=", orderId)
+    .execute();
+
+  await recordAudit(db, {
+    userId: user.id,
+    action: kind === "CANCELLED" ? "ORDER_SOFT_CANCELLED" : "ORDER_SOFT_DELETED",
+    entityType: "ORDER",
+    entityId: orderId,
+    previousValues: { deleted_at: null },
+    newValues: { deleted_at: nowIso, deleted_reason: reason, soft_delete_kind: kind },
+    reason,
+    correlationId: c.get("correlationId"),
+  });
+
+  return c.json({ deleted: true });
+});
+
+ordersRoutes.post("/:orderId/restore", async (c) => {
+  const db = getDb(c.env.DB);
+  const orderId = c.req.param("orderId");
+  if (!orderId) return c.json({ error: "INVALID_INPUT" }, 400);
+
+  const order = await db.selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirst();
+  if (!order) return c.json({ error: "NOT_FOUND" }, 404);
+  if (!order.deleted_at) return c.json({ error: "NOT_DELETED", message: "This order isn't deleted." }, 409);
+
+  const user = c.get("user");
+  const nowIso = new Date().toISOString();
+  await db
+    .updateTable("orders")
+    .set({ deleted_at: null, deleted_by: null, deleted_reason: null, soft_delete_kind: null, updated_at: nowIso })
+    .where("id", "=", orderId)
+    .execute();
+
+  await recordAudit(db, {
+    userId: user.id,
+    action: "ORDER_RESTORED",
+    entityType: "ORDER",
+    entityId: orderId,
+    previousValues: { deleted_at: order.deleted_at, deleted_reason: order.deleted_reason, soft_delete_kind: order.soft_delete_kind },
+    newValues: { deleted_at: null },
+    correlationId: c.get("correlationId"),
+  });
+
+  return c.json({ restored: true });
 });
 
 /**
@@ -459,7 +1001,16 @@ ordersRoutes.post("/mark-shipped", async (c) => {
       })
       .execute();
 
-    if (order.order_status === "BATCHED" || order.order_status === "READY_TO_SHIP") {
+    // Also covers ON_HOLD (not just BATCHED/READY_TO_SHIP) — the normal
+    // For Shipping checkbox flow can never reach here with an ON_HOLD
+    // order (its row checkbox is disabled specifically for that status),
+    // but a direct call to this endpoint is a real path for recording an
+    // order that's genuinely already shipped despite this app's own hold
+    // bookkeeping not having caught up — same "a real shipment record is
+    // ground truth over our own status" principle already applied to the
+    // EasyPost auto-link path (2026-08-27: used for 2 real WA orders that
+    // were still ON_HOLD here but already physically shipped).
+    if (order.order_status === "BATCHED" || order.order_status === "READY_TO_SHIP" || order.order_status === "ON_HOLD") {
       await db.updateTable("orders").set({ order_status: "LABEL_CREATED", updated_at: nowIso }).where("id", "=", orderId).execute();
     }
 
@@ -469,6 +1020,11 @@ ordersRoutes.post("/mark-shipped", async (c) => {
       entityType: "ORDER",
       entityId: orderId,
       newValues: { shipmentId },
+      // 2026-09-22: this action had no reason recorded at all, leaving the
+      // Audit Log with hundreds of blank "Reason: —" rows for every bulk
+      // "Ship Today's Orders" click — same hardcoded-descriptive-reason
+      // convention already used for ORDER_CREATED_MANUALLY above.
+      reason: "Marked as shipped via the Shipments page (For Shipping → Ship Today's Orders / Mark as Shipped).",
       correlationId: c.get("correlationId"),
     });
 
@@ -506,6 +1062,67 @@ ordersRoutes.patch("/:orderId/remarks", async (c) => {
   });
 
   return c.json({ ok: true, special_comments: remarks || null });
+});
+
+/**
+ * Free-form manual edit of Expected Ship Date (eligible_ship_at) — any
+ * authenticated staff, same "simple set-and-audit" pattern as remarks
+ * above. Distinct from the two existing, more constrained ways this field
+ * already changes: the ADMIN-only ±1-day hold-override, and PATCH
+ * /:orderId/status's Hold/Release transitions (which also flip
+ * order_status). This one only ever touches the date, regardless of
+ * current status — for the common case of just re-scheduling something
+ * without changing anything else about it.
+ *
+ * The past-date rule mirrors PATCH /:orderId/status's own Hold-target
+ * check, but only when the order is *currently* ON_HOLD: the midnight
+ * release Cron job auto-releases any OPERATIONAL order whose
+ * eligible_ship_at is already in the past, so allowing a past date here
+ * on a still-legally-held order would let it slip out from under the
+ * hold period this app exists to enforce, on the Cron's very next tick.
+ * For any other status this field has no such side effect — it's just a
+ * display/sort value — so no restriction applies.
+ */
+ordersRoutes.patch("/:orderId/eligible-ship-date", async (c) => {
+  const db = getDb(c.env.DB);
+  const orderId = c.req.param("orderId");
+  if (!orderId) return c.json({ error: "INVALID_INPUT" }, 400);
+
+  const order = await db.selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirst();
+  if (!order) return c.json({ error: "NOT_FOUND" }, 404);
+
+  const body = await c.req.json().catch(() => null);
+  const date = typeof body?.date === "string" ? body.date : "";
+  const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return c.json({ error: "INVALID_INPUT", message: "date (YYYY-MM-DD) is required." }, 400);
+  }
+  if (!reason) return c.json({ error: "INVALID_INPUT", message: "reason is required." }, 400);
+  if (order.order_status === "ON_HOLD" && date < currentCentralDateKey()) {
+    return c.json({ error: "INVALID_INPUT", message: "This order is still on Hold — the new date can't be in the past." }, 422);
+  }
+
+  const user = c.get("user");
+  const nowIso = new Date().toISOString();
+  const newEligibleShipAt = zonedMidnightToUtc(date, CENTRAL_TZ).toISOString();
+  await db
+    .updateTable("orders")
+    .set({ eligible_ship_at: newEligibleShipAt, updated_at: nowIso })
+    .where("id", "=", orderId)
+    .execute();
+
+  await recordAudit(db, {
+    userId: user.id,
+    action: "ORDER_EXPECTED_SHIP_DATE_EDITED",
+    entityType: "ORDER",
+    entityId: orderId,
+    previousValues: { eligible_ship_at: order.eligible_ship_at },
+    newValues: { eligible_ship_at: newEligibleShipAt },
+    reason,
+    correlationId: c.get("correlationId"),
+  });
+
+  return c.json({ ok: true, eligible_ship_at: newEligibleShipAt });
 });
 
 // Manual Yes/No invoice-sent marker for the Shipped tab's Invoice column

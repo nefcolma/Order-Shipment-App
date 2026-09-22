@@ -6,10 +6,19 @@ import StatusBreakdownChart from "../components/StatusBreakdownChart";
 import StateBreakdownChart from "../components/StateBreakdownChart";
 import { KpiCardTitle, SectionCardTitle } from "../components/CardTitle";
 import { PackageIcon, TruckIcon, CalendarIcon, PieChartIcon, LocationPinIcon, AnomaliesIcon } from "../components/icons";
+import { formatDateMMDDYYYY } from "../lib/dateFormat";
 
 interface DashboardData {
   receivedNotShipped: { total: number; oldestAgeDays: number | null; byStatus: Record<string, number> };
   shippedYtd: { total: number; monthlyTrend: Record<string, number> };
+  // New alternate view for the same card (2026-09-09 request) — computed
+  // server-side alongside YTD in the same query, not a separate fetch, so
+  // the dropdown below switches instantly with no extra network round trip.
+  shippedLast15Days: { total: number; sinceDateKey: string };
+  // 2026-09-15 request — best-effort (see the worker's own isNonUrnItem
+  // doc comment: no structured "item type" field exists, so this is every
+  // shipped order except one whose Remarks mentions a book or medallion).
+  urnsShippedLast14Days: { total: number; sinceDateKey: string };
   stateBreakdown: Record<string, { received: number; pending: number; shipped: number }>;
   topAnomalies: Array<{
     id: string;
@@ -45,9 +54,16 @@ const JOB_LABELS: Record<string, string> = {
   anomaly_scan: "Anomaly engine",
 };
 
+type ShippedRange = "ytd" | "last15";
+
 export default function HomePage() {
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState(false);
+  // Defaults to year-to-date, growing as shipments are added — the dropdown
+  // is the only way to switch to the last-15-days alternate view, per
+  // explicit request. Local UI state only; both totals already arrive in
+  // the same payload, so switching this never triggers a new fetch.
+  const [shippedRange, setShippedRange] = useState<ShippedRange>("ytd");
 
   function load() {
     setError(false);
@@ -119,15 +135,40 @@ export default function HomePage() {
         </div>
 
         <div className="card">
-          <KpiCardTitle icon={CalendarIcon} tone="success">Shipped year-to-date</KpiCardTitle>
-          <div style={{ fontSize: "2rem", fontWeight: 700, marginTop: "0.5rem" }}>{data.shippedYtd.total}</div>
-          {monthEntries.length > 0 ? (
-            <div className="micro-copy">
-              {monthEntries.map(([month, count]) => `${month}: ${count}`).join(" · ")}
-            </div>
+          <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+            <KpiCardTitle icon={CalendarIcon} tone="success">
+              {shippedRange === "ytd" ? "Shipped year-to-date" : "Shipped, last 15 days"}
+            </KpiCardTitle>
+            <select
+              value={shippedRange}
+              onChange={(e) => setShippedRange(e.target.value as ShippedRange)}
+              style={{ padding: "0.2rem 0.4rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)", fontSize: "0.75rem" }}
+              aria-label="Shipped summary range"
+            >
+              <option value="ytd">Year to date</option>
+              <option value="last15">Last 15 days</option>
+            </select>
+          </div>
+          <div style={{ fontSize: "2rem", fontWeight: 700, marginTop: "0.5rem" }}>
+            {shippedRange === "ytd" ? data.shippedYtd.total : data.shippedLast15Days.total}
+          </div>
+          {shippedRange === "ytd" ? (
+            monthEntries.length > 0 ? (
+              <div className="micro-copy">
+                {monthEntries.map(([month, count]) => `${month}: ${count}`).join(" · ")}
+              </div>
+            ) : (
+              <div className="micro-copy">No shipments recorded yet.</div>
+            )
           ) : (
-            <div className="micro-copy">No shipments recorded yet.</div>
+            <div className="micro-copy">Since {formatDateMMDDYYYY(data.shippedLast15Days.sinceDateKey)}</div>
           )}
+        </div>
+
+        <div className="card">
+          <KpiCardTitle icon={PackageIcon} tone="accent">Urns shipped, last 14 days</KpiCardTitle>
+          <div style={{ fontSize: "2rem", fontWeight: 700, marginTop: "0.5rem" }}>{data.urnsShippedLast14Days.total}</div>
+          <div className="micro-copy">Since {formatDateMMDDYYYY(data.urnsShippedLast14Days.sinceDateKey)} — excludes orders whose Remarks mention a book or medallion.</div>
         </div>
 
         <div className="card">

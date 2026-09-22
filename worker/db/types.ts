@@ -149,6 +149,53 @@ export interface OrdersTable {
   // (Milestone 7 isn't built). NULL means nobody has set it yet.
   invoice_sent: "YES" | "NO" | null;
 
+  // Reversible "soft delete" (migration 0011) — deleted_at IS NOT NULL means
+  // the order is hidden from every normal staff view (For Shipping/Shipped/
+  // Removed-Cancelled, Dashboard counts, the customer /track lookup,
+  // auto-link/batching candidate queries) but not actually destroyed;
+  // restorable from the Deleted Orders admin page. Separate from the
+  // existing, permanent, ADMIN-only hard DELETE endpoint. Generated<> (like
+  // created_at/updated_at above) rather than a plain nullable type, unlike
+  // every other nullable order field in this interface — deliberately, since
+  // this is metadata bolted on after the fact that no order-creation path
+  // (CET import, Masterlist backfill, ...) should ever need to set; SQLite
+  // already defaults an omitted nullable column to NULL with no explicit
+  // DEFAULT clause needed, so this just reflects real insert behavior.
+  deleted_at: Generated<string | null>;
+  deleted_by: Generated<string | null>;
+  deleted_reason: Generated<string | null>;
+  // 'DELETED' (Delete button — hidden everywhere, restorable from Deleted
+  // Orders) vs 'CANCELLED' (Cancel button — same reversible mechanism, but
+  // surfaced in Shipments' existing Removed/Cancelled tab instead, per
+  // explicit user instruction not to invent a second "cancelled" concept
+  // living apart from the one already there). Migration 0012.
+  soft_delete_kind: Generated<"DELETED" | "CANCELLED" | null>;
+
+  // Non-null (the 2-letter state code) while this order was imported for a
+  // state with no active hold_rules row yet — blocks it from ever shipping
+  // (both the midnight release Cron and the manual Hold/Release dropdown
+  // check this) until an admin sets that state's hold period, at which
+  // point it's cleared back to null and the order's real hold_days_applied/
+  // eligible_ship_at/hold_rule_id get computed for the first time. Same
+  // Generated<> reasoning as the soft-delete columns above: only the CET
+  // import path (worker/routes/imports.ts) and the hold-rule-resolution
+  // endpoint (worker/routes/admin/holdRules.ts) ever need to think about
+  // this column; every other order-creation path can safely omit it.
+  // Migration 0013.
+  pending_hold_rule_state: Generated<string | null>;
+
+  // Manual per-order correction for the Shipped tab's Combined/Individual
+  // column, set only by the new "Add Order" page (worker/routes/orders.ts,
+  // POST /orders) when staff override the live-detected suggestion. Same
+  // Generated<> reasoning as the soft-delete/pending-hold-rule columns
+  // above — every other order-creation path (CET import, Masterlist
+  // backfill) can safely omit it and gets NULL, which means "keep
+  // computing this live" (worker/routes/shipmentsDashboard.ts's existing
+  // tracking-number-sharing / address+name+day logic, unchanged).
+  // Deliberately NOT consulted by shippingBatches.ts's real report-
+  // generation grouping — see migrations/0018_order_combined_override.sql.
+  combined_override: Generated<"COMBINED" | "INDIVIDUAL" | null>;
+
   created_at: Generated<ISODate>;
   updated_at: Generated<ISODate>;
 }
@@ -196,6 +243,12 @@ export interface ShippingBatchesTable {
   voided_at: string | null;
   voided_by: string | null;
   void_reason: string | null;
+  // 'RESERVED' (default, migration 0019): a real batch that reserved
+  // READY_TO_SHIP orders (order_status -> BATCHED). 'TODAYS_SHIPPED': an
+  // on-demand log entry for a "today's already-shipped orders" report
+  // download (worker/routes/shippingBatches.ts's todays-report path) —
+  // never touches orders.order_status/active_shipping_batch_id at all.
+  source: Generated<"RESERVED" | "TODAYS_SHIPPED">;
 }
 
 export interface ShippingBatchOrdersTable {
@@ -213,7 +266,11 @@ export interface ReportFilesTable {
   // instead, since this categorization has already changed once.
   template_key: ReportTemplateKey | (string & {});
   version: Generated<number>;
-  format: "XLSX" | "CSV";
+  // Free TEXT column at the DB layer (see migration 0019) — "XLSX" is the
+  // historical value on rows generated before 2026-09-15; new rows are
+  // always "XLS" (real bulk-shipping reports switched to the older BIFF8
+  // format since Odoo can't read the newer OOXML one).
+  format: "XLSX" | "XLS" | "CSV";
   storage_location: string;
   checksum: string;
   row_count: Generated<number>;
@@ -275,13 +332,15 @@ export interface ShipmentEventsTable {
 export interface InvoicesTable {
   id: string;
   invoice_number: string;
-  contract_number: string;
+  contract_number: string | null;
   order_id: string | null;
   invoice_date: string | null;
   amount: number | null;
   currency: Generated<string>;
   source_import_batch_id: string | null;
   reconciliation_status: Generated<"PENDING" | "MATCHED" | "DISCREPANCY" | "RESOLVED">;
+  odoo_record_id: number | null;
+  match_confidence: "CONFIRMED" | "SUGGESTED" | "UNMATCHED" | null;
   created_at: Generated<ISODate>;
 }
 
@@ -439,6 +498,17 @@ export interface JobRunsTable {
   last_detail: string | null;
 }
 
+/**
+ * One-row cache of the Home/Dashboard summary payload (migration 0016).
+ * Recomputed lazily when older than its TTL — see worker/routes/dashboard.ts
+ * for why it is not refreshed on the Cron instead.
+ */
+export interface DashboardCacheTable {
+  id: string;
+  payload: string;
+  computed_at: string;
+}
+
 export interface Database {
   users: UsersTable;
   sessions: SessionsTable;
@@ -466,6 +536,7 @@ export interface Database {
   smart_charges: SmartChargesTable;
   smart_access_sessions: SmartAccessSessionsTable;
   smart_access_login_attempts: SmartAccessLoginAttemptsTable;
+  dashboard_cache: DashboardCacheTable;
 }
 
 export type User = Selectable<UsersTable>;

@@ -30,16 +30,6 @@ export function HomeIcon(props: SVGProps<SVGSVGElement>) {
   );
 }
 
-export function ShipmentsIcon(props: SVGProps<SVGSVGElement>) {
-  return (
-    <Svg {...props}>
-      <path d="M3.5 6.5 10 3l6.5 3.5v7L10 17l-6.5-3.5z" />
-      <path d="M3.5 6.5 10 10l6.5-3.5" />
-      <path d="M10 10v7" />
-    </Svg>
-  );
-}
-
 export function ReportHistoryIcon(props: SVGProps<SVGSVGElement>) {
   return (
     <Svg {...props}>
@@ -187,6 +177,66 @@ export function LocationPinIcon(props: SVGProps<SVGSVGElement>) {
     <Svg {...props}>
       <path d="M10 17s5.5-5.1 5.5-9A5.5 5.5 0 0 0 4.5 8c0 3.9 5.5 9 5.5 9z" />
       <circle cx="10" cy="8" r="2" />
+    </Svg>
+  );
+}
+
+export function TrashIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M4.5 6h11" />
+      <path d="M8 6V4.5h4V6" />
+      <path d="M5.5 6 6.2 16A1 1 0 0 0 7.2 17h5.6a1 1 0 0 0 1-0.9L14.5 6" />
+      <path d="M8.5 9v5M11.5 9v5" />
+    </Svg>
+  );
+}
+
+export function RestoreIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M4.5 8A5.75 5.75 0 1 1 5 12.5" />
+      <path d="M4.5 4v4h4" />
+    </Svg>
+  );
+}
+
+export function CancelIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <circle cx="10" cy="10" r="6.5" />
+      <path d="M7.2 7.2l5.6 5.6" />
+    </Svg>
+  );
+}
+
+// Disclosure indicator for the sidebar's expandable nav groups (see
+// SidebarNavGroup.tsx) — small on purpose, meant to sit at the end of a
+// nav row rather than stand alone.
+export function InvoiceIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M6 2.5h6l2.5 2.5V17a.5.5 0 0 1-.5.5H6a.5.5 0 0 1-.5-.5V3a.5.5 0 0 1 .5-.5z" />
+      <path d="M12 2.5V5a.5.5 0 0 0 .5.5H15" />
+      <path d="M10 8v5M8.25 9.25a1.5 1.5 0 0 1 1.5-1.25h.5a1.5 1.5 0 0 1 0 3h-1a1.5 1.5 0 0 0 0 3h.5a1.5 1.5 0 0 0 1.5-1.25" />
+    </Svg>
+  );
+}
+
+export function ChevronDownIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg width="0.85rem" height="0.85rem" {...props}>
+      <path d="M5 7.5 10 12.5 15 7.5" />
+    </Svg>
+  );
+}
+
+// "View full text" trigger for a cell whose content is clipped by its own
+// fixed width (e.g. Remarks) — a small expand/diagonal-arrows glyph.
+export function ExpandIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg width="0.85rem" height="0.85rem" {...props}>
+      <path d="M7.5 3H3v4.5M12.5 17H17v-4.5M3 3l5.5 5.5M17 17l-5.5-5.5" />
     </Svg>
   );
 }
