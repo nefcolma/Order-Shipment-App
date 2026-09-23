@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import type { Kysely } from "kysely";
+import { zipSync } from "fflate";
 import { getDb } from "../db/client";
 import { runAtomicBatch } from "../db/batch";
 import { uploadFile, downloadFile, sha256Hex, buildStorageKey } from "../lib/storage";
@@ -662,6 +663,50 @@ shippingBatchesRoutes.get("/:batchId", async (c) => {
 
   const reports = await db.selectFrom("report_files").selectAll().where("shipping_batch_id", "=", batchId).execute();
   return c.json({ ...batch, reports });
+});
+
+// 2026-09-23: reintroduced (removed on 2026-08-24 per explicit request, in
+// favor of individual downloads only) — not to replace individual
+// downloads, but *alongside* them, specifically for the "download all"
+// convenience click. Multiple auto-triggered `<a download>` clicks from one
+// button click hit Chrome's real "automatic multiple downloads" block —
+// confirmed live in the Browser pane (server correctly served all 4 files,
+// the browser only let the first one through) — and no client-side trick
+// can reliably bypass that; only a single download (this ZIP) or a
+// separate real click per file (the individual buttons, unchanged) can.
+// Works for both a real reserved batch and a persisted TODAYS_SHIPPED one,
+// since both have real report_files rows backed by real R2 objects by the
+// time this is ever called.
+shippingBatchesRoutes.get("/:batchId/reports/download-all", async (c) => {
+  const db = getDb(c.env.DB);
+  const batchId = c.req.param("batchId");
+  if (!batchId) return c.json({ error: "INVALID_INPUT" }, 400);
+
+  const batch = await db.selectFrom("shipping_batches").selectAll().where("id", "=", batchId).executeTakeFirst();
+  if (!batch) return c.json({ error: "NOT_FOUND" }, 404);
+
+  const reports = await db.selectFrom("report_files").selectAll().where("shipping_batch_id", "=", batchId).execute();
+  if (reports.length === 0) return c.json({ error: "NO_REPORTS" }, 404);
+
+  const entries: Record<string, Uint8Array> = {};
+  for (const report of reports) {
+    const object = await downloadFile(c.env.FILES, report.storage_location);
+    if (!object) return c.json({ error: "FILE_MISSING", message: `Missing report file: ${report.template_key}` }, 404);
+    const isLegacyXlsx = report.format === "XLSX";
+    const bytes = new Uint8Array(await object.arrayBuffer());
+    entries[`${report.template_key}.${isLegacyXlsx ? "xlsx" : "xls"}`] = bytes;
+  }
+
+  // level: 0 — the XLSX/XLS contents are already compressed internally, so
+  // re-compressing here just spends CPU for no size benefit (same reasoning
+  // already used the one other time this app zipped report files).
+  const zipped = zipSync(entries, { level: 0 });
+  return new Response(zipped, {
+    headers: {
+      "Content-Type": "application/zip",
+      "Content-Disposition": `attachment; filename="${batch.batch_number}.zip"`,
+    },
+  });
 });
 
 shippingBatchesRoutes.get("/:batchId/reports/:reportFileId/download", async (c) => {

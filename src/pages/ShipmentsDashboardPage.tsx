@@ -272,6 +272,13 @@ export default function ShipmentsDashboardPage() {
   const [generating, setGenerating] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
   const [generateNotice, setGenerateNotice] = useState<string | null>(null);
+  // 2026-09-23: real report files no longer auto-download themselves — see
+  // downloadReady's own doc comment where it's set, below.
+  const [downloadReady, setDownloadReady] = useState<{
+    zipUrl: string;
+    zipFilename: string;
+    files: { key: string; label: string; url: string; filename: string }[];
+  } | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [marking, setMarking] = useState(false);
@@ -309,7 +316,7 @@ export default function ShipmentsDashboardPage() {
   // the same way selectTodaysOrders itself decides what to select, so the
   // message can never disagree with what clicking the button would do.
   const todaysEligibleCount = (filteredForShipping ?? []).filter(
-    (r) => isBulkSelectable(r) && r.daysBeforeShipping === 0,
+    (r) => isBulkSelectable(r) && r.daysBeforeShipping <= 0,
   ).length;
 
   // Search is debounced so typing doesn't fire a request per keystroke;
@@ -388,33 +395,27 @@ export default function ShipmentsDashboardPage() {
     };
   }, [activeTab, debouncedSearch, forShipping, shipped, removedCancelled]);
 
-  // Individual downloads, one <a download> click per report file, staggered
-  // slightly — per explicit user preference for separate files over a ZIP.
-  // Note: some browsers show a one-time "this site wants to download
-  // multiple files" prompt on the 2nd+ file; clicking Allow lets every file
-  // after that come through normally for this site.
-  function downloadReportsIndividually(batchId: string, reports: { id: string; template_key: string }[], businessDate: string) {
-    reports.forEach((report, i) => {
-      setTimeout(() => {
-        const a = document.createElement("a");
-        a.href = `/api/v1/shipping-batches/${batchId}/reports/${report.id}/download`;
-        a.download = `${report.template_key}_${businessDate}.xlsx`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-      }, i * 250);
-    });
-  }
-
-  // The actual generate-and-download call, now optionally scoped to a
-  // staff-approved subset of the eligible orders (the preview/deselect
-  // flow below). Only closes the preview modal on success — a failed
-  // approved-generate leaves it open with the error visible so the user
-  // doesn't have to re-pick their selection from scratch.
+  // The actual generate call, now optionally scoped to a staff-approved
+  // subset of the eligible orders (the preview/deselect flow below). Only
+  // closes the preview modal on success — a failed approved-generate leaves
+  // it open with the error visible so the user doesn't have to re-pick
+  // their selection from scratch.
+  //
+  // 2026-09-23: no longer auto-fires the file downloads itself. A prior
+  // version looped `<a download>` clicks with a short setTimeout stagger —
+  // confirmed live in the Browser pane that Chrome's real "automatic
+  // multiple downloads" protection let the *first* file through and
+  // silently dropped the rest, even though the server generated and served
+  // every one correctly. No client-side trick reliably works around that;
+  // only a real, separate user click per download can. So this now just
+  // stores what's ready (see downloadReady) and renders real buttons —
+  // one ZIP (a single download, so it can never be blocked) plus one real
+  // button per file.
   async function runGenerate(approvedOrderIds?: string[]) {
     setGenerating(true);
     setGenerateError(null);
     setGenerateNotice(null);
+    setDownloadReady(null);
     try {
       const batch = await api.post<{ id: string; reused?: boolean; reusedMessage?: string; skippedNoLongerEligibleCount?: number }>(
         "/shipping-batches",
@@ -426,7 +427,6 @@ export default function ShipmentsDashboardPage() {
       if (detail.reports.length === 0) {
         setGenerateNotice("No report files were generated — there may be nothing eligible to ship right now.");
       } else {
-        downloadReportsIndividually(batch.id, detail.reports, detail.business_date);
         const skippedNote =
           batch.skippedNoLongerEligibleCount && batch.skippedNoLongerEligibleCount > 0
             ? ` ${batch.skippedNoLongerEligibleCount} approved order(s) were no longer eligible and were skipped.`
@@ -434,8 +434,18 @@ export default function ShipmentsDashboardPage() {
         setGenerateNotice(
           batch.reused
             ? (batch.reusedMessage ?? "This report was generated previously — it doesn't include new orders.")
-            : `Downloading ${detail.reports.length} report file(s), dated ${detail.business_date}. If your browser asks to allow multiple downloads, choose Allow.${skippedNote}`,
+            : `${detail.reports.length} report file(s) ready, dated ${detail.business_date}.${skippedNote}`,
         );
+        setDownloadReady({
+          zipUrl: `/api/v1/shipping-batches/${batch.id}/reports/download-all`,
+          zipFilename: `${detail.batch_number}.zip`,
+          files: detail.reports.map((r) => ({
+            key: r.id,
+            label: r.template_key,
+            url: `/api/v1/shipping-batches/${batch.id}/reports/${r.id}/download`,
+            filename: `${r.template_key}_${detail.business_date}.xls`,
+          })),
+        });
       }
       setPreviewOpen(false);
       load();
@@ -460,13 +470,21 @@ export default function ShipmentsDashboardPage() {
     setGenerating(true);
     setGenerateError(null);
     setGenerateNotice(null);
+    setDownloadReady(null);
     try {
       // Logs this download into Report History (one row per business date,
       // updated in place on a repeat click the same day) before actually
       // fetching the files — added 2026-09-15, since this whole path used
       // to be a pure read with no DB/R2 writes at all, silently leaving
-      // Report History stale once it became the button's common case.
-      await api.post("/shipping-batches/todays-report/persist", {});
+      // Report History stale once it became the button's common case. Also
+      // what makes the ZIP link below work — persist is what actually
+      // writes real R2 objects for this batch (worker/routes/
+      // shippingBatches.ts's download-all endpoint reads those, not the
+      // pure-read /todays-report/:templateKey generator).
+      const persisted = await api.post<{ batchId: string; businessDate: string; totalOrders: number }>(
+        "/shipping-batches/todays-report/persist",
+        {},
+      );
 
       const manifest = await api.get<{
         businessDate: string;
@@ -475,24 +493,23 @@ export default function ShipmentsDashboardPage() {
         files: { templateKey: string; rowCount: number }[];
       }>("/shipping-batches/todays-report");
 
-      manifest.files.forEach((file, i) => {
-        setTimeout(() => {
-          const a = document.createElement("a");
-          a.href = `/api/v1/shipping-batches/todays-report/${file.templateKey}`;
-          a.download = `${file.templateKey}_${manifest.businessDate}.xls`;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-        }, i * 250);
-      });
-
       const skippedNote =
         manifest.skippedUncategorizedCount > 0
           ? ` ${manifest.skippedUncategorizedCount} order(s) without a Smart/Legacy category were left out.`
           : "";
       setGenerateNotice(
-        `Downloading 4 report file(s) for ${manifest.totalOrders} order(s) marked shipped today (${manifest.businessDate}). If your browser asks to allow multiple downloads, choose Allow.${skippedNote}`,
+        `4 report file(s) ready for ${manifest.totalOrders} order(s) marked shipped today (${manifest.businessDate}).${skippedNote}`,
       );
+      setDownloadReady({
+        zipUrl: `/api/v1/shipping-batches/${persisted.batchId}/reports/download-all`,
+        zipFilename: `TodaysShipped_${manifest.businessDate}.zip`,
+        files: manifest.files.map((f) => ({
+          key: f.templateKey,
+          label: f.templateKey,
+          url: `/api/v1/shipping-batches/todays-report/${f.templateKey}`,
+          filename: `${f.templateKey}_${manifest.businessDate}.xls`,
+        })),
+      });
       load();
     } catch (err) {
       setGenerateError(err instanceof ApiError ? err.message : "Could not generate today's shipment reports.");
@@ -501,17 +518,24 @@ export default function ShipmentsDashboardPage() {
     }
   }
 
-  // "Generate & download reports":
-  //  - if there ARE unbatched READY_TO_SHIP orders, open the review-and-
-  //    deselect step first (added per explicit request) so staff can catch
-  //    an order that shouldn't ship today before it's actually batched;
-  //  - otherwise (the normal case) just download the 4 files for what was
-  //    actually shipped today.
+  // "Generate & download reports" always covers what was actually shipped
+  // today — this used to skip that entirely whenever any unbatched
+  // READY_TO_SHIP order existed (opening the reservation preview instead),
+  // which silently left Report History with no entry for a real day's
+  // shipping the moment even one stray ready-to-batch order was sitting
+  // around (2026-09-23 real report: 55 orders shipped, 1 unrelated order
+  // ready to batch, zero Report History rows for the day). The two are
+  // independent concerns now — reserving ready-to-batch orders into a
+  // future batch is its own explicit action, see handleReserveReadyToBatch.
   async function handleGenerateAndDownload() {
-    if (readyToBatchCount === 0) {
-      await downloadTodaysShipmentReports();
-      return;
-    }
+    await downloadTodaysShipmentReports();
+  }
+
+  // Separate, explicit action for the rarer case of real unbatched
+  // READY_TO_SHIP orders (not yet physically shipped) that need reserving
+  // into a batch report ahead of time — opens the same review-and-deselect
+  // step as before, just no longer gates what the main button above does.
+  function handleReserveReadyToBatch() {
     setGenerateError(null);
     setGenerateNotice(null);
     setPreviewOpen(true);
@@ -544,18 +568,17 @@ export default function ShipmentsDashboardPage() {
     });
   }
 
-  // 2026-09-22: narrowed per explicit real-production report — the old
-  // "daysBeforeShipping <= 0" rule (due today OR overdue) was scooping up
-  // genuinely Hold-badged rows too (e.g. the preserved historical book/urn
-  // holds, which sit at very negative days but display "Hold", not
-  // "Awaiting Shipment" — they're deliberately not auto-releasable and
-  // need individual review, not a bulk "ship today" sweep). "Today's
-  // orders" now means exactly what it says: badge is "Awaiting Shipment"
-  // (never "Hold", overdue or manually re-held) AND daysBeforeShipping is
-  // exactly 0 — not overdue, not future-dated.
+  // 2026-09-23: revised again per explicit rule change — a real overdue
+  // order that's still genuinely "Awaiting Shipment" (never flipped to
+  // Hold) should ship as soon as possible, not be excluded just for being
+  // overdue rather than exactly due today. So this is back to including
+  // every day-<=-0 row — due today AND overdue — but isBulkSelectable
+  // still excludes anything Hold-badged (the preserved historical holds,
+  // or a deliberately re-held order), which is the one restriction that
+  // actually matters: never bulk-sweep a Hold row, regardless of date.
   function selectTodaysOrders() {
     const todays = (filteredForShipping ?? []).filter(
-      (r) => isBulkSelectable(r) && r.daysBeforeShipping === 0,
+      (r) => isBulkSelectable(r) && r.daysBeforeShipping <= 0,
     );
     setSelectedIds(new Set(todays.map((r) => r.id)));
   }
@@ -635,18 +658,16 @@ export default function ShipmentsDashboardPage() {
           )}
           {activeTab === "shipped" && (
             <>
-              <span
-                className="ui-label"
-                title={
-                  readyToBatchCount > 0
-                    ? "Orders with status 'Awaiting Shipment' that aren't already reserved in a batch"
-                    : "No orders waiting to be batched — the button downloads the 4 reports for orders marked shipped today"
-                }
-              >
-                {readyToBatchCount > 0
-                  ? `${readyToBatchCount} order(s) ready to batch`
-                  : "Reports cover orders shipped today"}
-              </span>
+              {readyToBatchCount > 0 && (
+                <>
+                  <span className="ui-label" title="Orders with status 'Awaiting Shipment' that aren't already reserved in a batch">
+                    {readyToBatchCount} order(s) ready to batch
+                  </span>
+                  <button type="button" className="btn" onClick={handleReserveReadyToBatch} disabled={generating}>
+                    Reserve into a batch
+                  </button>
+                </>
+              )}
               <button type="button" className="btn btn-primary" onClick={handleGenerateAndDownload} disabled={generating}>
                 {generating ? "Generating…" : "Generate & download reports"}
               </button>
@@ -683,7 +704,7 @@ export default function ShipmentsDashboardPage() {
             {filteredForShipping && todaysEligibleCount === 0 && (
               <span
                 className="ui-label"
-                title="No row is currently badged 'Awaiting Shipment' with Days before shipping = 0 — nothing for this button to select right now."
+                title="No row is currently badged 'Awaiting Shipment' due today or overdue — nothing for this button to select right now."
               >
                 No orders ready to select today
               </span>
@@ -692,7 +713,7 @@ export default function ShipmentsDashboardPage() {
               type="button"
               className="btn"
               onClick={selectTodaysOrders}
-              title="Selects only Awaiting Shipment rows due exactly today (Days before shipping = 0) — never a Hold row."
+              title="Selects Awaiting Shipment rows due today or overdue — never a Hold row."
             >
               Select Today's Orders
             </button>
@@ -709,6 +730,19 @@ export default function ShipmentsDashboardPage() {
       {SYNC_TABS.includes(activeTab) && syncNotice && <div className="banner banner-success">{syncNotice}</div>}
       {activeTab === "shipped" && generateError && <div className="banner banner-error">{generateError}</div>}
       {activeTab === "shipped" && generateNotice && <div className="banner banner-success">{generateNotice}</div>}
+      {activeTab === "shipped" && downloadReady && (
+        <div className="banner banner-success row" style={{ flexWrap: "wrap", alignItems: "center" }}>
+          <span>Click to download:</span>
+          <a className="btn btn-primary" href={downloadReady.zipUrl} download={downloadReady.zipFilename}>
+            Download all (ZIP)
+          </a>
+          {downloadReady.files.map((f) => (
+            <a key={f.key} className="btn" href={f.url} download={f.filename}>
+              {f.label}
+            </a>
+          ))}
+        </div>
+      )}
 
       {error && (
         <div className="error-state">

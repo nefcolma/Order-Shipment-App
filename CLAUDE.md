@@ -7432,3 +7432,99 @@ exactly today and confirmed the legend disappeared with no other layout
 change. `npm run typecheck` (all 3 configs), `npx vitest run` (141 tests,
 unchanged — pure derived-JSX addition), `npm run build` all clean. Test
 data and the temp local account deleted afterward.
+
+## Real production bug: "Generate & download reports" silently lost today's shipped-orders report whenever a stray ready-to-batch order also existed; "Select Today's Orders" widened back to include overdue rows; multi-file downloads switched from auto-triggered loops to a real ZIP + real per-file buttons (2026-09-23)
+
+Three items, one message, three real screenshots (For Shipping rows at
+-1/-2 days still correctly "Awaiting Shipment", Report History missing
+09-23 entirely, and the page header showing "1 order(s) ready to batch").
+
+- **Report History root cause, confirmed against real production data**:
+  55 real orders were marked shipped today via bulk "mark as shipped," but
+  a single, unrelated `READY_TO_SHIP` order (contract `8473000154470`,
+  eligible since 09-17) also sat unbatched — so `readyToBatchCount = 1`,
+  and `handleGenerateAndDownload`'s old `if (readyToBatchCount === 0)`
+  branch sent the click down the **reservation** path (open the preview
+  modal for that 1 order) instead of the **today's-shipped persist**
+  path — meaning the 55 real shipments never got a Report History row at
+  all. These two concerns were never actually mutually exclusive; the old
+  either/or branching just assumed they were. Fixed by making
+  `handleGenerateAndDownload` **always** call `downloadTodaysShipmentReports()`
+  unconditionally, and splitting the reservation flow into its own,
+  always-visible **"Reserve into a batch"** button (shown only when
+  `readyToBatchCount > 0`, opens the same unchanged preview/approve modal)
+  — the two actions can now both be used independently in the same visit,
+  and Report History can never again miss a real day's shipping just
+  because one stray order was also waiting to be batched.
+- **"Select Today's Orders" widened back to `daysBeforeShipping <= 0`**
+  (was narrowed to exactly `0` on 2026-09-22) — explicit correction: a
+  real overdue order that's still genuinely "Awaiting Shipment" (never
+  flipped to Hold) should ship as soon as possible, not be excluded just
+  for being overdue rather than exactly due today. `isBulkSelectable`
+  (the Hold-badge exclusion from the 2026-09-22 fix) is unchanged and
+  still the one real restriction — a Hold-badged row is still never
+  swept in by this shortcut, regardless of date. Also confirmed via a
+  full code audit (no automatic order-status change exists anywhere that
+  flips an "Awaiting Shipment" order to "Hold" based on it going
+  overdue — the only place a real transition to `ON_HOLD` happens is a
+  staff member's own deliberate action) — the user's separate concern
+  about this was a request to confirm that's true, not a bug to fix.
+- **Real, reproducible browser bug found while re-verifying the fix
+  above, confirmed live in the Browser pane (not just inferred)**:
+  clicking "Generate & download reports" correctly persisted the batch
+  and the server correctly served all 4 report files (confirmed via
+  direct server logs — 4× `200 OK`), but the browser only let the
+  *first* auto-triggered `<a download>` click through and silently
+  dropped the rest — Chrome's real "automatic multiple downloads"
+  protection, which no client-side trick (staggering, `setTimeout`
+  delay, etc.) can reliably bypass; only a single download, or a
+  separate genuine user click per file, is immune to it. This exact
+  concern was flagged (but only partially addressed, with a warning
+  message) back on 2026-08-24, and evidently still bites in practice.
+  - Asked the user directly rather than re-guessing: reintroduce the
+    single-ZIP download (removed 2026-08-24 per explicit preference for
+    individual files) as an *additional*, not replacement, option — one
+    real click, one real download, so it can never be blocked — while
+    the individual per-file downloads stay real `.xls` files, unchanged.
+    Confirmed and built.
+  - **New shared `GET /shipping-batches/:batchId/reports/download-all`**
+    (`worker/routes/shippingBatches.ts`, `fflate` reinstalled as a real
+    dependency) zips a batch's real R2-stored report files together
+    (`level: 0` — the XLSX/XLS contents are already compressed, so
+    re-compressing spends CPU for no size benefit) — works for *both* a
+    real reservation-based batch and a persisted `TODAYS_SHIPPED` one,
+    since both have real `report_files` rows backed by real R2 objects
+    by the time this is ever reachable.
+  - **Frontend**: `runGenerate` (the reservation/preview-approve flow)
+    and `downloadTodaysShipmentReports` (the default, common path) no
+    longer auto-fire any downloads at all — both now populate a shared
+    `downloadReady` state and render a small results panel: a primary
+    "Download all (ZIP)" link plus one real button per file, all genuine
+    `<a href download>` elements the user clicks themselves. The panel
+    persists across clicks (clicking the ZIP no longer dismisses it) so
+    a person can grab the ZIP *and* one specific file without having to
+    regenerate. `ReportHistoryPage.tsx`'s own "Download all reports"
+    button (which had the identical staggered-loop bug, already flagged
+    in this doc's own 2026-08-24 note) now points at the same ZIP
+    endpoint directly — its 4 individual per-report buttons were already
+    real, separate clicks and didn't need to change.
+
+Verified end-to-end in a real browser against local D1, reproducing the
+exact real production shape (1 order shipped today + 1 unrelated
+ready-to-batch order): clicking "Generate & download reports" now
+correctly creates/updates a `TODAYS_SHIPPED` batch for today regardless
+of `readyToBatchCount`, confirmed via a direct D1 read; "Reserve into a
+batch" still opens the same real preview modal for the 1 separate order;
+the results panel correctly renders and persists after each click;
+downloaded and inspected the actual ZIP (`unzip -l` + `file`) — confirmed
+4 genuine BIFF8 `.xls` files inside, correctly named; confirmed Report
+History correctly lists the new batch with the right order count;
+confirmed Report History's own "Download all reports" hits the same ZIP
+endpoint (`200 OK` via server logs). Re-tested "Select Today's Orders"
+with a Hold-badged vencido row alongside several negative-day "Awaiting
+Shipment" rows — confirmed all the Awaiting-Shipment rows (including
+every negative-day one) get selected, the Hold row does not. `npm run
+typecheck` (all 3 configs), `npx vitest run` (141 tests, unchanged —
+this pass is UI/route wiring with no new pure-function branch worth a
+unit test), `npm run build` all clean. All synthetic test data and both
+temp local accounts deleted afterward.

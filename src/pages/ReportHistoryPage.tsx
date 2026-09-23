@@ -68,13 +68,20 @@ export default function ReportHistoryPage() {
     a.remove();
   }
 
-  // Individual files, staggered slightly, per explicit user preference over
-  // a single ZIP — some browsers show a one-time "allow multiple downloads"
-  // prompt after the first file; choosing Allow lets the rest through.
+  // 2026-09-23: reverted from a staggered individual-file loop back to a
+  // real ZIP — that loop hit Chrome's actual "automatic multiple downloads"
+  // block (confirmed live: the server served every file, the browser only
+  // let the first one through, no code-side workaround exists for that).
+  // A single ZIP is one real download, so it can never be blocked. The
+  // individual per-file buttons below are untouched — each is its own real
+  // click, already immune to this for the same reason.
   function downloadAll(d: BatchDetail) {
-    d.reports.forEach((report, i) => {
-      setTimeout(() => downloadReport(d.id, report.id, report.template_key, d.business_date), i * 250);
-    });
+    const a = document.createElement("a");
+    a.href = `/api/v1/shipping-batches/${d.id}/reports/download-all`;
+    a.download = `${d.batch_number}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
   }
 
   async function handleVoid(batchId: string) {
