@@ -240,3 +240,62 @@ export function ExpandIcon(props: SVGProps<SVGSVGElement>) {
     </Svg>
   );
 }
+
+// Show / hide password toggle (PasswordInput).
+export function EyeIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M1.5 10S4.5 4.5 10 4.5 18.5 10 18.5 10 15.5 15.5 10 15.5 1.5 10 1.5 10Z" />
+      <circle cx="10" cy="10" r="2.5" />
+    </Svg>
+  );
+}
+
+export function EyeOffIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M3 3l14 14" />
+      <path d="M8.2 4.8A8.6 8.6 0 0 1 10 4.5C15.5 4.5 18.5 10 18.5 10a15 15 0 0 1-2.6 3.2" />
+      <path d="M5.6 6.2A15.2 15.2 0 0 0 1.5 10S4.5 15.5 10 15.5a8.4 8.4 0 0 0 3.3-.7" />
+      <path d="M8.4 8.4a2.5 2.5 0 0 0 3.2 3.2" />
+    </Svg>
+  );
+}
+
+
+// Edit (pencil) — the "edit address" button in the Shipments tables.
+export function PencilIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg width="0.85rem" height="0.85rem" {...props}>
+      <path d="M12.8 3.7a1.6 1.6 0 0 1 2.3 0l1.2 1.2a1.6 1.6 0 0 1 0 2.3L7.5 16H4v-3.5z" />
+      <path d="M11.2 5.3l3.5 3.5" />
+    </Svg>
+  );
+}
+
+// Light / dark / follow-the-system (ThemeToggle).
+export function SunIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <circle cx="10" cy="10" r="3.2" />
+      <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M4.7 15.3l1.4-1.4M13.9 6.1l1.4-1.4" />
+    </Svg>
+  );
+}
+
+export function MoonIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M16.5 11.8A6.6 6.6 0 0 1 8.2 3.5a6.6 6.6 0 1 0 8.3 8.3z" />
+    </Svg>
+  );
+}
+
+export function MonitorIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <rect x="2.5" y="3.5" width="15" height="10" rx="1.5" />
+      <path d="M7 17h6M10 13.5V17" />
+    </Svg>
+  );
+}

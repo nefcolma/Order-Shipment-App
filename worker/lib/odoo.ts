@@ -1,9 +1,8 @@
-// Minimal read-only Odoo JSON-RPC client — only what the Inventory page
-// needs (worker/routes/inventory.ts): authenticate, then read a
-// product.template's on-hand stock. No write methods exist here on
-// purpose; this integration has never been asked to change anything in
-// Odoo, only to display a number, so there's nothing to accidentally
-// call. Credentials (worker/env.ts's ODOO_URL/ODOO_DB/ODOO_USERNAME/
+// Minimal read-only Odoo JSON-RPC client — what the Inventory page
+// (worker/routes/inventory.ts) and the Invoices sync need: authenticate, then
+// read. No write methods exist here on purpose, and since 2026-10-19 a
+// method allowlist (READ_ONLY_ODOO_METHODS, below) makes writing impossible
+// even by mistake. Credentials (worker/env.ts's ODOO_URL/ODOO_DB/ODOO_USERNAME/
 // ODOO_API_KEY) are passed in per-call from the caller's `c.env` — this
 // file never reads them from anywhere else, and nothing here ever
 // returns them to the frontend.
@@ -18,6 +17,37 @@ export interface OdooConfig {
 export class OdooError extends Error {
   constructor(message: string) {
     super(`Odoo API error: ${message}`);
+  }
+}
+
+/**
+ * The ONLY Odoo model methods this app may ever call. Added 2026-10-19 ahead of
+ * the Billing section: the API key in ODOO_API_KEY belongs to a user with full
+ * Accounting-Advisor / Sales-Administrator rights (checked read-only on
+ * 2026-10-19), so the key itself would allow creating, editing, posting or
+ * deleting real invoices. Until someone decides, explicitly, that this app may
+ * write to Odoo, that must be impossible from the code too — not just
+ * "nothing happens to call it". Every `execute_kw` call goes through
+ * executeKwWithUid below, which refuses anything not on this list BEFORE a
+ * request is made.
+ *
+ * To ever allow a write, add the specific method here in its own reviewed
+ * change (and prefer a separate, restricted Odoo user + a test database first).
+ */
+const READ_ONLY_ODOO_METHODS: ReadonlySet<string> = new Set([
+  "search_read",
+  "read",
+  "search_count",
+  "read_group",
+  "fields_get",
+  "search",
+  "name_search",
+  "name_get",
+]);
+
+export function assertReadOnlyOdooMethod(method: string): void {
+  if (!READ_ONLY_ODOO_METHODS.has(method)) {
+    throw new OdooError(`blocked — "${method}" is not a read-only method. This app is read-only against Odoo (see READ_ONLY_ODOO_METHODS in worker/lib/odoo.ts).`);
   }
 }
 
@@ -72,6 +102,7 @@ export async function authenticate(config: OdooConfig): Promise<number> {
  * uid — for any call site that makes more than one Odoo call per request.
  */
 async function executeKwWithUid<T>(config: OdooConfig, uid: number, model: string, method: string, args: unknown[], kwargs: Record<string, unknown> = {}): Promise<T> {
+  assertReadOnlyOdooMethod(method);
   return jsonRpcCall<T>(config.url, "object", "execute_kw", [config.db, uid, config.apiKey, model, method, args, kwargs]);
 }
 

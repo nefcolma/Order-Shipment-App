@@ -1,4 +1,5 @@
 import { Outlet } from "react-router-dom";
+import ThemeToggle from "./ThemeToggle";
 
 // Purely anonymous shell now — no login/registration exists in this realm
 // any more (see CLAUDE.md's customer-portal decommission note), so there's
@@ -16,6 +17,7 @@ export default function PortalLayout() {
         }}
       >
         <span style={{ fontWeight: 700 }}>Smart Cremation Tracking</span>
+        <ThemeToggle />
       </header>
       <main style={{ padding: "1.5rem", maxWidth: "40rem", margin: "0 auto" }}>
         <Outlet />

@@ -9,9 +9,9 @@ import { isPrimaryState } from "../lib/primaryStates";
 // itself, and "Other" below is the remainder after pending+shipped are
 // subtracted — not a fourth independent series.
 const SERIES: { key: "pending" | "shipped" | "other"; label: string; color: string }[] = [
-  { key: "pending", label: "Pending", color: "var(--color-warning)" },
-  { key: "shipped", label: "Shipped", color: "var(--color-success)" },
-  { key: "other", label: "Other", color: "var(--color-text-muted)" },
+  { key: "pending", label: "Pending", color: "var(--color-fill-warning)" },
+  { key: "shipped", label: "Shipped", color: "var(--color-fill-success)" },
+  { key: "other", label: "Other", color: "var(--color-fill-muted)" },
 ];
 
 const OTHERS_LABEL = "Others";

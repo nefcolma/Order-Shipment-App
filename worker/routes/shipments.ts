@@ -2,12 +2,14 @@ import { Hono } from "hono";
 import type { Kysely } from "kysely";
 import { getDb } from "../db/client";
 import { recordAudit } from "../lib/audit";
-import { getTracker, createTracker, EasyPostError } from "../lib/easypost";
+import { getTracker, createTracker, listTrackersByCode, EasyPostError, type EasyPostTracker } from "../lib/easypost";
+import { pickOriginalTracker } from "../lib/historyRecovery";
 import { applyTrackerSnapshot } from "../lib/shipmentSync";
-import { groupingKey } from "../lib/shipmentGrouping";
+import { findCombinedSiblingShipments } from "../lib/combinedSiblings";
+import { findActiveInvoiceForShipment, describeInvoice } from "../lib/billingGuards";
 import { requireAuth, type AppEnv } from "../middleware/auth";
 import { runAtomicBatch } from "../db/batch";
-import type { Database, Order } from "../db/types";
+import type { Database, Order, Shipment } from "../db/types";
 
 // Mounted at /api/v1/shipments — see orders.ts for shipment *creation*
 // (POST /api/v1/orders/:orderId/shipments), which lives there so this
@@ -172,10 +174,26 @@ export async function applyTrackingNumberToShipment(
 
   if (apiKey) {
     try {
-      const tracker = await createTracker(apiKey, trackingNumber, carrier || undefined);
+      // A label bought through EasyPost already has a tracker with its whole history.
+      // Creating another one for the same number (what typing it on an order used to
+      // do) gives an empty tracker for an old shipment AND a $0.02 TrackerFee, so
+      // reuse the existing one when it has data (2026-10-21). Any failure of this
+      // lookup just falls back to creating a tracker as before.
+      let existing: EasyPostTracker | null = null;
+      try {
+        existing = pickOriginalTracker((await listTrackersByCode(apiKey, trackingNumber)).trackers, null);
+      } catch {
+        existing = null;
+      }
+      const tracker = existing ?? (await createTracker(apiKey, trackingNumber, carrier || undefined));
       await db
         .updateTable("shipments")
-        .set({ provider: "EASYPOST", provider_tracker_id: tracker.id, carrier: tracker.carrier })
+        .set({
+          provider: "EASYPOST",
+          provider_tracker_id: tracker.id,
+          carrier: tracker.carrier,
+          ...(existing?.shipment_id ? { provider_shipment_id: existing.shipment_id } : {}),
+        })
         .where("id", "=", shipmentId)
         .execute();
       const reloaded = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirstOrThrow();
@@ -199,47 +217,6 @@ export async function applyTrackingNumberToShipment(
   return { easypostRegistered, easypostError };
 }
 
-/**
- * Finds other orders that ship *combined* with the given one — same
- * category, same normalized delivery address, same order date (2026-09-14:
- * no longer also same last name — explicit user correction, see
- * groupingKey()'s own doc comment in worker/lib/shipmentGrouping.ts, shared
- * here so this can never drift from that one definition) — and that
- * already have their own shipments row. A combined
- * shipment is physically one package, so it can only ever have one real
- * tracking number; this is how the tracking-number endpoint below finds
- * the sibling shipment(s) to keep in sync rather than letting them
- * silently drift to different numbers.
- */
-async function findCombinedSiblingShipments(db: Kysely<Database>, order: Order) {
-  if (!order.category) return [];
-
-  const candidates = await db
-    .selectFrom("orders")
-    .selectAll()
-    .where("id", "!=", order.id)
-    .where("category", "=", order.category)
-    .where("city", "=", order.city)
-    .where("state", "=", order.state)
-    .where("zip", "=", order.zip)
-    .execute();
-
-  const key = groupingKey(order);
-  const siblingOrders = candidates.filter((o) => groupingKey(o) === key);
-  if (siblingOrders.length === 0) return [];
-
-  const siblingShipments = await db
-    .selectFrom("shipments")
-    .selectAll()
-    .where(
-      "order_id",
-      "in",
-      siblingOrders.map((o) => o.id),
-    )
-    .execute();
-
-  return siblingShipments;
-}
 
 /**
  * Sets (or corrects) a shipment's tracking number — no longer add-only per
@@ -277,6 +254,23 @@ shipmentsRoutes.patch("/:shipmentId/tracking-number", async (c) => {
   // shipment is left untouched, since undoing one mistaken entry
   // shouldn't silently undo a sibling's real shipment too.
   if (!trackingNumber) {
+    // The restricted Billing profile may edit a tracking number but never
+    // un-ship an order (owner's rule: no deleting) — this branch deletes the
+    // shipment and sends the order back to For Shipping.
+    if (c.get("user").access_profile === "BILLING") {
+      return c.json(
+        { error: "FORBIDDEN", message: "Your account can edit a tracking number but can't clear it (that removes the shipment)." },
+        403,
+      );
+    }
+    // A shipment that is on a billing invoice can't be removed from under it.
+    const billed = await findActiveInvoiceForShipment(db, shipmentId);
+    if (billed) {
+      return c.json(
+        { error: "SHIPMENT_BILLED", message: `This shipment is on ${describeInvoice(billed)}. Void or discard that invoice first.` },
+        409,
+      );
+    }
     const eventCount = (
       await db.selectFrom("shipment_events").select(({ fn }) => fn.countAll<number>().as("count")).where("shipment_id", "=", shipmentId).executeTakeFirstOrThrow()
     ).count;
@@ -320,7 +314,7 @@ shipmentsRoutes.patch("/:shipmentId/tracking-number", async (c) => {
   let syncedCombinedCount = 0;
   const order = await db.selectFrom("orders").selectAll().where("id", "=", shipment.order_id).executeTakeFirst();
   if (order) {
-    const siblingShipments = await findCombinedSiblingShipments(db, order);
+    const siblingShipments = await findCombinedSiblingShipments(db, order, shipment);
     for (const sibling of siblingShipments) {
       if (sibling.tracking_number === trackingNumber) continue; // already correct
       await applyTrackingNumberToShipment(

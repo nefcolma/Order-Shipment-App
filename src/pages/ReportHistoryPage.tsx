@@ -1,7 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useAuth } from "../context/AuthContext";
 import { api, ApiError } from "../lib/api";
 import StatusBadge from "../components/StatusBadge";
+import { formatDateMMDDYYYY } from "../lib/dateFormat";
+
+// The list shows this many batches and expands to the whole list on request (2026-10-23).
+const COMPACT_ROWS = 10;
 
 interface Batch {
   id: string;
@@ -36,18 +40,34 @@ export default function ReportHistoryPage() {
   const [voidReason, setVoidReason] = useState("");
   const [voiding, setVoiding] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  // Date filter on the batch's Business Date (both ends inclusive, either can stay empty),
+  // applied by the server before its row cap so it can reach older batches too.
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+  const [showAll, setShowAll] = useState(false);
+  const detailRef = useRef<HTMLDivElement | null>(null);
 
   function loadBatches() {
     setError(false);
+    const query = new URLSearchParams();
+    if (fromDate) query.set("from", fromDate);
+    if (toDate) query.set("to", toDate);
     api
-      .get<Batch[]>("/shipping-batches")
+      .get<Batch[]>(`/shipping-batches${query.size > 0 ? `?${query}` : ""}`)
       .then(setBatches)
       .catch(() => setError(true));
   }
 
   useEffect(() => {
     loadBatches();
-  }, []);
+    setShowAll(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fromDate, toDate]);
+
+  // With the whole list expanded, "View" opens the detail far below the row — bring it into view.
+  useEffect(() => {
+    if (detail) detailRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [detail?.id]);
 
   async function openDetail(batchId: string) {
     setActionError(null);
@@ -120,40 +140,78 @@ export default function ReportHistoryPage() {
           <div className="skeleton" style={{ height: "2rem" }} />
         </div>
       )}
-      {batches && batches.length === 0 && <div className="empty-state">No shipping batches generated yet.</div>}
+      <div className="row" style={{ gap: "1rem", alignItems: "flex-end" }}>
+        <div className="field" style={{ marginBottom: 0 }}>
+          <label>From (Business Date)</label>
+          <input type="date" value={fromDate} max={toDate || undefined} onChange={(e) => setFromDate(e.target.value)} />
+        </div>
+        <div className="field" style={{ marginBottom: 0 }}>
+          <label>To</label>
+          <input type="date" value={toDate} min={fromDate || undefined} onChange={(e) => setToDate(e.target.value)} />
+        </div>
+        {(fromDate || toDate) && (
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              setFromDate("");
+              setToDate("");
+            }}
+          >
+            Clear dates
+          </button>
+        )}
+      </div>
+
+      {batches && batches.length === 0 && (
+        <div className="empty-state">{fromDate || toDate ? "No batches in that date range." : "No shipping batches generated yet."}</div>
+      )}
       {batches && batches.length > 0 && (
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th>Batch #</th>
-              <th>Business Date</th>
-              <th>Status</th>
-              <th>Orders</th>
-              <th>Generated</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {batches.map((b) => (
-              <tr key={b.id}>
-                <td>{b.batch_number}</td>
-                <td>{b.business_date}</td>
-                <td><StatusBadge status={b.status} /></td>
-                <td>{b.order_count}</td>
-                <td>{new Date(b.generated_at).toLocaleString()}</td>
-                <td>
-                  <button type="button" className="btn" onClick={() => openDetail(b.id)}>
-                    View
-                  </button>
-                </td>
+        <>
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Batch #</th>
+                <th>Business Date</th>
+                <th>Status</th>
+                <th>Orders</th>
+                <th>Generated</th>
+                <th></th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {(showAll ? batches : batches.slice(0, COMPACT_ROWS)).map((b) => (
+                <tr key={b.id}>
+                  <td>{b.batch_number}</td>
+                  <td>{formatDateMMDDYYYY(b.business_date)}</td>
+                  <td><StatusBadge status={b.status} /></td>
+                  <td>{b.order_count}</td>
+                  <td>{new Date(b.generated_at).toLocaleString()}</td>
+                  <td>
+                    <button type="button" className="btn" onClick={() => openDetail(b.id)}>
+                      View
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <span className="ui-label">
+              Showing {showAll ? batches.length : Math.min(COMPACT_ROWS, batches.length)} of {batches.length} batch{batches.length === 1 ? "" : "es"}
+              {fromDate || toDate ? " in that date range" : ""}
+            </span>
+            {batches.length > COMPACT_ROWS && (
+              <button type="button" className="btn" onClick={() => setShowAll((v) => !v)}>
+                {showAll ? `Show only the first ${COMPACT_ROWS}` : `Show all ${batches.length}`}
+              </button>
+            )}
+          </div>
+        </>
       )}
 
       {detail && (
-        <div className="card stack">
+        <div className="card stack" ref={detailRef}>
           <div className="row" style={{ justifyContent: "space-between" }}>
             <h3>
               {detail.batch_number} <StatusBadge status={detail.status} />

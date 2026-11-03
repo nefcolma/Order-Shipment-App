@@ -647,9 +647,20 @@ shippingBatchesRoutes.post("/", async (c) => {
   );
 });
 
+// Report History's list. Optional `from` / `to` ("YYYY-MM-DD", inclusive) filter on the
+// batch's business date IN SQL, before the limit — so a date range can reach batches
+// older than the newest ones. The cap was 50 (about two months of daily batches);
+// the page now shows the first 10 and expands to the whole list, so it is 500.
+const BATCH_LIST_LIMIT = 500;
+const BATCH_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
 shippingBatchesRoutes.get("/", async (c) => {
   const db = getDb(c.env.DB);
-  const batches = await db.selectFrom("shipping_batches").selectAll().orderBy("generated_at", "desc").limit(50).execute();
+  const { from, to } = c.req.query();
+  let query = db.selectFrom("shipping_batches").selectAll();
+  if (from && BATCH_DATE_RE.test(from)) query = query.where("business_date", ">=", from);
+  if (to && BATCH_DATE_RE.test(to)) query = query.where("business_date", "<=", to);
+  const batches = await query.orderBy("generated_at", "desc").limit(BATCH_LIST_LIMIT).execute();
   return c.json(batches);
 });
 

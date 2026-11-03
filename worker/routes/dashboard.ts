@@ -1,7 +1,8 @@
+import { ODOO_SYNC_LOCK_JOB } from "../lib/odooSyncLock";
 import { Hono } from "hono";
 import type { Kysely } from "kysely";
 import { getDb } from "../db/client";
-import { currentCentralDateKey } from "../lib/centralTime";
+import { currentCentralDateKey, zonedMidnightToUtc } from "../lib/centralTime";
 import { requireAuth, type AppEnv } from "../middleware/auth";
 import type { Database } from "../db/types";
 
@@ -27,6 +28,15 @@ function isNonUrnItem(specialComments: string | null): boolean {
   if (!specialComments) return false;
   const lower = specialComments.toLowerCase();
   return NON_URN_REMARK_KEYWORDS.some((kw) => lower.includes(kw));
+}
+
+export const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function addDaysToDateKey(dateKey: string, days: number): string {
+  const [y, m, d] = dateKey.split("-").map(Number) as [number, number, number];
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + days);
+  return dt.toISOString().slice(0, 10);
 }
 
 // Extracted so the read-only Smart Access realm (worker/routes/smartAccess.ts)
@@ -72,6 +82,17 @@ export async function buildDashboardPayload(db: Kysely<Database>) {
   // effective dates (shipped_at, or label_created_at when that's null) fall
   // in 2026, so this correctly reads as ~10,247 today instead of 289.
   //
+  // 2026-10-15: "Last 7 days" added next to "Last 15 days", and BOTH are now
+  // calendar-day windows in Central time (today plus the previous N-1 days,
+  // from Central midnight) instead of "now minus N x 24h". The rolling version
+  // moved with the time of day, so it could never be matched against a count a
+  // person makes by looking at calendar days (e.g. logistics' weekly total).
+  // It also matches how the custom-range endpoint below already works.
+  const last7StartKey = addDaysToDateKey(todayKey, -6);
+  const last15StartKey = addDaysToDateKey(todayKey, -14);
+  const last7Start = zonedMidnightToUtc(last7StartKey).toISOString();
+  const last15Start = zonedMidnightToUtc(last15StartKey).toISOString();
+
   // One query covers both views (YTD + last-15-days), same as before. No
   // date WHERE clause on the query itself now — a backfilled row's real
   // shipped_at is null, so filtering "shipped_at >= X" in SQL would just
@@ -80,15 +101,13 @@ export async function buildDashboardPayload(db: Kysely<Database>) {
   // effective date in JS instead. This only runs on a cache-miss (see
   // getCachedDashboardPayload's 10-minute TTL below), so the extra rows
   // read are negligible under Workers Paid.
-  const LAST_15_DAYS_MS = 15 * 24 * 60 * 60 * 1000;
-  const fifteenDaysAgo = new Date(Date.now() - LAST_15_DAYS_MS).toISOString();
   const LAST_14_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
   const fourteenDaysAgo = new Date(Date.now() - LAST_14_DAYS_MS).toISOString();
 
   const shippedRows = await db
     .selectFrom("shipments")
     .innerJoin("orders", "orders.id", "shipments.order_id")
-    .select(["shipments.shipped_at", "shipments.label_created_at", "orders.special_comments"])
+    .select(["shipments.shipped_at", "shipments.label_created_at", "shipments.remarks", "orders.special_comments"])
     .where("orders.import_mode", "in", ["OPERATIONAL", "HISTORICAL_BACKFILL"])
     .where("orders.deleted_at", "is", null)
     .execute();
@@ -96,6 +115,7 @@ export async function buildDashboardPayload(db: Kysely<Database>) {
   const monthlyTrend: Record<string, number> = {};
   let shippedYtdTotal = 0;
   let shippedLast15DaysTotal = 0;
+  let shippedLast7DaysTotal = 0;
   let urnsShippedLast14DaysTotal = 0;
   for (const r of shippedRows) {
     const effectiveDate = r.shipped_at ?? r.label_created_at;
@@ -105,8 +125,9 @@ export async function buildDashboardPayload(db: Kysely<Database>) {
       const month = effectiveDate.slice(0, 7);
       monthlyTrend[month] = (monthlyTrend[month] ?? 0) + 1;
     }
-    if (effectiveDate >= fifteenDaysAgo) shippedLast15DaysTotal += 1;
-    if (effectiveDate >= fourteenDaysAgo && !isNonUrnItem(r.special_comments)) urnsShippedLast14DaysTotal += 1;
+    if (effectiveDate >= last15Start) shippedLast15DaysTotal += 1;
+    if (effectiveDate >= last7Start) shippedLast7DaysTotal += 1;
+    if (effectiveDate >= fourteenDaysAgo && !isNonUrnItem(r.remarks ?? r.special_comments)) urnsShippedLast14DaysTotal += 1;
   }
 
   // Area 3: state breakdown (spec §10.3). Same reasoning as Area 1 above —
@@ -148,7 +169,7 @@ export async function buildDashboardPayload(db: Kysely<Database>) {
       .where("import_mode", "=", "OPERATIONAL")
       .orderBy("uploaded_at", "desc")
       .executeTakeFirst(),
-    db.selectFrom("job_runs").selectAll().execute(),
+    db.selectFrom("job_runs").selectAll().where("job_name", "!=", ODOO_SYNC_LOCK_JOB).execute(),
   ]);
 
   // Supports the manual tracking-number-entry workflow (Shipments
@@ -174,7 +195,11 @@ export async function buildDashboardPayload(db: Kysely<Database>) {
     // the dropdown is instant with no extra network round trip.
     shippedLast15Days: {
       total: shippedLast15DaysTotal,
-      sinceDateKey: fifteenDaysAgo.slice(0, 10),
+      sinceDateKey: last15StartKey,
+    },
+    shippedLast7Days: {
+      total: shippedLast7DaysTotal,
+      sinceDateKey: last7StartKey,
     },
     // Best-effort urn-only count — see isNonUrnItem's own doc comment for
     // why this can't be an exact figure with today's data.
@@ -190,6 +215,60 @@ export async function buildDashboardPayload(db: Kysely<Database>) {
       jobs: jobRuns,
     },
   };
+}
+
+/**
+ * "Urns shipped" for an arbitrary staff-chosen date range (2026-09-30
+ * request) — the same effective-date (shipped_at, falling back to
+ * label_created_at) and book/medallion-keyword logic as the "last 14 days"
+ * KPI above, just parameterized instead of fixed. Deliberately its own
+ * on-demand, **uncached** query rather than folded into the 10-minute
+ * dashboard cache above: a custom range is arbitrary and staff-chosen, so
+ * there's no fixed set of ranges to precompute, and this only runs when
+ * someone actually asks for one (unlike the cache's own fixed KPIs, which
+ * are always shown and therefore worth caching). Exported so both the
+ * staff route below and the read-only Smart Access mirror
+ * (worker/routes/smartAccess.ts) call this one implementation, rather than
+ * each re-deriving the same date-range/effective-date logic separately —
+ * the same "duplicated query logic drifts apart" bug class this app has
+ * been bitten by more than once (see the EasyPost auto-link candidate
+ * queries).
+ */
+export async function computeUrnsShippedInRange(db: Kysely<Database>, startDateKey: string, endDateKey: string) {
+  const startInstant = zonedMidnightToUtc(startDateKey).toISOString();
+  const endExclusiveInstant = zonedMidnightToUtc(addDaysToDateKey(endDateKey, 1)).toISOString();
+
+  const rows = await db
+    .selectFrom("shipments")
+    .innerJoin("orders", "orders.id", "shipments.order_id")
+    .select(["shipments.shipped_at", "shipments.label_created_at", "shipments.remarks", "orders.special_comments"])
+    .where("orders.import_mode", "in", ["OPERATIONAL", "HISTORICAL_BACKFILL"])
+    .where("orders.deleted_at", "is", null)
+    .where((eb) =>
+      eb.or([
+        eb.and([
+          eb("shipments.shipped_at", "is not", null),
+          eb("shipments.shipped_at", ">=", startInstant),
+          eb("shipments.shipped_at", "<", endExclusiveInstant),
+        ]),
+        eb.and([
+          eb("shipments.shipped_at", "is", null),
+          eb("shipments.label_created_at", ">=", startInstant),
+          eb("shipments.label_created_at", "<", endExclusiveInstant),
+        ]),
+      ]),
+    )
+    .execute();
+
+  let total = 0;
+  let urnsTotal = 0;
+  for (const r of rows) {
+    total += 1;
+    // A package's own note wins ("2 BOOKS" on a re-send), else the order's.
+    if (!isNonUrnItem(r.remarks ?? r.special_comments)) urnsTotal += 1;
+  }
+
+  return { startDateKey, endDateKey, total, urnsTotal };
 }
 
 /**
@@ -257,4 +336,17 @@ export async function getCachedDashboardPayload(db: Kysely<Database>) {
 dashboardRoutes.get("/", async (c) => {
   const db = getDb(c.env.DB);
   return c.json(await getCachedDashboardPayload(db));
+});
+
+dashboardRoutes.get("/urns-shipped", async (c) => {
+  const start = c.req.query("start");
+  const end = c.req.query("end");
+  if (!start || !end || !DATE_KEY_RE.test(start) || !DATE_KEY_RE.test(end)) {
+    return c.json({ error: "INVALID_INPUT", message: "start and end query params (YYYY-MM-DD) are required." }, 400);
+  }
+  if (start > end) {
+    return c.json({ error: "INVALID_INPUT", message: "start must not be after end." }, 400);
+  }
+  const db = getDb(c.env.DB);
+  return c.json(await computeUrnsShippedInRange(db, start, end));
 });

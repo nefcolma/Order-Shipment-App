@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { groupOrdersForShipping } from "./shipmentGrouping";
+import { groupOrdersForShipping, findSiblingsInSameChunk, sameDayShipments, MAX_COMBINED_GROUP_SIZE } from "./shipmentGrouping";
 
 function makeOrder(overrides: Partial<Parameters<typeof groupOrdersForShipping>[0][number]>) {
   return {
@@ -50,16 +50,6 @@ describe("groupOrdersForShipping (2026-09-14: address + order date only, no name
     expect(result[0]?.groupSize).toBe(1);
   });
 
-  it("groups three+ orders sharing address and order date together, regardless of name", () => {
-    const orders = [
-      makeOrder({ purchaser_name: "Lee, One" }),
-      makeOrder({ purchaser_name: "Chen, Two" }),
-      makeOrder({ purchaser_name: "Ruiz, Three" }),
-    ];
-    const result = groupOrdersForShipping(orders);
-    expect(result.every((r) => r.groupSize === 3 && r.isCombined)).toBe(true);
-  });
-
   it("does NOT combine the same address and same last name when placed on different days", () => {
     const today = makeOrder({ purchaser_name: "Weaton, David", sale_date: "2026-09-07" });
     const tomorrow = makeOrder({ purchaser_name: "Weaton, David", sale_date: "2026-09-08" });
@@ -96,5 +86,198 @@ describe("groupOrdersForShipping (2026-09-14: address + order date only, no name
     const bookDifferentAddress = makeOrder({ shipping_recipient_name: "Book Item", sale_date: "2026-09-14", primary_street_address: "Otra Calle #456" });
     expect(groupOrdersForShipping([urn, bookLaterDate]).every((r) => !r.isCombined)).toBe(true);
     expect(groupOrdersForShipping([urn, bookDifferentAddress]).every((r) => !r.isCombined)).toBe(true);
+  });
+});
+
+describe("groupOrdersForShipping (2026-10-05: combined shipments are PAIRS — MAX_COMBINED_GROUP_SIZE is 2)", () => {
+  it("is 2", () => {
+    expect(MAX_COMBINED_GROUP_SIZE).toBe(2);
+  });
+
+  it("real case: 3 orders at the same address/date → only 2 ship Combined as a pair, the 3rd ships Individual (it has no shipping partner)", () => {
+    const orders = [
+      makeOrder({ shipping_recipient_name: "Joseph Sir" }),
+      makeOrder({ shipping_recipient_name: "Christopher Ames" }),
+      makeOrder({ shipping_recipient_name: "Rebecca Ames" }),
+    ];
+    const result = groupOrdersForShipping(orders);
+    const combined = result.filter((r) => r.isCombined);
+    const individual = result.filter((r) => !r.isCombined);
+    expect(combined).toHaveLength(2);
+    expect(combined.every((r) => r.groupSize === 2)).toBe(true);
+    expect(individual).toHaveLength(1);
+    expect(individual[0]?.groupSize).toBe(1);
+  });
+
+  it("4 orders at the same address/date → two pairs, all four ship Combined (nobody is left alone)", () => {
+    const orders = Array.from({ length: 4 }, (_, i) => makeOrder({ purchaser_name: `Person ${i}` }));
+    const result = groupOrdersForShipping(orders);
+    expect(result.every((r) => r.isCombined && r.groupSize === 2)).toBe(true);
+    // Two distinct physical packages even though every order shares the
+    // same address+date — their groupKeys must differ.
+    expect(new Set(result.map((r) => r.groupKey)).size).toBe(2);
+  });
+
+  it("5 orders → two pairs + 1 Individual (still 4 Combined + 1 Individual, matching the user's original 2026-09-30 example)", () => {
+    const orders = Array.from({ length: 5 }, (_, i) => makeOrder({ purchaser_name: `Person ${i}` }));
+    const result = groupOrdersForShipping(orders);
+    expect(result.filter((r) => r.isCombined)).toHaveLength(4);
+    expect(result.filter((r) => !r.isCombined)).toHaveLength(1);
+  });
+
+  it("7 orders → three pairs + 1 Individual", () => {
+    const orders = Array.from({ length: 7 }, (_, i) => makeOrder({ purchaser_name: `Person ${i}` }));
+    const result = groupOrdersForShipping(orders);
+    const combined = result.filter((r) => r.isCombined);
+    expect(combined).toHaveLength(6);
+    expect(combined.every((r) => r.groupSize === 2)).toBe(true);
+    expect(new Set(combined.map((r) => r.groupKey)).size).toBe(3);
+    expect(result.filter((r) => !r.isCombined)).toHaveLength(1);
+  });
+
+  it("exactly 2 orders keep the plain address+date groupKey (no '#N' suffix) — unchanged for the simple pair case", () => {
+    const result = groupOrdersForShipping([makeOrder({ purchaser_name: "A" }), makeOrder({ purchaser_name: "B" })]);
+    expect(result.every((r) => r.isCombined && r.groupSize === 2)).toBe(true);
+    expect(new Set(result.map((r) => r.groupKey)).size).toBe(1);
+    expect(result[0]?.groupKey).not.toMatch(/#/);
+  });
+
+  it("pair membership follows (state, shipping_recipient_name), not array/insertion order — same tie-break the real generated report's own rows use (fetchBatchEligibleOrders), so the Shipped tab's re-grouping can never disagree with what was actually printed", () => {
+    // Deliberately passed in reverse-alphabetical order — the function
+    // must still pair A+B and leave C alone, regardless of the order they
+    // were given in.
+    const names = ["C Recipient", "B Recipient", "A Recipient"];
+    const orders = names.map((n) => makeOrder({ shipping_recipient_name: n }));
+    const result = groupOrdersForShipping(orders);
+    expect(result.find((r) => !r.isCombined)!.order.shipping_recipient_name).toBe("C Recipient");
+    const combinedNames = result.filter((r) => r.isCombined).map((r) => r.order.shipping_recipient_name).sort();
+    expect(combinedNames).toEqual(["A Recipient", "B Recipient"]);
+  });
+
+  it("user's own example (2026-10-05): two orders at the same address pair up; a third at a DIFFERENT address ships Individual — same-address orders are never split", () => {
+    const charlie = makeOrder({ shipping_recipient_name: "Charlie Simon", primary_street_address: "1 Main St" });
+    const john = makeOrder({ shipping_recipient_name: "John Miles", primary_street_address: "1 Main St" });
+    const leslie = makeOrder({ shipping_recipient_name: "Leslie Anne", primary_street_address: "9 Other Rd" });
+    const result = groupOrdersForShipping([leslie, charlie, john]);
+    const byName = (n: string) => result.find((r) => r.order.shipping_recipient_name === n)!;
+    expect(byName("Charlie Simon").isCombined).toBe(true);
+    expect(byName("John Miles").isCombined).toBe(true);
+    expect(byName("Charlie Simon").groupKey).toBe(byName("John Miles").groupKey);
+    expect(byName("Leslie Anne").isCombined).toBe(false);
+    expect(byName("Leslie Anne").groupKey).not.toBe(byName("Charlie Simon").groupKey);
+  });
+
+  it("the alphabetical tie-break only applies INSIDE one address — an other-address order that sorts between two same-address orders never breaks their pair", () => {
+    // "Diana Lopez" sorts alphabetically between "Charlie Simon" and "John Miles",
+    // but lives at a different address, so it must stay out of their pair.
+    const charlie = makeOrder({ shipping_recipient_name: "Charlie Simon", primary_street_address: "1 Main St" });
+    const diana = makeOrder({ shipping_recipient_name: "Diana Lopez", primary_street_address: "9 Other Rd" });
+    const john = makeOrder({ shipping_recipient_name: "John Miles", primary_street_address: "1 Main St" });
+    for (const input of [[charlie, diana, john], [john, diana, charlie], [diana, john, charlie]]) {
+      const result = groupOrdersForShipping(input);
+      const byName = (n: string) => result.find((r) => r.order.shipping_recipient_name === n)!;
+      expect(byName("Charlie Simon").isCombined && byName("John Miles").isCombined).toBe(true);
+      expect(byName("Charlie Simon").groupKey).toBe(byName("John Miles").groupKey);
+      expect(byName("Diana Lopez").isCombined).toBe(false);
+    }
+  });
+
+  it("several addresses at once: each address pairs only within itself (2 + 2 + 1 → two pairs and one Individual, no cross-address pairing)", () => {
+    const orders = [
+      makeOrder({ shipping_recipient_name: "A One", primary_street_address: "1 Main St" }),
+      makeOrder({ shipping_recipient_name: "B Two", primary_street_address: "2 Oak St" }),
+      makeOrder({ shipping_recipient_name: "C Three", primary_street_address: "1 Main St" }),
+      makeOrder({ shipping_recipient_name: "D Four", primary_street_address: "2 Oak St" }),
+      makeOrder({ shipping_recipient_name: "E Five", primary_street_address: "3 Elm St" }),
+    ];
+    const result = groupOrdersForShipping(orders);
+    const pairs = new Map<string, string[]>();
+    for (const r of result.filter((x) => x.isCombined)) {
+      pairs.set(r.groupKey, [...(pairs.get(r.groupKey) ?? []), r.order.primary_street_address ?? ""]);
+    }
+    expect(pairs.size).toBe(2);
+    for (const addresses of pairs.values()) {
+      expect(addresses).toHaveLength(2);
+      expect(new Set(addresses).size).toBe(1);
+    }
+    expect(result.filter((r) => !r.isCombined).map((r) => r.order.shipping_recipient_name)).toEqual(["E Five"]);
+  });
+
+  it("an unrelated address's own group is unaffected by another address's odd leftover", () => {
+    const three = Array.from({ length: 3 }, (_, i) => makeOrder({ purchaser_name: `Person ${i}`, primary_street_address: "1 Main St" }));
+    const other = [makeOrder({ purchaser_name: "Other One", primary_street_address: "2 Oak St" }), makeOrder({ purchaser_name: "Other Two", primary_street_address: "2 Oak St" })];
+    const result = groupOrdersForShipping([...three, ...other]);
+    const otherResults = result.filter((r) => r.order.primary_street_address === "2 Oak St");
+    expect(otherResults.every((r) => r.isCombined && r.groupSize === 2)).toBe(true);
+  });
+});
+
+// id is deliberately NOT alphabetical with name below (id "z" for the
+// alphabetically-first recipient) — proves chunk assignment follows the
+// (state, shipping_recipient_name) sort groupOrdersForShipping uses
+// internally, not insertion/id order, matching the same order the real
+// generated report's own rows use (fetchBatchEligibleOrders).
+function makeOrderWithId(id: string, shippingRecipientName: string, overrides: Partial<Parameters<typeof makeOrder>[0]> = {}) {
+  return { ...makeOrder({ shipping_recipient_name: shippingRecipientName, ...overrides }), id };
+}
+
+describe("findSiblingsInSameChunk (2026-10-05: pairs; feeds combined-tracking-number sync)", () => {
+  it("returns the single partner of an order in a simple 2-order group", () => {
+    const a = makeOrderWithId("z1", "A Recipient");
+    const b = makeOrderWithId("z2", "B Recipient");
+    expect(findSiblingsInSameChunk(a, [b]).map((s) => s.id)).toEqual(["z2"]);
+    expect(findSiblingsInSameChunk(b, [a]).map((s) => s.id)).toEqual(["z1"]);
+  });
+
+  it("with 3 orders at one address/date, an order's siblings are only its pair partner — never the third order, which has no partner", () => {
+    // Sorted by name: A+B are the pair, C is the leftover Individual.
+    const a = makeOrderWithId("id-for-a", "A Recipient");
+    const b = makeOrderWithId("id-for-b", "B Recipient");
+    const c = makeOrderWithId("id-for-c", "C Recipient");
+
+    expect(findSiblingsInSameChunk(a, [b, c]).map((s) => s.id)).toEqual(["id-for-b"]);
+    expect(findSiblingsInSameChunk(b, [a, c]).map((s) => s.id)).toEqual(["id-for-a"]);
+    expect(findSiblingsInSameChunk(c, [a, b])).toEqual([]);
+  });
+
+  it("with 4 orders, each order's sibling is only the other member of its own pair", () => {
+    const a = makeOrderWithId("id-for-a", "A Recipient");
+    const b = makeOrderWithId("id-for-b", "B Recipient");
+    const c = makeOrderWithId("id-for-c", "C Recipient");
+    const d = makeOrderWithId("id-for-d", "D Recipient");
+
+    expect(findSiblingsInSameChunk(a, [b, c, d]).map((s) => s.id)).toEqual(["id-for-b"]);
+    expect(findSiblingsInSameChunk(c, [a, b, d]).map((s) => s.id)).toEqual(["id-for-d"]);
+  });
+
+  it("returns [] for an order with no real siblings at its address/date", () => {
+    const a = makeOrderWithId("a", "A Recipient");
+    const unrelated = makeOrderWithId("z", "Z Recipient", { primary_street_address: "Different St" });
+    expect(findSiblingsInSameChunk(a, [unrelated])).toEqual([]);
+  });
+});
+
+describe("sameDayShipments", () => {
+  const original = { id: "orig", label_created_at: "2026-09-29T08:48:01.073Z" };
+  const resend = { id: "resend", label_created_at: "2026-10-06T12:00:00.000Z" };
+
+  it("keeps only the sibling's shipment from the same Central day", () => {
+    expect(sameDayShipments({ label_created_at: "2026-10-06T14:30:00.000Z" }, [original, resend])).toEqual([resend]);
+  });
+
+  it("never touches the sibling's original shipment when a re-send is edited", () => {
+    expect(sameDayShipments({ label_created_at: "2026-10-06T12:00:00.000Z" }, [original])).toEqual([]);
+  });
+
+  it("treats two instants on the same Central evening as the same day", () => {
+    // 23:30Z and 00:10Z next UTC day are 6:30pm and 7:10pm Central — one day.
+    const a = { id: "a", label_created_at: "2026-10-06T23:30:00.000Z" };
+    expect(sameDayShipments({ label_created_at: "2026-10-07T00:10:00.000Z" }, [a])).toEqual([a]);
+  });
+
+  it("can't compare an undated shipment, so it keeps the old behaviour", () => {
+    const undated = { id: "u", label_created_at: null };
+    expect(sameDayShipments({ label_created_at: "2026-10-06T12:00:00.000Z" }, [undated])).toEqual([undated]);
+    expect(sameDayShipments({ label_created_at: null }, [original, resend])).toEqual([original, resend]);
   });
 });

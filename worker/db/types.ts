@@ -9,6 +9,10 @@ export interface UsersTable {
   email: string;
   password_hash: string;
   role: "OPERATIONS" | "ADMIN";
+  // NULL for everyone except the restricted Billing profile — see
+  // migrations/0022_user_access_profile.sql. Generated<> so the many existing
+  // insert sites (bootstrap, register, admin Users) don't have to mention it.
+  access_profile: Generated<"BILLING" | null>;
   active: Generated<Bool>;
   last_login_at: string | null;
   created_at: Generated<ISODate>;
@@ -195,6 +199,11 @@ export interface OrdersTable {
   // Deliberately NOT consulted by shippingBatches.ts's real report-
   // generation grouping — see migrations/0018_order_combined_override.sql.
   combined_override: Generated<"COMBINED" | "INDIVIDUAL" | null>;
+  // When the delivery address was last edited inside the app (migration 0025) — set by the edit-address dialog and by
+  // a name/address review that applies an uploaded address; NULL for an order never edited here. Drives the burgundy
+  // "edited address" row highlight on the Shipments tables. Generated<> for the same reason as the columns above: no
+  // insert path has to know about it.
+  address_edited_at: Generated<string | null>;
 
   created_at: Generated<ISODate>;
   updated_at: Generated<ISODate>;
@@ -211,7 +220,12 @@ export type ImportIssueCode =
   | "CONFLICTING_DUPLICATE"
   | "FILE_SCHEMA_MISMATCH"
   | "UNSAFE_FILE"
-  | "LATE_ORDER_RECEIVED";
+  | "LATE_ORDER_RECEIVED"
+  // 2026-10-14: a duplicate Order Number whose NAME differs from the one on
+  // file. incoming_value holds the discarded row's names/address (JSON, see
+  // worker/lib/nameConflicts.ts) and existing_order_id the order it collides
+  // with, so staff can choose which to keep.
+  | "DUPLICATE_NAME_CONFLICT";
 
 export interface ImportIssuesTable {
   id: string;
@@ -313,6 +327,9 @@ export interface ShipmentsTable {
   sync_stale: Generated<Bool>;
   last_synced_at: string | null;
   sync_flag: "NEW" | "UPDATED" | null;
+  // Per-package note (migration 0021) — e.g. "2 BOOKS" on a re-send. Read
+  // first by the urn counts, falling back to the order's own Remarks.
+  remarks: Generated<string | null>;
   created_at: Generated<ISODate>;
   updated_at: Generated<ISODate>;
 }
@@ -341,6 +358,16 @@ export interface InvoicesTable {
   reconciliation_status: Generated<"PENDING" | "MATCHED" | "DISCREPANCY" | "RESOLVED">;
   odoo_record_id: number | null;
   match_confidence: "CONFIRMED" | "SUGGESTED" | "UNMATCHED" | null;
+  created_at: Generated<ISODate>;
+}
+
+/** One row per (Odoo invoice, order it bills) — see migrations/0024_odoo_invoice_orders.sql. */
+export interface OdooInvoiceOrdersTable {
+  odoo_invoice_id: number;
+  order_id: string;
+  invoice_number: string;
+  invoice_date: string | null;
+  contract_number: string;
   created_at: Generated<ISODate>;
 }
 
@@ -509,6 +536,41 @@ export interface DashboardCacheTable {
   computed_at: string;
 }
 
+export interface BillingInvoicesTable {
+  id: string;
+  location_code: string;
+  customer_name: string;
+  week_start: string;
+  week_end: string;
+  invoice_date: string;
+  due_date: string;
+  status: Generated<"DRAFT" | "ISSUED" | "VOID">;
+  invoice_number: string | null;
+  order_count: Generated<number>;
+  total: Generated<number>;
+  lines_json: Generated<string>;
+  notes: string | null;
+  created_by: string | null;
+  created_at: Generated<ISODate>;
+  updated_at: Generated<ISODate>;
+  issued_by: string | null;
+  issued_at: string | null;
+  voided_by: string | null;
+  voided_at: string | null;
+  void_reason: string | null;
+}
+
+export interface BillingInvoiceShipmentsTable {
+  invoice_id: string;
+  shipment_id: string;
+  order_id: string;
+}
+
+export interface BillingCountersTable {
+  year: number;
+  next_number: number;
+}
+
 export interface Database {
   users: UsersTable;
   sessions: SessionsTable;
@@ -523,6 +585,10 @@ export interface Database {
   shipments: ShipmentsTable;
   shipment_events: ShipmentEventsTable;
   invoices: InvoicesTable;
+  odoo_invoice_orders: OdooInvoiceOrdersTable;
+  billing_invoices: BillingInvoicesTable;
+  billing_invoice_shipments: BillingInvoiceShipmentsTable;
+  billing_counters: BillingCountersTable;
   payment_status_snapshots: PaymentStatusSnapshotsTable;
   reconciliation_findings: ReconciliationFindingsTable;
   anomalies: AnomaliesTable;

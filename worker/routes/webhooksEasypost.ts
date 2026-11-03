@@ -4,7 +4,16 @@ import { getDb } from "../db/client";
 import { validateEasyPostWebhook, type EasyPostWebhookEvent } from "../lib/easypostWebhook";
 import { applyTrackerSnapshot } from "../lib/shipmentSync";
 import { getShipment, type EasyPostTracker } from "../lib/easypost";
-import { matchOrderForRecipient, linkOrderToTracker, getAllUnlinkedCandidates } from "../lib/shipmentAutoLink";
+import {
+  matchOrderForRecipient,
+  linkOrderToTracker,
+  linkCombinedPartners,
+  getUnlinkedCandidatesNear,
+  loadBorrowedShipments,
+  makeSharedLabelRecipientLookup,
+  relinkBorrowedShipmentToOwnLabel,
+  OWN_LABEL_MAX_DAYS_APART,
+} from "../lib/shipmentAutoLink";
 import type { Database } from "../db/types";
 import type { AppEnv } from "../middleware/auth";
 
@@ -47,11 +56,40 @@ async function tryAutoLinkUnmatchedTracker(
   // Real-time counterpart to the same bug fixed on the manual sync
   // endpoints: a blank-shipped order (a manual "mark as shipped"
   // placeholder waiting for its real label) is just as valid a webhook
-  // auto-link target as a pre-shipment one, so both groups are searched.
-  const candidates = await getAllUnlinkedCandidates(db);
+  // auto-link target as a pre-shipment one, so both groups are searched —
+  // narrowed to the label's own state + ZIP, since a match needs the same
+  // address anyway.
+  const { state, zip } = epShipment.to_address;
+  if (!state || !zip) return null;
+  const candidates = await getUnlinkedCandidatesNear(db, state, zip);
 
-  const matchedOrder = matchOrderForRecipient(candidates, epShipment.to_address);
+  // "Own label wins" (2026-10-26): an order that was handed its Combined
+  // partner's tracker is a candidate for a label addressed to itself too.
+  const dayMs = 86_400_000;
+  const labelTime = Date.parse(tracker.created_at);
+  const around = Number.isFinite(labelTime) ? labelTime : Date.now();
+  const borrowed = await loadBorrowedShipments(db, {
+    fromIso: new Date(around - OWN_LABEL_MAX_DAYS_APART * dayMs).toISOString(),
+    toIso: new Date(around + OWN_LABEL_MAX_DAYS_APART * dayMs).toISOString(),
+    state,
+    zip,
+  }).catch((err) => {
+    // An add-on to the normal auto-link: never let it break a webhook delivery.
+    console.error("own-label lookup failed", err);
+    return [] as Awaited<ReturnType<typeof loadBorrowedShipments>>;
+  });
+
+  const matchedOrder = matchOrderForRecipient([...candidates, ...borrowed.map((b) => b.order)], epShipment.to_address);
   if (!matchedOrder) return null;
+
+  const borrowedEntry = borrowed.find((b) => b.order.id === matchedOrder.id);
+  if (borrowedEntry) {
+    const moved = await relinkBorrowedShipmentToOwnLabel(db, borrowedEntry, tracker, makeSharedLabelRecipientLookup(easypostApiKey), {
+      userId: null,
+      reason: "Matched by recipient name + delivery address from an EasyPost label — this order's own label; it had been given the tracking number of its Combined partner's label.",
+    });
+    return moved ? matchedOrder.id : null;
+  }
 
   const linked = await linkOrderToTracker(
     db,
@@ -60,8 +98,11 @@ async function tryAutoLinkUnmatchedTracker(
     { eventId: event.id, eventType: event.description, eventTime: event.created_at, previousAttributes: event.previous_attributes },
     { userId: null, reason: "Matched by recipient name + delivery address from an EasyPost label created outside this app." },
   );
+  if (!linked) return null;
 
-  return linked ? matchedOrder.id : null;
+  // One label covers a Combined pair: the partner order gets the same tracker.
+  await linkCombinedPartners(db, matchedOrder, linked.shipmentId, tracker, { userId: null });
+  return matchedOrder.id;
 }
 
 // No requireAuth: EasyPost calls this directly and can't carry our session
@@ -100,11 +141,10 @@ webhooksEasypostRoutes.post("/", async (c) => {
   }
 
   const tracker = event.result as unknown as EasyPostTracker;
-  const shipment = await db
-    .selectFrom("shipments")
-    .selectAll()
-    .where("provider_tracker_id", "=", tracker.id)
-    .executeTakeFirst();
+  // More than one shipment can share a tracker: a Combined pair is one package
+  // with one tracking number, so both orders' shipments carry the same tracker.
+  const shipments = await db.selectFrom("shipments").selectAll().where("provider_tracker_id", "=", tracker.id).execute();
+  const shipment = shipments[0];
 
   if (!shipment) {
     const autoLinkedOrderId = await tryAutoLinkUnmatchedTracker(db, c.env.EASYPOST_API_KEY, tracker, event);
@@ -133,7 +173,7 @@ webhooksEasypostRoutes.post("/", async (c) => {
     })
     .execute();
 
-  await applyTrackerSnapshot(db, shipment, tracker);
+  for (const sharing of shipments) await applyTrackerSnapshot(db, sharing, tracker);
 
   return c.json({ ok: true });
 });

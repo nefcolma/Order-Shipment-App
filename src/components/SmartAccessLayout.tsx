@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Outlet } from "react-router-dom";
 import { useSmartAccess } from "../context/SmartAccessContext";
 import BrandLogos from "./BrandLogos";
+import ThemeToggle from "./ThemeToggle";
 import SidebarNavItem, { type SidebarNavItemDef } from "./SidebarNavGroup";
 import { HomeIcon, TruckIcon, LogoutIcon, ViewOnlyIcon } from "./icons";
 
@@ -68,6 +69,7 @@ export default function SmartAccessLayout() {
               <div className="sidebar-avatar sidebar-avatar-muted" title="Smart Access · View only">
                 <ViewOnlyIcon />
               </div>
+              <ThemeToggle variant="icon" />
               <button type="button" className="sidebar-icon-btn" onClick={() => logout()} title="Log out" aria-label="Log out">
                 <LogoutIcon />
               </button>
@@ -75,6 +77,7 @@ export default function SmartAccessLayout() {
           ) : (
             <>
               <div className="micro-copy">Smart Access · View only</div>
+              <ThemeToggle />
               <button type="button" className="btn" onClick={() => logout()}>
                 Log out
               </button>

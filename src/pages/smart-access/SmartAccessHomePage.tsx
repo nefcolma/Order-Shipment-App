@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { api } from "../../lib/api";
+import { api, ApiError } from "../../lib/api";
 import StatusBadge from "../../components/StatusBadge";
 import StatusBreakdownChart from "../../components/StatusBreakdownChart";
 import StateBreakdownChart from "../../components/StateBreakdownChart";
@@ -15,6 +15,8 @@ interface DashboardData {
   // server-side alongside YTD in the same query, not a separate fetch, so
   // the dropdown below switches instantly with no extra network round trip.
   shippedLast15Days: { total: number; sinceDateKey: string };
+  // Optional: a payload cached before the 7-day option existed lacks it.
+  shippedLast7Days?: { total: number; sinceDateKey: string };
   // 2026-09-15 request — best-effort (see the worker's own isNonUrnItem
   // doc comment: no structured "item type" field exists, so this is every
   // shipped order except one whose Remarks mentions a book or medallion).
@@ -42,10 +44,21 @@ function relativeTime(iso: string | null): string {
 const JOB_LABELS: Record<string, string> = {
   hold_release: "Midnight release",
   easypost_reconciliation: "EasyPost sync",
+  easypost_label_search: "EasyPost label search",
+  odoo_invoice_sync: "Odoo invoice sync",
+  manual_easypost_sync: "Tracking-number search (manual)",
+  manual_easypost_status_update: "Status update (manual)",
   anomaly_scan: "Anomaly engine",
 };
 
-type ShippedRange = "ytd" | "last15";
+type ShippedRange = "ytd" | "last7" | "last15";
+
+interface UrnsRangeResult {
+  startDateKey: string;
+  endDateKey: string;
+  total: number;
+  urnsTotal: number;
+}
 
 // Read-only mirror of the staff Home page (same /dashboard data, via
 // worker/routes/smartAccess.ts's shared buildDashboardPayload) — links
@@ -62,12 +75,39 @@ export default function SmartAccessHomePage() {
   // Access's read-only design.
   const [shippedRange, setShippedRange] = useState<ShippedRange>("ytd");
 
+  // Mirrors the staff Dashboard's own custom-range control (2026-09-30
+  // request) — a plain on-demand GET, no mutation, consistent with Smart
+  // Access's read-only design.
+  const [urnsMode, setUrnsMode] = useState<"last14" | "custom">("last14");
+  const [urnsStart, setUrnsStart] = useState("");
+  const [urnsEnd, setUrnsEnd] = useState("");
+  const [urnsCustomResult, setUrnsCustomResult] = useState<UrnsRangeResult | null>(null);
+  const [urnsCustomLoading, setUrnsCustomLoading] = useState(false);
+  const [urnsCustomError, setUrnsCustomError] = useState<string | null>(null);
+
   function load() {
     setError(false);
     api
       .get<DashboardData>("/smart-access/data/dashboard")
       .then(setData)
       .catch(() => setError(true));
+  }
+
+  async function applyUrnsCustomRange() {
+    if (!urnsStart || !urnsEnd) return;
+    setUrnsCustomLoading(true);
+    setUrnsCustomError(null);
+    try {
+      const result = await api.get<UrnsRangeResult>(
+        `/smart-access/data/dashboard/urns-shipped?start=${urnsStart}&end=${urnsEnd}`,
+      );
+      setUrnsCustomResult(result);
+    } catch (err) {
+      setUrnsCustomError(err instanceof ApiError ? err.message : "Could not load that range.");
+      setUrnsCustomResult(null);
+    } finally {
+      setUrnsCustomLoading(false);
+    }
   }
 
   useEffect(() => {
@@ -134,7 +174,7 @@ export default function SmartAccessHomePage() {
         <div className="card">
           <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
             <KpiCardTitle icon={CalendarIcon} tone="success">
-              {shippedRange === "ytd" ? "Shipped year-to-date" : "Shipped, last 15 days"}
+              {shippedRange === "ytd" ? "Shipped year-to-date" : shippedRange === "last7" ? "Shipped, last 7 days" : "Shipped, last 15 days"}
             </KpiCardTitle>
             <select
               value={shippedRange}
@@ -143,11 +183,12 @@ export default function SmartAccessHomePage() {
               aria-label="Shipped summary range"
             >
               <option value="ytd">Year to date</option>
+              {data.shippedLast7Days && <option value="last7">Last 7 days</option>}
               <option value="last15">Last 15 days</option>
             </select>
           </div>
           <div style={{ fontSize: "2rem", fontWeight: 700, marginTop: "0.5rem" }}>
-            {shippedRange === "ytd" ? data.shippedYtd.total : data.shippedLast15Days.total}
+            {shippedRange === "ytd" ? data.shippedYtd.total : (shippedRange === "last7" ? data.shippedLast7Days : data.shippedLast15Days)?.total ?? 0}
           </div>
           {shippedRange === "ytd" ? (
             monthEntries.length > 0 ? (
@@ -158,14 +199,79 @@ export default function SmartAccessHomePage() {
               <div className="micro-copy">No shipments recorded yet.</div>
             )
           ) : (
-            <div className="micro-copy">Since {formatDateMMDDYYYY(data.shippedLast15Days.sinceDateKey)}</div>
+            <div className="micro-copy">
+              Since {formatDateMMDDYYYY((shippedRange === "last7" ? data.shippedLast7Days : data.shippedLast15Days)?.sinceDateKey ?? data.shippedLast15Days.sinceDateKey)} (today included)
+            </div>
           )}
         </div>
 
         <div className="card">
-          <KpiCardTitle icon={PackageIcon} tone="accent">Urns shipped, last 14 days</KpiCardTitle>
-          <div style={{ fontSize: "2rem", fontWeight: 700, marginTop: "0.5rem" }}>{data.urnsShippedLast14Days.total}</div>
-          <div className="micro-copy">Since {formatDateMMDDYYYY(data.urnsShippedLast14Days.sinceDateKey)} — excludes orders whose Remarks mention a book or medallion.</div>
+          <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+            <KpiCardTitle icon={PackageIcon} tone="accent">
+              {urnsMode === "last14" ? "Urns shipped, last 14 days" : "Urns shipped"}
+            </KpiCardTitle>
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: "0.2rem 0.5rem", fontSize: "0.75rem" }}
+              onClick={() => {
+                setUrnsMode((m) => (m === "last14" ? "custom" : "last14"));
+                setUrnsCustomError(null);
+              }}
+            >
+              {urnsMode === "last14" ? "Custom range" : "Last 14 days"}
+            </button>
+          </div>
+
+          {urnsMode === "last14" ? (
+            <>
+              <div style={{ fontSize: "2rem", fontWeight: 700, marginTop: "0.5rem" }}>{data.urnsShippedLast14Days.total}</div>
+              <div className="micro-copy">Since {formatDateMMDDYYYY(data.urnsShippedLast14Days.sinceDateKey)} — excludes orders whose Remarks mention a book or medallion.</div>
+            </>
+          ) : (
+            <>
+              <div className="row" style={{ marginTop: "0.5rem", gap: "0.4rem", alignItems: "center", flexWrap: "wrap" }}>
+                <input
+                  type="date"
+                  value={urnsStart}
+                  onChange={(e) => setUrnsStart(e.target.value)}
+                  aria-label="Start date"
+                  style={{ padding: "0.25rem 0.4rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)", fontSize: "0.8125rem" }}
+                />
+                <span className="micro-copy">to</span>
+                <input
+                  type="date"
+                  value={urnsEnd}
+                  onChange={(e) => setUrnsEnd(e.target.value)}
+                  aria-label="End date"
+                  style={{ padding: "0.25rem 0.4rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)", fontSize: "0.8125rem" }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ padding: "0.25rem 0.6rem", fontSize: "0.8125rem" }}
+                  disabled={!urnsStart || !urnsEnd || urnsCustomLoading}
+                  onClick={applyUrnsCustomRange}
+                >
+                  {urnsCustomLoading ? "Loading…" : "Apply"}
+                </button>
+              </div>
+              {urnsCustomError && (
+                <div className="micro-copy" style={{ color: "var(--color-danger)", marginTop: "0.35rem" }}>
+                  {urnsCustomError}
+                </div>
+              )}
+              {urnsCustomResult && !urnsCustomError && (
+                <>
+                  <div style={{ fontSize: "2rem", fontWeight: 700, marginTop: "0.5rem" }}>{urnsCustomResult.urnsTotal}</div>
+                  <div className="micro-copy">
+                    {formatDateMMDDYYYY(urnsCustomResult.startDateKey)} – {formatDateMMDDYYYY(urnsCustomResult.endDateKey)} — excludes orders whose
+                    Remarks mention a book or medallion.
+                  </div>
+                </>
+              )}
+            </>
+          )}
         </div>
 
         <div className="card">

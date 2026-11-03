@@ -87,7 +87,20 @@ export async function applyTrackerSnapshot(
 
   if (applyStatus) {
     patch.normalized_status = incomingStatus;
-    if (!shipment.shipped_at && TRANSIT_PRECEDENCE[incomingStatus] !== undefined && TRANSIT_PRECEDENCE[incomingStatus]! >= TRANSIT_PRECEDENCE.IN_TRANSIT!) {
+    // shipped_at was "the moment we first SAW the shipment moving", which for a
+    // shipment synced days after staff marked it shipped means "today". The
+    // Dashboard counts ship dates as `shipped_at ?? label_created_at`, and
+    // label_created_at is already the real processed/ship date (staff mark,
+    // Masterlist, or the moment an outside label was linked) — so stamping
+    // "now" here silently moved every freshly-synced shipment into today's
+    // count (seen repeatedly 2026-10-02/10-15, each time cleaned up by hand).
+    // It is now only a fallback for a shipment that somehow has no label date.
+    if (
+      !shipment.shipped_at &&
+      !shipment.label_created_at &&
+      TRANSIT_PRECEDENCE[incomingStatus] !== undefined &&
+      TRANSIT_PRECEDENCE[incomingStatus]! >= TRANSIT_PRECEDENCE.IN_TRANSIT!
+    ) {
       patch.shipped_at = nowIso;
     }
     if (!shipment.delivered_at && incomingStatus === "DELIVERED") {

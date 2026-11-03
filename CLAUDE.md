@@ -7528,3 +7528,1100 @@ typecheck` (all 3 configs), `npx vitest run` (141 tests, unchanged —
 this pass is UI/route wiring with no new pure-function branch worth a
 unit test), `npm run build` all clean. All synthetic test data and both
 temp local accounts deleted afterward.
+
+## Custom date range for "Urns shipped" (2026-09-30)
+
+User asked for a custom-date-range option on the Dashboard's "Urns
+shipped, last 14 days" card (example given: 09/01–09/15), alongside the
+already-existing fixed 14-day view.
+
+Unlike the neighboring "Shipped year-to-date" card's dropdown — which
+switches between exactly two values, both already computed server-side
+inside the cached dashboard payload, so flipping it needs no new request
+— a custom range is arbitrary and staff-chosen; there's no fixed set of
+ranges to precompute into the 10-minute dashboard cache. So this is a
+separate, on-demand, **uncached** endpoint, only hit when a range is
+actually applied:
+
+- **`GET /api/v1/dashboard/urns-shipped?start=YYYY-MM-DD&end=YYYY-MM-DD`**
+  (`worker/routes/dashboard.ts`, any authenticated staff — same tier as
+  the main `/dashboard` route) via a new exported
+  `computeUrnsShippedInRange(db, startDateKey, endDateKey)`. Reuses the
+  exact same effective-date logic as the existing 14-day KPI
+  (`shipped_at`, falling back to `label_created_at` for
+  HISTORICAL_BACKFILL rows that never populate the former — see the
+  2026-09-09 "Shipped year-to-date undercounted" fix elsewhere in this
+  doc) and the same `isNonUrnItem()` book/medallion keyword exclusion, so
+  the custom-range number and the fixed 14-day number can never disagree
+  about what counts as an "urn." Date-range boundaries use
+  `zonedMidnightToUtc()` (`worker/lib/centralTime.ts`, already used
+  app-wide for business-day math) so a range like "09/01 to 09/15" means
+  Central-time calendar days, matching how every other date in this app
+  is understood — not UTC midnight, which would silently shift the
+  boundary by 5-6 hours. Validated: both params required and must match
+  `YYYY-MM-DD` (exported `DATE_KEY_RE`), `start` can't be after `end`,
+  both plain `400 INVALID_INPUT` on failure.
+- **Mirrored to Smart Access** (`GET /api/v1/smart-access/data/dashboard/
+  urns-shipped`, `worker/routes/smartAccess.ts`) calling the exact same
+  `computeUrnsShippedInRange` — per the standing cross-realm parity rule,
+  and per this project's own repeated lesson about not letting two routes
+  independently reimplement the same query (the EasyPost auto-link
+  candidate-query bugs this doc documents twice).
+- **Frontend** (`HomePage.tsx` + the Smart Access mirror): the card
+  gained a small "Custom range" toggle button next to its title. Toggling
+  it swaps the fixed 14-day total for two `<input type="date">` fields +
+  an "Apply" button; applying calls the new endpoint and renders its own
+  total/date-range line in place of the 14-day one. The fixed 14-day view
+  stays the default and is unaffected — toggling back shows it again with
+  no re-fetch (it's already in the page's initial `/dashboard` payload).
+  A plain on-demand `GET` with no side effects, so this is safe to mirror
+  into Smart Access's read-only design unchanged.
+
+Verified end-to-end in a real browser against local D1 (temp OPERATIONS
+account, deleted afterward): confirmed via curl that a malformed date and
+`start > end` both 400 correctly; confirmed the Central-time boundary is
+exact, not off by the UTC offset — a shipment timestamped
+`2026-08-20T00:00:00.000Z` (before 05:00 UTC, so still 2026-08-19 in
+Central time during CDT) correctly counted toward a 08/19 query and not
+a 08/20 query; confirmed in the browser that clicking "Custom range",
+entering 08/19–08/27, and clicking Apply showed "6" (matching a direct
+API call for the same range), and that "Last 14 days" correctly toggles
+back to the original fixed view showing "0" (matching local D1's real
+data, which has no shipments in the actual last-14-day window from
+today's date). `npm run typecheck` (all 3 configs), `npx vitest run`
+(141 tests, unchanged — no new pure-function unit to test; verified via
+the live endpoint instead), `npm run build` all clean. Temp account and
+its session/login-attempt/audit rows deleted afterward.
+
+## Local dev cache cleanup (disk space); new rule: a combined shipment caps at 4 orders (2026-09-30)
+
+Two unrelated requests in one message.
+
+- **Disk cleanup**: freed ~1GB locally — `.wrangler/state` (310MB: a local
+  R2 bucket simulation, a 113MB `miniflare-wobs-trace-store` observability
+  log, and the local D1 simulation, all pure disposable local-dev cache,
+  never anything real/production) deleted outright and local migrations
+  re-applied (`npm run db:migrate:local`) to restore a clean working dev
+  DB; the global npm package cache (`~/.npm`, 897MB → 273MB via
+  `npm cache clean --force`) also cleared. Neither touches anything in
+  the repo, production, or the user's own files (Downloads, real
+  Masterlist/CET reference files) — both regenerate on demand (migrations
+  for the former, `npm install`'s own re-download for the latter).
+
+- **New rule, explicit request: a single combined shipment caps at 4
+  orders.** "si hay 5 pedidos con la misma dirección, solo 4 se enviarán
+  como combinados y el pedido restante se enviará de forma individual."
+  Asked via `AskUserQuestion` what should happen for a group **larger**
+  than 5 (the example only covered exactly 5) — confirmed: overflow beyond
+  the first 4 forms its own further Combined chunk(s) of up to 4, rather
+  than every overflow order shipping individually (e.g. 8 orders = two
+  Combined chunks of 4, not 4 Combined + 4 separate Individuals).
+  - **`MAX_COMBINED_GROUP_SIZE = 4`** (`worker/lib/shipmentGrouping.ts`).
+    `groupOrdersForShipping` now splits any address+date group larger
+    than this into chunks of at most 4 before deciding Combined (chunk
+    size ≥2) vs Individual (a lone leftover) — unchanged for the common
+    case (group size ≤4). `groupKey` stays the plain address+date string
+    when a group fits in one chunk; once it splits, each chunk gets a
+    distinct `#N`-suffixed key so two orders in *different* physical
+    packages at the same real address are never reported as one group.
+  - **WHICH specific orders land in which chunk is decided by a fixed
+    internal sort — `(state, then shipping_recipient_name)`, the same
+    order the real generated report's own rows already use
+    (`fetchBatchEligibleOrders`, `shippingBatches.ts`) — not by whatever
+    order the caller happens to pass `orders` in.** Caught this as a real
+    design gap during this session's own verification, before shipping
+    it: an earlier draft sorted by `id` instead (arbitrary, but at least
+    deterministic) and passed its own tests, but that would have let the
+    Shipped tab's own from-scratch re-grouping (worker/routes/
+    shipmentsDashboard.ts) disagree with what the report-generation call
+    site actually decided and physically printed for a >4-order group —
+    exactly the "two definitions of the same thing drift apart" bug class
+    already named in `groupOrdersForShipping`'s own doc comment for the
+    Combined/Individual decision itself, just recurring one layer deeper
+    at the chunk-tie-break level. Fixed by moving the sort *inside*
+    `groupOrdersForShipping` so every caller gets the same deterministic
+    chunk assignment automatically, with no caller-side pre-sorting
+    required or relied upon.
+  - **New `findSiblingsInSameChunk(order, candidates)`**
+    (`shipmentGrouping.ts`) replaces the plain "same groupingKey" filter
+    `findCombinedSiblingShipments` (`worker/routes/shipments.ts`,
+    tracking-number-propagation-to-siblings) used to do — sharing an
+    address+date is no longer sufficient once 5+ real orders share it; a
+    tracking number entered on one order must only propagate to the
+    other members of its own physical chunk, never to an order that's
+    actually shipping in a *different* package once the cap splits one
+    real address+date group into more than one.
+  - **`orders.ts`'s `POST /detect-grouping`** (the Add Order live-preview)
+    rewritten to call `groupOrdersForShipping` directly instead of a bare
+    "any same-key order exists → Combined" check — `matches` now reports
+    specifically the real order(s) a not-yet-created draft would
+    physically pack with (which can be empty even when same-address+date
+    orders exist, if their own chunk is already full at 4).
+
+Verified precisely end-to-end against local D1 in both curl and a real
+browser (temp ADMIN account, deleted afterward): created 5 real orders at
+one address/date via the actual Add Order endpoint — `GET
+/shipping-batches/preview` correctly bucketed 4 into `SMART_COMBINED` and
+1 into `SMART_INDIVIDUAL`; generated a real batch via the real
+preview/approve flow and **downloaded and inspected the actual generated
+`.xls` files** (`scripts/inspect-xlsx.mjs`) — confirmed `SMART_COMBINED`
+contains exactly the 4 real master+product-line row sets and
+`SMART_INDIVIDUAL` contains exactly the 5th, byte-for-byte, not just a
+row-count check. Separately created 5 more real orders, marked them
+shipped, and set a real tracking number on one via the actual `PATCH
+/shipments/:id/tracking-number` endpoint — `syncedCombinedCount: 3`
+(only its 3 true chunk-mates), confirmed directly in D1 that the 5th
+order's tracking number stayed genuinely blank, and confirmed in a real
+browser that the Shipped tab's own "Combined/Individual" column agreed
+exactly (4 "Combined", 1 "Individual"). Confirmed `POST
+/orders/detect-grouping` predicts a new draft would combine with
+specifically the one real order sitting alone in the overflow chunk, not
+any of the other 4. `npm run typecheck` (all 3 configs), `npx vitest run`
+(151 tests, 10 new — chunk-cap behavior at 4/5/8/9 orders, chunk-key
+uniqueness per physical package, the state/name tie-break itself, and
+`findSiblingsInSameChunk`'s chunk-scoped sibling lookup), `npm run build`
+all clean. All synthetic test data (orders, shipments, a real generated
+shipping batch + report_files/R2 objects, import_batches rows, the temp
+account) deleted from local D1 afterward.
+
+## 195-vs-267 Dashboard audit resolved: 9 missing orders (10 records) created directly in production, real Contract Numbers supplied by the user (2026-10-01)
+
+Closes out the read-only audit started when the user compared the "Urns
+shipped" Dashboard card's new custom-date-range feature (09/21–09/27/2026
+→ 195) against their own real Masterlist's count for the same window
+(267). Full read-only reconciliation (a prior pass, same conversation)
+found: 193 orders genuinely shipped within the window; 59 shipped via one
+real bulk action outside it; 3 real date mismatches (flagged, **still not
+corrected** — explicitly deferred, see below); 1 file-duplicate/1 real
+order case; 1 ambiguous same-name case; and **9 orders genuinely missing
+from the app** (10 real shipments, since one name — Timothy Methenitis —
+turned out to be 2 separate real orders, not a file duplicate). This pass
+closes the "missing" bucket per the user's explicit instruction: *"Crea
+los 9 pedidos faltantes con la fecha que marca el masterlist y colocalos
+de una vez en enviados sin que alteres el orden de lista actual...
+también espero que podamos encontrar su LABEL de envío. Todavía no
+implementes la corrección de las 3 fechas."*
+
+- **Real Contract Numbers were the one blocking piece** (this app's
+  `contract_number` is NOT NULL and globally UNIQUE — per this project's
+  absolute standing rule, never fabricated). Everything else (real
+  address, real tracking number/carrier, real purchase date) had already
+  been found via a live, read-only EasyPost search earlier in this
+  conversation. The user resolved the blocker by attaching the real,
+  complete Masterlist file (`Copia Smart Shipment Masterlist.xlsx`,
+  Downloads — copied to the scratchpad for processing, never committed,
+  deleted immediately after use per this project's standing real-PII
+  practice). Its `Shipped` sheet (67,445 data rows) was searched by last
+  name + city/state (to disambiguate common surnames like Williams/
+  Robinson/Grace/Douglas/Goss) rather than trusting a broad substring
+  match — found all 10 real rows, and every one of them independently
+  confirmed the exact same address, order date, and tracking number
+  already found via EasyPost, cross-validating both sources against each
+  other before writing anything.
+- **Kennedy Douglas's contract number appears twice in the file**
+  (`8508000136504`, rows 52824 and 65800) — an old 2025-11-11 stale entry
+  and a corrected 2026-09-23 re-entry further down the sheet, the same
+  "stale row + later corrected re-entry" pattern already documented
+  elsewhere in this file (the 2026-09-07 "98 duplicate-row" fix). Used
+  the later occurrence, matching that established precedent.
+- **Created directly via SQL** (`wrangler d1 execute --remote`, one new
+  `import_batches` row, `HISTORICAL_BACKFILL`, attributed to the existing
+  `tmp-masterlist-admin@example.com` account already established in this
+  project as the real audit-of-record identity for this class of
+  masterlist-recovery work) rather than through the real `POST /orders`
+  Add Order endpoint — no production staff login is available to this
+  session, and this is the same direct-SQL fallback already used
+  repeatedly for this exact scenario (Hoyt/Bauer, the "6 missing
+  Masterlist orders," the "4 more" pass). Category inferred from the
+  `Legacy_` prefix (Stoneburner, Kennedy Douglas → LEGACY; the other 8 →
+  SMART, confirmed against the Masterlist's own text, not guessed).
+  Remarks preserved verbatim where present (`"1 URN"` ×3, `"1 BOOK"` for
+  Lopez-Chavez — a real book/urn case, same pattern as the already-
+  documented Sarah Loriver split-shipment order elsewhere in this file).
+  `order_status`/`shipments.normalized_status` set from each shipment's
+  **real, current** EasyPost tracker status (9 `DELIVERED`, 1 Lee Goss
+  `OUT_FOR_DELIVERY` → order `IN_TRANSIT`, via the same
+  `shipmentStatusToOrderStatus` mapping `shipmentSync.ts` already uses)
+  rather than the Masterlist's own stale `pre_transit` snapshot from
+  whenever that file was last saved.
+- **Real bug caught and fixed in the same pass, before reporting
+  done**: the first insert set `shipments.shipped_at`/`delivered_at` to
+  the current timestamp (mirroring `applyTrackerSnapshot`'s real behavior
+  when a live sync runs today) — but `computeUrnsShippedInRange`'s
+  effective-date logic is `shipped_at ?? label_created_at`, so a non-null
+  `shipped_at` of "today" would have made all 10 of these real,
+  3-year-old-relative-to-today shipments count toward *today's* date
+  instead of their real Sep 21–25 ship dates — directly defeating the
+  whole point of this fix, which was to correct the 09/21–09/27 figure
+  specifically. Caught by re-deriving the query's own effective-date rule
+  before declaring success, not by re-reading the code in the abstract.
+  Fixed by `UPDATE`-ing all 10 new shipments' `shipped_at`/`delivered_at`
+  back to `NULL`, letting `label_created_at` (the real historical date,
+  already set correctly) drive the effective date instead — matching how
+  every other Masterlist-Backfill-sourced shipment in this app already
+  behaves (none of them populate `shipped_at` either, per the 2026-09-09
+  "Shipped year-to-date undercounted" fix elsewhere in this doc).
+- **Verified precisely, not just "looks right"**: re-ran
+  `computeUrnsShippedInRange`'s exact query logic directly against
+  production for 09/21–09/27 after the fix — **total 195 → 205** (+10
+  real shipments), **urns 195 → 204** (+9 — Lopez-Chavez's real "1 BOOK"
+  correctly excluded by the same `isNonUrnItem()` keyword rule the
+  Dashboard card itself uses, so the new figure isn't a round, suspicious
+  +10). Also confirmed, per the user's explicit "no debería aparecer
+  hasta arriba" requirement, that these 10 rank by `label_created_at`
+  around position ~280–290 among all non-return-to-sender shipments
+  (278 real shipments have a more recent `label_created_at`) — comfortably
+  inside the Shipped tab's normal 500-row view, nowhere near the top.
+- **Not done, per explicit instruction**: the 3 real date-mismatched
+  orders (Doris J Souza, Claudette M McGuffee, Starlene L Reams-Butler)
+  flagged during the original audit remain **untouched** — "Todavía no
+  implementes la corrección de las 3 fechas" is still standing; revisit
+  only when the user asks.
+
+Pure production data operation — no application code changed, so no
+typecheck/test/build/deploy cycle was needed or run. All local scratch
+files holding real PII from this investigation (the copied Masterlist
+file, the EasyPost raw-shipment dump and matching scripts carried over
+from earlier in the same conversation, the generated INSERT SQL) deleted
+immediately after the writes were verified.
+
+## Follow-up, same investigation: the 59 bulk-dated orders and 1 of the 3 flagged date-mismatches corrected; the other 2 left deliberately pending (2026-10-02)
+
+Direct continuation of the section above, same conversation. The user asked
+to (1) correct the 59 real orders whose `label_created_at` was stamped
+2026-09-28 by one bulk "mark as shipped" click (their real ship date,
+confirmed in the Masterlist's `Processed Date (Shipping)` column, is
+uniformly 2026-09-25), and (2) finally implement the correction for the 3
+originally-flagged date-mismatched orders.
+
+- **The 59**: all shared the identical stale `label_created_at
+  2026-09-28T10:22:16.711Z`; the Masterlist's `Shipped` sheet confirmed all
+  59 contract numbers have the identical real Processed Date `2026-09-25`
+  (further proof they were one real same-day batch, just recorded 3 days
+  late) — `UPDATE shipments SET label_created_at =
+  '2026-09-25T00:00:00.000Z' WHERE label_created_at =
+  '2026-09-28T10:22:16.711Z'` (59 rows), audited as
+  `SHIPMENTS_LABEL_CREATED_AT_CORRECTED_TO_REAL_MASTERLIST_DATE`. All 59
+  also have a real tracking number available in the Masterlist that isn't
+  yet in the app (`provider: MANUAL`, `tracking_number: NULL` currently) —
+  flagged to the user as a separate, not-yet-applied opportunity, not
+  bundled into this date-only request.
+- **Doris J Souza** (one of the 3 named mismatches): her app shipment had
+  **no tracking number at all** — a clean gap, not a conflict. Applied her
+  real tracking number (`383821760010`, found in the Masterlist) through
+  the actual production `PATCH /shipments/:id/tracking-number` endpoint
+  (via a temp `tmp-datefix-1001@example.com` OPERATIONS account, self-
+  registered through the real `/api/v1/auth/register` endpoint) rather than
+  raw SQL, so it gets a real EasyPost tracker registration — confirmed
+  `easypostRegistered: true`, real current status `delivered` (more
+  current than the Masterlist's own stale "pre_transit" snapshot). Then
+  corrected `label_created_at` to the real `2026-09-22` Masterlist date.
+  **Caught and fixed a real repeat of the same mistake from the section
+  above**: the live PATCH endpoint stamps `shipped_at`/`delivered_at` with
+  "now" (today), which — exactly like the original 10 missing orders —
+  would have made her count toward *today's* date instead of her real
+  09/22 ship date; re-nulled both so `label_created_at` drives the
+  effective date, confirmed by re-running the same window query before
+  declaring this done (catching this twice in one conversation is a sign
+  to make this a checklist item, not just a one-off fix, the next time
+  this pattern comes up).
+- **Claudette M McGuffee and Starlene L Reams-Butler — the other 2 named
+  mismatches — investigated, found to be genuinely different from Souza's
+  case, and left untouched by explicit user instruction.** Both already
+  have a real, complete, DELIVERED shipment in the app (from late Aug/
+  early Sept). The Masterlist lists each contract number a *second* time,
+  further down the `Shipped` sheet, with a **different real tracking
+  number** dated 2026-09-23. Verified directly against live EasyPost (read-
+  only): both newer tracking numbers are real, registered, delivered
+  shipments — and both are addressed to the **exact same name and exact
+  same address** already on file for that person. This is not a stale/
+  corrected duplicate row (the Kennedy Douglas pattern from the prior
+  section) — it's two genuinely separate real packages sent to the same
+  person weeks apart. The user confirmed directly: *"conserva ambos
+  envíos ya que fueron pedidos reales y distintos que ambas realizaron"* —
+  these are two separate real orders, not one order with two shipments.
+  **Real blocker**: `orders.contract_number` is `UNIQUE` by design
+  (exactly to prevent this kind of collision), and the Masterlist reused
+  the *same* Contract Number for both of each person's orders — so the
+  second order can't be created without its own, different, real Contract
+  Number, which this session doesn't have and won't fabricate (standing
+  rule). Flagged to the user; **they confirmed they don't have it right
+  now and asked to leave both pending**, to be revisited once they find
+  the real numbers — tracked in a persistent memory entry
+  (`project_pending_mcguffee_reamsbutler_second_orders`, outside this
+  repo) with every real detail already confirmed (addresses, tracking
+  numbers, EasyPost shipment/tracker ids, dates) so a future session can
+  create both immediately without re-researching, rather than relying on
+  this CLAUDE.md entry alone to resurface it.
+- **Final verified count for the original 09/21–09/27/2026 audit window**,
+  recomputed via `computeUrnsShippedInRange`'s exact query logic directly
+  against production after every fix above: **265 orders** (**264** after
+  excluding the one real "BOOK" remark) — up from the original 195, and up
+  from 205 after just the 10 originally-missing orders. Will reach the
+  user's original real target of 267 (266 urns) once the 2 pending
+  McGuffee/Reams-Butler orders are created.
+
+Pure production data operation — no application code changed, no
+typecheck/test/build/deploy cycle needed. The temp `tmp-datefix-1001@
+example.com` account's session/login-attempt rows should be cleared once
+this whole reconciliation is fully closed out (kept live for now in case
+the pending 2 orders get created in the same conversation); all local
+scratch files from this pass (the re-copied Masterlist file, the 59-row
+extraction JSON) deleted after use.
+
+## Combined shipments are PAIRS (cap 4 → 2); 7 orphaned `vite build --watch` processes closed (2026-10-05)
+
+User sent a real screenshot of today's generated **Smart-Combined** file: 3
+orders at one address (2831 Glendon Ave, Los Angeles) all sat in the Combined
+file, when only two of them had a shipping partner. Their words: "todos se
+deberían de agrupar en pares… si fueran 4 pedidos todos hubiesen quedado en
+«Smart» pero solo hay 3."
+
+- **Root cause — my own reading of the 2026-09-30 rule.** That request said a
+  combined shipment caps at 4 ("5 orders → 4 combined + 1 individual"). I built
+  `MAX_COMBINED_GROUP_SIZE = 4` (chunks of up to 4), which satisfies that
+  example but also ships 3 same-address orders as one Combined group of 3 (and
+  7 as 4 + 3, never leaving an odd one out). What the user actually meant is
+  **pairs**: 2 → one pair, 3 → a pair + 1 Individual, 4 → two pairs (all
+  Combined), 5 → two pairs + 1 Individual, 7 → three pairs + 1 Individual.
+- **Fix = one constant.** `worker/lib/shipmentGrouping.ts`:
+  `MAX_COMBINED_GROUP_SIZE` 4 → **2**. The chunking mechanism
+  (`groupOrdersForShipping`, `findSiblingsInSameChunk`) was already general, so
+  every consumer follows automatically: report generation/preview
+  (`shippingBatches.ts`), `/todays-report`, the Shipped tab's Combined/
+  Individual column, Add Order's live-detect, and combined-tracking-number
+  propagation (a tracking number now only propagates to the pair partner).
+  Doc comments in `shipmentGrouping.ts`, `shipments.ts`, `orders.ts` updated;
+  `shipmentGrouping.test.ts` rewritten for pair semantics (3 → pair + single,
+  4 → two pairs, 5, 7, plain groupKey for exactly 2, name-sort tie-break,
+  sibling lookup per pair) and the old "three+ group together" test removed.
+- **Which order is the odd one out** is the same deterministic rule as before
+  — pairs form in `(state, shipping_recipient_name)` order and the leftover is
+  the last one — so the report, Shipped tab and Add Order can never disagree.
+  Real case: `8502000154185` Block + `8502000154187` Short, Christopher → pair
+  (`SMART_COMBINED`); `8502000154186` Short, Rebecca → `SMART_INDIVIDUAL`.
+  The user didn't say which of the three should stand alone; if they'd rather
+  pair the two "Short" orders, that's a per-order `combined_override`, not a
+  rule change.
+- **Verified**: `npm run typecheck` (3 configs), `npx vitest run` (152 tests),
+  `npm run build` clean. Local `wrangler dev` (on port 8791 — **not** 8787,
+  which other projects on this Mac use) with the exact screenshot scenario:
+  3 same-address Smart orders → `SMART_COMBINED: 2`, `SMART_INDIVIDUAL: 1`;
+  downloaded the real `.xls` files and confirmed which names landed where; the
+  Shipped tab's column agreed (2 Combined, 1 Individual); a 4th order →
+  all 4 Combined. Deployed (Version ID `37e3f9ee-9a7b-4e14-b720-8f7e282cc3be`);
+  production today's `/todays-report`: `SMART_COMBINED` 6 rows, `SMART_INDIVIDUAL`
+  9, and the real downloaded files put the Glendon trio exactly as above.
+  **Files already generated before this deploy are stale** — today's Report
+  History entry updates in place the next time "Generate & download reports"
+  is clicked.
+- **Side effect to remember**: local `wrangler dev` reads `.dev.vars`, which
+  holds the **real production** `EASYPOST_API_KEY`. Creating a local order via
+  Add Order *with a tracking number* therefore registers a **real** EasyPost
+  tracker — this pass created 4 (`trk_33a6c1ec…`, `trk_6318296b…`,
+  `trk_dcd552d7…`, `trk_cae14658…`) for made-up numbers `38400000000N`, and
+  one of them turned out to be a real in-transit FedEx number. Harmless (no
+  webhook match, nothing in production D1) but it's clutter/cost in a real
+  account. For local grouping tests, omit `tracking_number` and use
+  `POST /orders/mark-shipped`, which never calls EasyPost.
+- **Housekeeping, same request**: closed the 7 orphaned
+  `node …/vite build --watch --mode development` processes (parent PID 1,
+  running since 2026-08-27 — leftovers from earlier `npm run dev` sessions).
+  Verified each command path was this project's before killing; the unrelated
+  "Konta" project's files and its Python server were not touched and must
+  never be (explicit user instruction). Also freed ~1.1 GB: npm download cache
+  + `_npx` cache, 782 old wrangler log files, and PII scratch files.
+
+**Follow-up, same day — "never split same-address orders" confirmed, tests only.**
+User asked that the odd-one-out choice never mix addresses (example: Charlie
+Simon + John Miles at one address, Leslie Anne at another → pair the first two,
+Leslie Individual). Already how the code works: `groupOrdersForShipping`
+buckets by address + order date *first*, and the `(state, name)` sort only
+decides pair membership *inside* one bucket. Added 3 regression tests
+(`shipmentGrouping.test.ts`, now 24 there / 155 total) for exactly that: the
+user's example, an other-address order that sorts alphabetically *between* two
+same-address orders (all input orders), and 2 + 2 + 1 across three addresses.
+No app code changed, nothing to deploy. The only time same-address orders are
+ever separated is an **odd** count at one address (3, 5, …) — one has to be
+left over, per the pairs rule above. Boundary worth remembering: "same address"
+also means same Order Date (2026-09-14 rule); same address on different days
+never pairs.
+
+## Duplicate Order Number with a different name → "name conflict" the user resolves; table legends moved outside the scroll frame (2026-10-14)
+
+Real case that prompted it: order `810230003835` was stored as "Henley, Jill A";
+a later Legacy file (10/14) carried the same Order Number as "Hensley, Jill A"
+— the correct spelling — and the CET import silently skipped that row and
+**threw its data away** (`import_issues.incoming_value` was always null for
+duplicates), leaving no way to pick the right one. Asked for: choose which
+record to keep, plus a legend like "Partially shipped" in another colour, and
+all legends outside the scrolling frame.
+
+- **Rule**: a duplicate whose name is *the same person* is skipped exactly as
+  before. A duplicate whose name *differs* is no longer discarded — it is
+  stored as an open `DUPLICATE_NAME_CONFLICT` issue (migration `0020`, which
+  rebuilds `import_issues` because `issue_code` is CHECK-constrained; the 8
+  production rows and all indexes were verified intact afterward) carrying the
+  uploaded names/address as JSON in `incoming_value` and pointing at the
+  existing order via `existing_order_id`. Nothing about the order changes until
+  staff decide.
+- **Same person?** (`worker/lib/nameConflicts.ts`, 14 tests): token-set
+  comparison — case, commas, punctuation and the `Legacy_` prefix ignored, so
+  "Henley, Jill A" = "Jill A Henley" but "Henley" ≠ "Hensley". A dropped middle
+  initial ("Jill A Hensley" vs "Jill Hensley") is *not* flagged, but only when
+  the smaller side has ≥2 tokens (a lone surname never matches a full name).
+  The incoming name is checked against **all three** stored name fields
+  (shipping recipient, purchaser, beneficiary), because orders made before the
+  2026-09-17 Beneficiary-first change or backfilled from the Masterlist can
+  have the same person under a different field — otherwise they'd raise false
+  conflicts. A soft-deleted existing order never raises one.
+- **Re-uploading doesn't re-raise a decided conflict.** `loadKnownConflictKeys`
+  returns every `existing order id + normalized incoming name` ever recorded,
+  open **or resolved** (one zero-parameter query), so a "Keep current" decision
+  sticks and the same file uploaded again just reports "already registered".
+- **Resolving** (`POST /api/v1/orders/:orderId/name-conflicts/:issueId/resolve`,
+  any authenticated staff, `worker/routes/orders.ts`): `KEEP_CURRENT` closes the
+  conflict; `USE_NEW` replaces the order's names + delivery address (street,
+  secondary, city, zip) with the uploaded ones. Deliberately **not** state,
+  dates, hold, status or shipment — a different spelling isn't a reason to touch
+  the legally-required hold period. 409 while the order is `BATCHED` (its report
+  was generated from the old data — same "void the batch first" rule as Hold /
+  soft-delete). Audited as `ORDER_NAME_CONFLICT_USED_NEW` /
+  `ORDER_NAME_CONFLICT_KEPT_CURRENT` with the full before/after. The update and
+  the issue-close go through `runAtomicBatch`.
+- **Import response** gains `nameConflictCount` and a `NAME_CONFLICT` reason on
+  `duplicates` (with `incomingName`); the "on file" name reported there is the
+  **shipping recipient's**, not the purchaser's (which is often a funeral-home
+  staff member and read as the wrong person). `ImportsPage.tsx` shows a separate
+  "Needs review" banner for them, apart from the plain "Skipped as duplicate".
+- **Shipments page** (staff only): the three staff routes attach `nameConflicts`
+  to each row via `loadOpenNameConflicts` (partial index
+  `idx_import_issues_open_name_conflict`, no bound parameters — see the D1
+  ~100-parameter ceiling). **Not attached inside the shared `build*Payload`
+  functions**, so Smart Access never receives it (verified: no `nameConflicts`
+  key and no incoming name in its payload) — it is a read-only realm that can't
+  resolve one anyway. Rows with an open conflict are highlighted **amber** (not
+  burgundy, which already means "partially shipped"; amber wins when a row is
+  both), and the Ship To - Name cell gets a "Review name" button that opens a
+  side-by-side comparison with **Keep current / Use new name / Decide later**
+  (`src/components/NameConflictReview.tsx`).
+- **`Modal.tsx` now renders through a portal into `document.body`.** Opened from
+  inside a table cell, the first version was painted *under* later rows: the
+  frozen columns are `position: sticky; z-index`, which creates stacking
+  contexts, and a `position: fixed` overlay nested in one is trapped in it.
+  Caught by actually clicking it in the browser, not by typecheck — worth
+  remembering for any future popover launched from a table cell.
+- **All legends moved outside the scroll frame** (explicit request, with the
+  user's "¿qué opinas?" answered yes): previously "Partially shipped" lived
+  *inside* the table frame, so staff had to scroll past every order to read it.
+  They now render in a `.table-legends` strip directly below `.sheet` — the
+  frame keeps absorbing the remaining height and the strip takes only what it
+  needs — each only when a row it explains is on screen. Done on both the staff
+  page and the Smart Access mirror (which has the Partially-shipped legend only;
+  it has no conflict UI). New `NameConflictLegend` + amber swatch
+  (`.legend-swatch-conflict`).
+
+Verified locally on port 8791 (real browser, not just curl) with synthetic
+files: a Legacy file, then a later one with one same-person-different-format
+row (correctly *not* a conflict), one Henley→Hensley-style spelling change and
+one completely different person. Both conflicts rendered amber with the button
+and legend, the modal showed on-file vs uploaded side by side, "Use new name"
+updated name + address while leaving state / `eligible_ship_at` / status
+untouched, "Keep current" left the order alone, both were audited, and
+re-uploading the file after the decisions raised nothing. `npm run typecheck`
+(3 configs), `npx vitest run` (169 tests, +14), `npm run build` clean. Migration
+`0020` applied to production, deployed (Version ID
+`2f087d88-69e2-4063-8b74-fd987887fa56`), live JS bundle SHA-256 identical to the
+local build, and the three staff Shipments endpoints returned 200 in production
+with a `nameConflicts` array on every row. All test data (orders, issues,
+batches, the temp local and production accounts, local dev server) removed.
+
+**Not done on purpose**: order `810230003835` was **not** fixed by hand — the
+user asked only for the feature and will use it. The discarded 10/14 row can
+only be recovered by re-uploading that file (the earlier batch was
+`IMPORTED_WITH_WARNINGS`, so the page will ask to confirm "Upload anyway"; the
+other rows in it will simply report "already registered"), after which the
+Henley/Hensley conflict appears amber in Shipments.
+
+## "No option to choose on a duplicate" (it was an identical row) and the 291-vs-279 urn count (2026-10-15)
+
+Two reports in one message; both investigated against real production data
+(read-only) before touching anything.
+
+- **The duplicate that "just skipped" (Order Number `810230003839`, Crosmun,
+  Jean) was byte-for-byte identical to the order already on file.** The
+  uploaded file was pulled back out of R2 (`import_batches.storage_location`,
+  bucket `order-shipment-files-v2` — every CET upload is kept there) and the
+  skipped row compared directly: same name, address, phone, Sale Date, Sale
+  Entry. It had been imported by the 10/14 Legacy file; the 10/15 file simply
+  re-lists it. So there was nothing to choose — the name-conflict review built
+  on 2026-10-14 only fires when the name *differs*, exactly as agreed. The
+  10/14 Henley/Hensley row (`810230003835`) has still **not** been re-uploaded
+  (no new batch exists), so that conflict doesn't exist yet.
+  - Fixed the *messaging* so this can't be mistaken for a missing feature: the
+    import result now says why each plain duplicate needed no choice —
+    `IDENTICAL` ("identical to the order on file, nothing to change"),
+    `ADDRESS_DIFFERS` (same person, but the file carries another delivery
+    address and it was **not** applied), or `NAME_ALREADY_FLAGGED` (a differing
+    name already raised/decided earlier). The `import_issues` message carries
+    the same wording. The "on file" name in that list is now the shipping
+    recipient, not the purchaser (often a funeral-home staff member).
+  - **Known gap, flagged not built**: a duplicate with the same name but a
+    *different address* is still skipped (now visibly, via `ADDRESS_DIFFERS`)
+    rather than offered for review. Making it reviewable reuses the same
+    conflict flow but needs the incoming `state` captured and a guard on "Use
+    new" (state drives the hold period) — waiting on the user's go-ahead.
+- **Urns last 7 days: Masterlist 291 vs app 279 — the window is Mon 10/05 –
+  Fri 10/09.** Reproduced exactly: the Masterlist `Shipped` sheet has 293 rows
+  with a Processed Date in that window (291 once the 2 "book"/"medallion"
+  remarks are excluded, the same keyword rule the Dashboard uses), and the app's
+  real `GET /dashboard/urns-shipped` returns **279**. Order-by-order comparison
+  (by Contract Number) over 10/01–10/15 (Masterlist 620 vs app 587, gap 33):
+  - 23 Masterlist shipments have **no order in the app at all** (22 distinct
+    numbers; `8477000063140` is shared by two people, Sally and Ronald Clyburn).
+    They never came through a CET file or Add Order — CET was uploaded every
+    business day, these were typed straight into the Masterlist. 11 of them fall
+    in the 10/05–10/09 window (10 urns + 1 book).
+  - 3 orders were marked shipped in the app days **before** the Masterlist's
+    real date (`8477000155062` 09/30 vs 10/05, `8302000155007`/`…010` 09/29 vs
+    10/06; manual "mark as shipped", blank tracking). 3 more outside the window
+    show the same thing (`8476000154424` 09/17 vs 10/01; the Ottmar pair
+    `8471000153892/893` 09/18 vs 10/14, names also swapped between the two).
+  - 4 Masterlist rows have the literal placeholder `Smart Order` instead of a
+    contract number (unmatchable — same class as the earlier "New order" row).
+  - Arithmetic for the window: 291 − 279 = 12 = 10 missing urns + 2 date-shifted
+    urns (the third date-shifted one is a book) − 1 order the Masterlist marks as
+    a book but whose app Remarks don't say so, so the app counts it.
+  Delivered `Pedidos_Masterlist_vs_App_Oct2026.csv` (33 rows, with the cause of
+  each). **Nothing was written to production** — creating the 22 orders and
+  correcting the 6 dates/tracking numbers needs the user's explicit go-ahead
+  (same flow as the 2026-10-01 195-vs-267 reconciliation). The `Smart Order`
+  rows and the shared `8477000063140` number can't be created without real,
+  distinct Contract Numbers from the user (never fabricated).
+- Used the app's own `GET /dashboard/urns-shipped` through a temp production
+  account to confirm 279 rather than trusting my own SQL (which agreed);
+  account and all PII scratch files (the Masterlist copy, the file pulled from
+  R2, comparison JSON) deleted afterward. `npm run typecheck`, `npx vitest run`
+  (169 tests), `npm run build` clean; verified the three duplicate cases
+  (identical / same name + different address / different name) against local D1
+  with synthetic files. Deployed (Version ID
+  `55ed47f7-f66d-4a63-a045-c300639a266d`), live JS bundle SHA-256 identical to
+  the local build.
+
+## Follow-up 2026-10-15: duplicates show the order already on file; 22 Masterlist orders created; the "6 wrong dates" were really re-sends
+
+The owner asked for two things: (1) on every skipped duplicate — even an
+identical one — show the order that was already in the system, and (2)
+"create the 22 orders and fix the 6 dates and trackings" from the previous
+report.
+
+- **Existing-order context on duplicates.** New `worker/lib/existingOrderContext.ts`
+  (`loadExistingOrderContext`, chunked at 50 for D1's ~100-parameter ceiling)
+  returns, per Contract Number: name (with the Legacy_ prefix the Shipments page
+  shows), purchaser, address, Order Date, status, soft-delete state, the upload
+  that created it and when, and its latest shipment/tracking. It is attached to
+  the `POST /imports/cet` result (`duplicates[].existingOrder`) **and** to
+  `GET /imports/:importId/issues` for duplicate-type issues (looked up by
+  Contract Number, so uploads from before this existed get it too — verified
+  against the real 10/15 batch: Crosmun, Jean → created by the 10/14 Legacy
+  file, ON HOLD). `ImportsPage.tsx` shows it as an "Already in the system" card
+  (`ExistingOrderCard.tsx`) under each skipped/needs-review duplicate and as its
+  own full-width row in the per-batch Issues table, with a **"Find it in For
+  Shipping / Shipped / Removed-Cancelled / Deleted Orders →"** link chosen from
+  the order's real location. `ShipmentsDashboardPage` now honours `?search=` as
+  the initial search term so that link lands on the order (previously search was
+  local state only).
+- **22 orders created in production** (direct SQL, one new `HISTORICAL_BACKFILL`
+  import batch "Manual Masterlist recovery 2026-10-15…", audit row per order,
+  attributed to the kept `tmp-masterlist-admin` account): every Masterlist
+  `Shipped` row dated 10/01–10/14 whose Order Number had no order in the app.
+  ZIP and phone aren't in the Masterlist, so they're blank (like the earlier
+  recoveries). Category from a `Legacy_` prefix (only Theresa Peeler), names
+  stored **without** the prefix (see the bug below). Real tracking numbers were
+  then registered through the actual `PATCH /shipments/:id/tracking-number`
+  (real EasyPost trackers, statuses DELIVERED/IN_TRANSIT straight from the
+  carrier). Because that endpoint stamps `shipped_at`/`delivered_at` with *now*,
+  those were cleared afterwards so `label_created_at` (the Masterlist Processed
+  Date, stored at **12:00 UTC**) stays the shipping date the Dashboard counts —
+  the same trap hit on 2026-10-02. Result: 10/05–10/09 urns went 279 → **289**
+  (Masterlist 291); 10/01–10/15 went 587 → **609** (Masterlist 620).
+- **Corrected my own diagnosis — the 6 "wrong dates" were not wrong.** Before
+  changing any date I pulled *every* Masterlist row per Order Number (the first
+  report only looked at 10/01+): each of the six has **two** rows — an earlier
+  one whose date and tracking match what the app already has (9/17, 9/18, 9/29,
+  9/30) and a later one (10/01, 10/05, 10/06, 10/14) that is a **second
+  shipment/re-send under the same Order Number**. Moving the app's date to the
+  later one would have destroyed the correct first shipment. So only the missing
+  **first-shipment tracking numbers** were filled in (7 shipments, incl. Powell's
+  combined partner `8477000155059`, via the real endpoint; Spear and Powell
+  pairs propagated as designed), dates untouched. The Ottmar names look swapped
+  in the *later* Masterlist row only; the app's names match the first row, so
+  they were left alone. **Still not represented:** the 6 second shipments, the
+  second Clyburn (`8477000063140` is shared by Sally and Ronald — only Sally was
+  created), and the 4 `Smart Order` rows with no number. Waiting on the owner:
+  add re-sends as extra `shipments` rows on the same order (schema allows it;
+  they'd show as extra Shipped rows and count in urn totals), or as separate
+  orders with their own numbers (same blocker as McGuffee/Reams-Butler).
+  Lesson: **for a Masterlist Order Number that appears more than once, look at
+  all its rows before calling a date "wrong" — a later row is usually a re-send.**
+- **Three latent bugs of my own, fixed in the same pass (disclosed):**
+  (a) the two orders I created by hand on 2026-10-01 (`8303000153823`,
+  `8508000136504`) stored the `Legacy_` prefix *in* the name, so they showed as
+  `Legacy_Legacy_…` and printed double on the reports — stripped. (b) the 60
+  shipping dates corrected on 2026-10-02 were stored at 00:00 UTC = 7pm the
+  previous day Central, so Dashboard ranges counted them a day early — moved to
+  12:00 UTC. (c) **Not fixed, flagged:** the original Masterlist Backfill stored
+  9,719 `label_created_at` values at 00:00 UTC (`toEligibleShipAtInstant`), so
+  Dashboard/custom-range counts for those older dates are shifted one Central
+  day early. Same fix (12:00 UTC) would cure it; it's a 9.7k-row write nobody
+  asked for, so it's waiting on the owner's go-ahead.
+- Verified: `npm run typecheck`, `npx vitest run` (169), `npm run build`; the
+  card, the per-batch issues row and the pre-filled Shipments search were
+  exercised in a real browser against local D1, and the real 10/15 batch was read
+  through a temp production account (deleted afterward). Deployed (Version ID
+  `5dd9e4c2-2879-436d-beb9-d194a20174fe`), live bundle SHA-256 identical. The temp
+  `tmp-recover-1015@example.com` row is kept as the audit-of-record for the 29
+  tracking writes (sessions/login attempts cleared); all PII scratch files deleted.
+
+## 2026-10-15 (later): re-sends added as extra shipments; the 341 was an 8-day range; "Last 7 days" on Shipped; the 9,719-date shift is unrelated
+
+- **"341 in the last 7 days" was an 8-day range.** The owner's screenshot used the
+  Urns card's custom range 10/05–10/12 (Mon–Mon): 289 urns for 10/05–10/09 plus
+  52 on 10/12 = 341. Logistics' **291** is the Mon–Fri week 10/05–10/09. Nothing
+  had overshot.
+- **Does fixing the 9,719 backfilled dates solve it? No — measured, not assumed.**
+  All 9,719 `label_created_at` values at 00:00 UTC are dated 2026-01-05 to
+  2026-09-07 (none from 09/08 on), so for any October range the count is
+  identical with or without the fix (0 rows affected for 10/05–10/12). It would
+  only move older ranges by ±1 at the edges (e.g. 09/01–09/07 shows 3 where the
+  Masterlist dates give 4; August 966 vs 965). Still a real, small inaccuracy;
+  **not applied** — waiting on the owner's go-ahead.
+- **Re-sends are now extra `shipments` rows on the same order** (owner chose
+  option A): Hirschmiller `8476000154424` (10/01), Powell `8477000155062` (10/05),
+  Spear `8302000155007` / `…010` (10/06), Ottmar `8471000153892` / `…893`
+  (10/14), all with their real tracking numbers registered through the real
+  endpoint. First shipments were verified untouched afterwards. Result:
+  10/05–10/09 is now **293 shipments / 291 urns — exactly the Masterlist**;
+  10/05–10/12 is 343 urns (Masterlist 291 + 52); 10/01–10/15 is 615 vs 620.
+  The 5 still missing are Ronald Clyburn (shares `8477000063140` with Sally) and
+  the 4 `Smart Order` rows — they need real, distinct Contract Numbers.
+  - **Migration `0021`: `shipments.remarks`** (per-package note, nullable). The
+    order-level Remarks can't say that ONE package was books ("2 BOOKS" on
+    Powell's re-send) while another was the urn, so the urn counts
+    (`buildDashboardPayload`, `computeUrnsShippedInRange`) read the shipment's
+    note first and fall back to the order's Remarks. Shown as "This package: …"
+    under Remarks on the Shipped tab (staff and Smart Access).
+  - **Code made safe for orders with more than one shipment** (it had silently
+    assumed one): the Shipped tab keys rows by `shipmentId` (it used `orderId`,
+    which would have duplicated React keys); the Combined/Individual grouping
+    feeds each *order* once (a two-shipment order would otherwise have paired with
+    itself); and combined-tracking propagation
+    (`findCombinedSiblingShipments`) now only reaches the sibling's shipment from
+    the **same Central day** (`sameDayShipments`, 4 tests) — otherwise editing a
+    re-send's tracking number would overwrite the sibling order's original
+    shipment. The Spear pair (same address, same day, two different trackings)
+    still cross-propagates by design, so their zip was blanked only while each
+    one was patched and restored right after (verified both back to 85711).
+  - As on 2026-10-02 and 10-15, registering a tracking number stamps
+    `shipped_at`/`delivered_at` with *now*; cleared on the new shipments so the
+    Masterlist date (`label_created_at`, 12:00 UTC) stays the shipping date.
+- **"Last 7 days" added to the Shipped year-to-date card** (both staff and Smart
+  Access). Both the 7- and 15-day options are now **calendar days in Central time
+  ending today** (7 = today plus the previous 6, since 10/09 when run on 10/15)
+  instead of "now minus N × 24h", which moved with the time of day and could never
+  be matched by counting calendar days; the caption says "(today included)". This
+  changes the 15-day number slightly (it used to be a rolling 15 days, since 09/30).
+  A payload cached before the field existed simply hides the option. Note the
+  rolling "last 7 days" (10/09–10/15) is not logistics' Mon–Fri week — use the
+  Urns card's custom range for that.
+- Verified locally (a two-shipment order with a "2 BOOKS" package: two Shipped rows,
+  note shown, urns 2 of 3, Combined pairing unchanged, dropdown shows Last 7 days)
+  and in production through a temp account (kept as audit-of-record, sessions
+  cleared). `npm run typecheck`, `npx vitest run` (173), `npm run build` clean.
+  Deployed (Version ID `c4fa30a2-762b-4a79-a0e3-a1a9722d047e`), live bundle
+  SHA-256 identical.
+
+## 2026-10-15 (evening): a different delivery address is now reviewable too; the "7 days" count explained
+
+- **Same-name / different-address duplicates are now reviewable** (explicit
+  go-ahead, flagged as a gap in the previous section). A duplicate Order Number
+  becomes an open conflict when the uploaded **name or delivery address** differs
+  from the order on file; the same person at the same address stays a plain
+  "identical" skip. The issue code is still `DUPLICATE_NAME_CONFLICT` (it now
+  means "name and/or address" — renaming it would need another `import_issues`
+  rebuild for no behavioural gain); `field_name` says "Name", "Address" or "Name
+  and address".
+  - `worker/lib/nameConflicts.ts`: `addressesDiffer` compares street + city
+    (when both sides have one) and ZIP only when **both** have one — orders
+    recovered from the Masterlist have no ZIP, and missing data isn't a
+    different address; case, punctuation and ZIP+4 are ignored ("1410 S. Acacia
+    Ave." = "1410 s acacia ave"). State is deliberately *not* part of the
+    comparison. `conflictKey` now includes the address, so a decision about one
+    uploaded row doesn't cover the same person at another address, while keys
+    from conflicts recorded before this (the stored JSON always had the address)
+    still match, so earlier "Keep current" decisions stick.
+  - **"Use the uploaded data" applies only what differs** (`POST
+    /orders/:orderId/name-conflicts/:issueId/resolve`): the same person at a new
+    address keeps the name on file; a corrected name at the same address keeps
+    the address; an empty uploaded ZIP never erases one on file. **A different
+    state is refused (409 `STATE_DIFFERS`)** — the state sets the hold period, so
+    the dialog tells staff to choose "Keep current" and fix it by hand. The audit
+    row records only the fields actually changed.
+  - UI: the button reads "Review differences"; the dialog highlights the name
+    and/or address lines that differ ("Which record is correct?" / "Use the
+    uploaded data"); the legend and CET Uploads banner say "name or address"; the
+    import result reports `NEEDS_REVIEW` with `differs: ["NAME","ADDRESS"]` and both
+    addresses, and the old `ADDRESS_DIFFERS` detail is gone (`IDENTICAL` or
+    `ALREADY_FLAGGED` remain).
+  - Verified locally with five rows (identical with punctuation/case only,
+    address only, name only, both, address + state): classified correctly; "Use"
+    on an address-only row changed the street and left the name; the state case
+    returned 409; a re-upload raised nothing new. `npx vitest run` 177 (+4).
+    Deployed (Version ID `f294df8f-dcf9-4f29-945f-c4268806179d`); production read
+    endpoints smoke-tested through a temp account (deleted).
+- **"275 + 5 pending, still 11 short of 291" mixes two windows.** The card's
+  *Last 7 days* is the rolling window 10/09–10/15 and counts **all** shipments;
+  logistics' 291 is the Mon–Fri week 10/05–10/09 and counts **urns**. Measured
+  against the Masterlist for 10/09–10/15: 279 rows (278 urns), of which exactly 4
+  are the `Smart Order` placeholders on 10/13 — app 275 + those 4 = 279. Ronald
+  Clyburn is dated 10/01 and falls outside that window. For 10/05–10/09 the app and
+  the Masterlist are identical (293 shipments / 291 urns).
+
+## 2026-10-16: why blank-tracking shipments never synced — a window bug of mine, a missing webhook, and ambiguous couples; Status filter gains 3 values
+
+Owner's screenshot: Shipped tab, Status = Unknown, rows (Legacy_Colley, Morgan, Nutt, Prescott, Ariano, Bonacci, Townes — all marked shipped 10/05 in one bulk action) showing "Add tracking number"; "Refresh tracking" reported "Checked 8 tracked shipment(s) + 1840 recent EasyPost label(s) — 0 updated". Asked why they don't sync automatically, and for In Transit / Out for Delivery / Returned to Sender in the Status filter.
+
+- **The labels DO exist in EasyPost** (every one of them, bought 10/05) — so "never bought through this account" (my 2026-09-08 and 09-14 conclusions) was **wrong for recent orders**. Production has 1,477 shipments with no tracking number.
+- **Bug 1 (mine, 2026-09-08): `listPurchasedShipments` scanned the wrong month.** EasyPost ends a `start_datetime`-only window **one month after the start**, not at "now". `SEARCH_WINDOW_DAYS = 180` therefore scanned [now-180d, now-150d] (≈ mid-April to mid-May) — verified: start=180d ago returned newest = 2026-05-18, the same call with `end_datetime=now` returned today's labels. The "1840 recent labels" in the banner were a month of spring. Every Refresh/Sync-now since 2026-09-08 could not match a recent label. `end_datetime` is now always sent; a "0 matches over the whole account history" result from that window must not be trusted (the 62-collision search of 09-14 ran on it — **not redone**).
+- **Search redesigned** (`searchForNewLabels`, `shipmentsDashboard.ts`): EasyPost lists ~100 labels per **14 s** (measured), so 180 days sequentially would be ~23 min. Window is now 45 days, cut into 4-day slices fetched 6 at a time (each slice pages with `before_id`), candidates indexed by normalized address (a 1,477 × 3,500 compare was ~5M normalizations), an order is claimed synchronously before the awaits so concurrent slices can't double-match. Measured locally against the real account: 2,788 labels in ~75 s.
+- **Matching improved** (`shipmentAutoLink.ts`, also used by the webhook): a trailing Sr./Jr./II–V on the label name no longer defeats "ends with surname" ("LEGACY_LARRY E NUTT SR." never matched "Nutt"); and when 2+ orders at the same address share the surname (a couple), the one whose **full** name is on the label wins if exactly one does — otherwise still no match. Simulated on the real 1,477 blanks against the 1,020 real labels of 09-29→10-16: **264 → 495 would match**; labels dropped as ambiguous 126 → 1. A pair's **second** order (Russell Colley, Preston Morgan, Lorenzo Bonacci) has no label under its name — one label covers the pair — so it stays blank; the manual tracking edit already propagates to the pair partner, auto-link does not (offered to the owner, not built).
+- **`shipped_at` is no longer stamped when a ship date exists** (`applyTrackerSnapshot`, `shipmentSync.ts`). It used to be set to "now" the first time a sync saw the shipment moving, and the Dashboard counts `shipped_at ?? label_created_at` — so syncing hundreds of older shipments would have moved them all into today's count (the same trap cleaned by hand on 10-02, 10-15 and 10-15 evening). `label_created_at` is the real processed/ship date; `shipped_at` is now only a fallback when that is missing. Existing non-null `shipped_at` values are untouched. `delivered_at` still stamps "now".
+- **Root cause of "automatic": no EasyPost webhook is registered.** `GET /webhooks` on the account lists only the stale `*.lovable.app` hook, disabled 2026-08-21 — `hook_579211aa…` (ours) is gone, almost certainly deleted during the lovable cleanup. `shipment_events` has no webhook-originated row (event id + `tracker.*`) at all since 08-15. So nothing is pushed: no real-time auto-link, no status pushes; only the 15-min Cron (re-fetches already-registered trackers, 6 h staleness) and the manual buttons run. **Not re-registered** — creating a webhook is a change to the owner's EasyPost account; asked for their OK (`createWebhook` exists in `worker/lib/easypost.ts`; needs `EASYPOST_WEBHOOK_SECRET`).
+- **Status filter** (Shipped tab, staff + Smart Access): All / Pre Transit / **In Transit / Out for Delivery** / Delivered / **Returned to Sender** / Unknown. Returned shipments normally live in Removed/Cancelled and are excluded from Shipped; picking "Returned to Sender" is the one case that lists them here (`includeReturned` in `buildShippedPayload`, applied to both the page query and the Combined/Individual grouping query). Default view unchanged. Production check: 17 / 46 / 8 rows.
+- Verified: end-to-end locally (real EasyPost list, synthetic order named like a real label → tracking 384013100883, FedEx, DELIVERED, `shipped_at` stays null, `label_created_at` kept); `npm run typecheck`, `npx vitest run` (180, +3 and one regression test rewritten for the new rule), `npm run build`. Deployed (Version ID `0155c7fe-1108-4bca-a9f7-ffc2171b7091`), live bundle SHA-256 identical. **The real production "Refresh tracking" was NOT run** — it would fill ~495 real orders; left to the owner's click (≈75 s).
+
+## 2026-10-16 (later): the Refresh button froze because it was one giant request — now stepwise with progress; webhook re-registered; Combined partners get the pair's tracking; scheduled daily label search
+
+The owner pressed "Refresh tracking" on the version above: the button stayed on "Refreshing…" forever and "Last synced" never moved. Production showed what happened — the click **did** link 541 orders (blank-tracking 1,477 → 931) over ~7 minutes, then the request died with no response: one request was doing ~28 pages of EasyPost labels plus ~20 D1 queries per linked order, and Worker invocations die around 10,000 subrequests (the last audit minute had 1 row). No half-linked rows were left (checked: 0 trackers without number, 0 linked-but-unshipped orders).
+
+- **Refresh tracking is now a sequence of short, idempotent requests** driven by the page (`POST /shipments-dashboard/refresh-tracking` with `step: "resync" | "search" | "finish"`; `/sync-now` and the one-shot `searchForNewLabels` were removed — unused by the UI and not safe at this scale). `resync` re-checks ≤40 in-flight trackers per call (5 at a time) and now **counts failures instead of swallowing them**; `search` scans ONE 4-day slice of EasyPost labels and returns a `nextBeforeId` cursor when it stops early (40 s or 40 links per call); `finish` writes the "Last synced" record. The page shows live progress ("Searching EasyPost labels… period 3 of 12 · 800 labels checked · 58 updated. Keep this page open."), runs 3 slices at once, gives every request a 120 s timeout (`api.post(..., { timeoutMs })` now converts a timeout/network failure into a visible `ApiError`), retries a failed step 3 times, and if it still fails shows a red banner naming the step and the reason. Verified in the browser, including a forced 502 from the server: the button reset after 36 s with "Finished with problems — Searching EasyPost labels (period 1 of 12): EasyPost answered 503…".
+- Scanning logic lives in `worker/lib/labelSearch.ts` (`scanLabelSlice`, shared by the button and the Cron); window 45 days, 4-day slices, explicit `end_datetime` (see the entry above).
+- **Combined pairs** (owner confirmed): after a label is linked to one order, `linkCombinedPartners` (`shipmentAutoLink.ts`) gives the same tracker to its pair partner — same category/address/order date, same pair, same Central day (`findCombinedSiblingShipments`, moved to `worker/lib/combinedSiblings.ts`) — but only if the partner already has a shipment with **no** tracking number; it never overwrites. Used by the button, the Cron and the webhook. The webhook also now updates **every** shipment that shares a tracker (it used to update only the first one it found) and looks for candidates only in the label's own state + 5-digit ZIP (`getUnlinkedCandidatesNear`) instead of loading ~2,000 orders per event. Verified locally with a real label: Dianne Colley linked by name, Russell Colley by the pair rule, `shipped_at` stays null.
+- **Scheduled automatic label search** (`worker/jobs/easypostLabelSearch.ts`, owner asked for "consultas automáticas cada 2 días" — made **daily**, it only reads EasyPost): once every 24 h it scans the last 45 days for orders still without a tracking number (pre-shipment orders too, like the webhook) and links matches. Each 15-min Cron tick advances at most ~150 s / 150 links and saves its position as `CURSOR:{json}` in that job's own `job_runs.last_detail` (no new table); a completed pass writes a human summary and `last_success_at`. Appears on Home as "EasyPost label search". Verified locally by triggering the Cron: 786 labels checked, 1 order linked.
+- **`easypost_reconciliation` is bounded** (150 trackers per tick, oldest-synced first, only shipments that have a tracker) — one unbounded tick could cross the subrequest limit now that hundreds of orders have trackers.
+- **Statuses are never edited by hand**: In Transit / Out for Delivery / Returned to Sender come only from EasyPost (webhook in real time, Cron every ≤6 h for undelivered shipments, the Refresh button). The Shipped tab only has a read-only status badge and the filter; no endpoint sets a shipment status manually.
+- **Webhook re-registered** (explicit owner OK): new `hook_8ef6e1d2c97211f19b516712fba1330e` → `https://order-shipment-app.neftali-7ee.workers.dev/api/v1/webhooks/easypost`, enabled. The old secret could not be read back from Cloudflare, so a **new random `EASYPOST_WEBHOOK_SECRET` was generated, stored with `wrangler secret put` (from a temp file, never printed) and used to create the hook**; the temp file was deleted. Local `.dev.vars` still has its own (different) value — irrelevant unless someone tests webhooks locally. The stale lovable hook (disabled) was left alone.
+- Deployed (Version ID `55714e7d-032f-4379-8249-fa456374dbe6`; the secret change creates one more version on top). `npm run typecheck`, `npx vitest run` (180), `npm run build` clean.
+- **Partner backfill** (found right after the deploy above): the 541 orders linked by the owner's first click were linked **before** the pair rule existed and never revisit their partner (their label is already "known"), so Russell Colley / Preston Morgan / Lorenzo Bonacci would have stayed blank. `fillBlankPartnersChunk` (`labelSearch.ts`) finds blank shipments whose pair partner already has a tracking number (same pair, same Central day, exactly one distinct number) and links the partner's tracker (re-fetched from EasyPost so the order status propagates). It is the `partners` step of the Refresh button (phase "Matching Combined partners…", ≤25 fills / 150 scans per call) and phase 1 of the scheduled job (`Cursor.partnersDone`). Verified locally with a real tracker.
+- **EasyPost webhook delivery verified**: EasyPost's own payload log shows the new hook answered **200** (0.4–0.9 s) for tracker.created/updated and refund events from 15:05 UTC; production got webhook-originated `shipment_events` rows and real-time auto-links within minutes. The first scheduled pass started at the 15:15 tick (300 labels, 22 linked in the first tick; it is slower than the button because it is sequential — expect a few hours for a full pass).
+
+
+## 2026-10-16 (evening): Refresh run finished with 3 failed periods (HTTP 500); "Updated" badge hid the Order Number; status colors
+
+Owner's run of the stepwise Refresh: "Checked 218 tracked + 1968 labels — 557 updated. Finished with problems — periods 9, 8, 11: Request failed (500) · 1 shipment could not be re-checked", and the page then showed "Couldn't load the dashboard".
+
+- **Outcome**: the run still did the job — blank-tracking shipments 893 → 342; replaying the whole 12-period search against production (3 at a time, with `wrangler tail` on) linked the rest and returned only 200s → **109 left** (18 from the last 18 days, 33 from Sep 1–27, 58 older than the 45-day window — old Masterlist backfill, no EasyPost label expected). The dashboard error was a transient failure under that load; all dashboard endpoints answered 200 right after.
+- **The 500 itself could not be reproduced and its cause is NOT proven.** The message was the bare "Request failed (500)" (no JSON body), which Hono's `onError` never produces (it returns `{message:"Something went wrong."}`), so it was a runtime-level failure, not a caught exception. Measured facts: one page of 100 labels with ~77 matches took **118 s** of wall time but only 1.5 s CPU (each link is ~20 sequential D1 round trips at ~60 ms); an EasyPost page is only 1.1 MB (memory is not the issue); the heavy work was running 3 slices at once next to the Cron job and webhooks. Hardening instead of a guess: (1) `scanLabelSlice` now also checks its time budget **inside** a page (after ≥1 link, so every call makes progress; the next call re-reads the page and skips what is linked) — no call runs much past 40 s; (2) the page runs **2** periods at a time (was 3) and retries a failed step 4 times with 2/8/18 s backoff; (3) the `refresh-tracking` handler catches anything unexpected and returns JSON `{error:"STEP_FAILED", message:"The \"search\" step failed: <real error>"}` plus a `console.error`, so if it recurs the banner names the cause. If it happens again, run `wrangler tail order-shipment-app --format json` (pretty-printed objects, not NDJSON — parse with `JSONDecoder.raw_decode`) while clicking.
+- **Possible next speed-up (not done)**: turn on Smart Placement (`placement.mode = "smart"` in `wrangler.jsonc`) so the Worker runs near D1 — would cut those ~60 ms round trips a lot, but changes latency for every request, so it needs the owner's OK. Batching the per-tracking-detail inserts in `applyTrackerSnapshot` would save ~30% of the queries per link.
+- **"Updated"/"New" badge** (`SyncFlagBadge`, staff Shipped tab): was rendered on the same line before the number inside the frozen Order Number column (fixed width), clipping the end of the number. It now sits **under** the number (Smart Access never shows it).
+- **Status colors** (shared `StatusBadge`, so the staff and Smart Access tables match, plus Removed/Cancelled): Pre Transit yellow (`.badge-pretransit`), In Transit orange (`.badge-transit`, no longer shares the burgundy of `.badge-batched`), Out for Delivery blue (`.badge-outfordelivery`), Delivered green (`.badge-ready`), Returned to Sender red (`.badge-exception`, label now "RETURNED TO SENDER"), Unknown gray (`.badge-neutral`, which now has a gray fill for every status that uses it — Canceled, Historical, etc.). Verified in the browser with one shipment per status. The `<select>` filter can't color its options.
+- Deployed (Version ID `91f94ec9-3af7-4e78-ab4f-ad2ad2875cab`; the first `wrangler deploy` failed with a transient Cloudflare error and succeeded on retry); live JS and CSS SHA-256 identical to the local build. `npm run typecheck`, `npx vitest run` (180) clean.
+
+## 2026-10-19: Billing section — read-only analysis of how Odoo invoices today; Odoo read-only guard
+
+Request: a new Billing section (today the weekly Smart invoices are made by hand in Odoo), starting with a read-only analysis and a safe environment. **Nothing was written to Odoo or to production data**; the Billing section itself is NOT built yet. The analysis used scratch scripts (read-only JSON-RPC, credentials read from `.dev.vars` at run time and never printed) plus read-only D1 queries; the one temp production account was deleted and the scratch data files (real order numbers/addresses) were removed.
+
+**How the weekly invoice works today** (measured in Odoo, source "Smart Orders"):
+- One invoice **per location per week, dated Thursday** (398 of 400 since Jul 1; 2 dated Friday). 22–28 invoices, ~720–980 lines and ~$18–23k a week. Customer = "Smart Cremation NNNN" where **NNNN = first 4 digits of the Order Number** (265/265 and 275/275 contract numbers matched; the 29 locations with 2026 orders in the app = the 29 locations invoiced). Terms 45 days, USD, no taxes, no fiscal position, journal "Customer Invoices", team "Sales"; all created by one Odoo user.
+- Lines come from Odoo **sale orders** (S58xxx), created the day each label is made (the bulk report import); the window is **Friday..Thursday** (e.g. SO creation dates 10/09..10/15 on the 10/15 invoices). Their unit prices come from the app's reports (Smart Charges): urn [18570] 45.15, PREPAID [10001] 6.68 (6.26 until the audit-logged change on 2026-10-08), Legacy QR [75469] 3.00 — Odoo's own list prices (43 / 6.26) are not what gets billed.
+- Lines added **by hand** to each invoice (not linked to a sale order): "Shipping Fee" [CS0321] **19.49 × one per order, even in a combined pair**; "Combined Shipments Discount" **−3 × one per order that is part of a combined pair** (a pair costs 2×19.49−6); "PO Box Address Fee" 15; "Shipping Fee - Book Only" 5; "<order> - Address Correction Fee" 25; "Handling Fee - Smarts" 1.5; returns ("<order> - return label": shipping 19.49 + handling 3.6).
+- A second invoice for the same location in a week is a late addition (e.g. Friday's orders forgotten; location 8503's 15 orders were invoiced Friday 10/16). Odoo has ~700 sale orders in "to invoice" state, but ~540 are from 2023 — do not read that status as "pending this Thursday".
+
+**Can the app reproduce it? Yes, measured** on the weeks ending 10/08 and 10/15 (Friday..Thursday in Central time, from `shipments.label_created_at`): the app's label day equals Odoo's sale-order creation day for 270/270 and 256/259 shared orders; 270 orders in both (271 app / 270 Odoo) and 259 in both (275 app / 263 Odoo — 15 of the gap is 8503's Friday invoice); Smart/Legacy agrees with the Odoo QR line 267/270 and 257/259; combined-pair members vs Odoo's discount quantity match in 22/23 and 22/25 locations (the rest is the 8503 timing and small ±2 cases); PO Box addresses 7=7 and 3=3. So orders, location, window, Smart/Legacy, line prices, shipping per order, combined discount and PO Box fee are all computable from app data.
+
+**Gaps found**
+- The Smart Charges table has none of the shipping / PO Box / book-only / handling / address-correction amounts: 9 rows (incl. Shipping 18.99, PO Box 15, Handling 3.87, Shipping for Guidebook 5) were deleted on 2026-08-21 per the audit log; Odoo now bills shipping at 19.49.
+- Location → Odoo customer: Odoo has 245 "Smart Cremation*" partner records (several per location), but invoices use **one bill-to partner id per location** (28 of 30; 8500 differed once) — learnable from history, must be confirmed before any write.
+- Business rules not derivable from data: when the 1.5 handling fee applies; where the address-correction fee comes from; the return-label rule; the Thursday cutoff time; how late orders are handled.
+
+**Safe environment**
+- The Odoo API key (user "Neftali Bustos") has Accountant/Advisor/Billing, Sales Administrator and Settings rights, i.e. it *can* create, post or delete invoices. `worker/lib/odoo.ts` now refuses, before any request is made, any model method not in `READ_ONLY_ODOO_METHODS` (search_read, read, search_count, read_group, fields_get, search, name_search, name_get); `worker/lib/odoo.test.ts` proves the guard blocks writes and that Inventory and the Invoices sync still only use allowed methods. Deployed (Version ID `3c7a0bd7-cc1b-4eb2-9442-af2dd93352c9`); production Inventory re-checked through it.
+- Recommended next: a dedicated read-only Odoo user and key for the app (e.g. `ODOO_BILLING_USERNAME` / `ODOO_BILLING_API_KEY`, set with `wrangler secret put` so the value never passes through chat), and a test database before the app is ever allowed to write invoices.
+
+**Waiting on the owner:** (a) phase 1 = weekly invoice preview per location compared against Odoo (read-only, recommended) vs a file to import vs creating invoices in Odoo; (b) who may see Billing (ADMIN only?; not Smart Access, like Invoices); (c) the fee amounts and rules above; (d) the read-only Odoo user.
+
+## 2026-10-20: Billing section built (phase 1) — weekly invoices per location, numbered and exported to PDF in the dashboard; restricted "Billing" access profile
+
+Owner's decisions (2026-10-20): invoices are **created and numbered in the dashboard and exported as PDF; nothing is written to Odoo yet**. Phase 2 will create them in Odoo **as DRAFT only**, as a backup, and they must **never be posted as a second original** (posting in both duplicates them). Visible to Admins and to a new restricted profile for Ruby (`ruby@updurns.com`) who can create/edit invoices and view/edit orders **only in Shipped**, with no deleting or adding.
+
+**Rules** (confirmed by the owner and by 10 real Odoo invoices, INV/2026/01945-01954 — `worker/lib/billing.test.ts` reproduces all ten totals to the cent):
+- One invoice per **location** (first 4 digits of the Order Number; "GENERAL" for orders without one) per **Friday–Thursday** week (Central), covering every shipment in Shipped labeled in that window (`shipments.label_created_at`). Customer "Smart Cremation NNNN"; Smart only, never the end customer.
+- Per order: Prepaid 6.68, Urn 45.15, Legacy only QR 3.00 (existing Smart Charges codes), each labeled "{Order Number} - {MM/DD/YYYY}". **Urn-only** orders (Remarks exactly "1 URN"/"URN"/"urn only" — strict on purpose, `isUrnOnlyRemark`) get no prepaid line and a **$1.50 handling fee** instead (handling is built into the prepaid price, not the urn's). Verified against the app: 15 of 19 urn-only orders in Odoo carry that Remark.
+- **Shipping Fee 19.49 × one per order** (even inside a combined pair), one summary line. **Combined Shipments Discount −3 × one per order in a pair** (a pair therefore costs 2×19.49−6) — pairs decided exactly like the Shipped tab (`groupOrdersForShipping`, per category, `combined_override` wins). **PO Box Address Fee 15** per PO Box order (auto-detected from the address; matched Odoo 7=7 and 3=3). 45-day terms, no taxes.
+- Not automatic (offered as one-click presets in the editor): book-only shipping 5, address correction 25, return-label shipping 19.49 + return handling 3.60. The generic "Smart Cremation" invoice (urn-only "Smart Order" sales with no Order Number, ~4 a week) is a **blank invoice** the person fills in with presets.
+- Fee amounts live in the editable Smart Charges table under new coded rows (migration 0023: SHIPPING_FEE, PO_BOX_FEE, HANDLING_FEE, BOOK_SHIPPING_FEE, ADDRESS_CORRECTION_FEE, RETURN_HANDLING_FEE; the existing "Combined shipments discount fee" row got code COMBINED_DISCOUNT) — a price change flows into the next invoice; coded rows can't be deleted. (The old Shipping 18.99 / Handling 3.87 rows had been deleted 2026-08-21; Odoo bills 19.49.)
+
+**Design**
+- **Numbering is the app's own series — originally `SC/2026/00001`, changed the same day to `INV-SC/2026/00001` (see the section below)**, not Odoo's: Odoo's `INV/2026/NNNNN` sequence is **shared with the web store** (01976-01984 were already web invoices on 2026-10-20), so continuing it would collide daily. Gapless: the number and the counter move in one atomic batch; a voided invoice's number is retired, never reused; an Admin can change the next number.
+- Lifecycle DRAFT (editable, its shipments reserved) → ISSUED (numbered, locked, orders flagged Invoice = Yes) → VOID (reason required; frees the shipments, clears the flag). "Edit" an issued invoice = void and recreate. Lines are stored as JSON inside `billing_invoices.lines_json` (one atomic statement per invoice; amounts always recomputed server-side). `billing_invoice_shipments` has a UNIQUE index on `shipment_id` — a shipment can't be billed twice.
+- **Go-live Friday 2026-10-16** (`BILLING_GO_LIVE_DATE`): earlier weeks were invoiced in Odoo and can't be generated. A week's draft also picks up shipments missed in earlier weeks, at most 8 weeks back, so a late order is billed once (its line prints its real label date). **For the week ending 10/22 invoice in ONE place only — dashboard or Odoo — never both.**
+- PDF export with `pdf-lib` (`worker/lib/billingPdf.ts`, laid out like the Odoo invoice; DRAFT/VOID watermarked) per invoice and as one ZIP per week (`fflate`, file names like the owner's: `SC_2026_00002_Smart Cremation 8100_$86.32.pdf`). The Shipped tab's "Invoice Number" now prefers an invoice issued here over the Odoo-matched one.
+- Protections: a shipment on an active invoice can't be un-shipped (clearing its tracking number) or hard-deleted (409, `billingGuards.ts`). Also fixed a latent bug found on the way: hard-deleting an order with a re-send (two shipments) only cleared the first shipment's events and would have tripped the FK.
+- Odoo untouched: the read-only guard from 2026-10-19 still blocks every write. The Odoo key is still admin-level; phase 2 needs a reviewed change to `READ_ONLY_ODOO_METHODS` (only `create` on drafts, never `action_post`), a test database and Ruby testing it.
+
+**Restricted access profile "BILLING"** (migration 0022: `users.access_profile`, not a third `role` — `role` has a CHECK constraint and rebuilding `users` risked cascading deletes on the audit trail). Enforced **server-side, deny-by-default** in `requireAuth` via an explicit allowlist (`worker/lib/accessProfile.ts`, tested): only `/billing/**`, its own session endpoints, `GET /shipments-dashboard/shipped`, and the three Shipped edits (remarks, invoice flag, tracking number — and it can't clear a tracking number, which would un-ship). Everything else, including every "any staff" mutation (add order, soft-delete, hold/release, mark-shipped, batches), answers 403. The UI shows only Billing and Shipped, forces the Shipped tab, hides Refresh/Generate/Reserve/Delete/Cancel. An Admin creates the account in Admin → Users with role "Billing (invoices + Shipped only)".
+- **I did not create Ruby's account.** The owner pasted its password in chat (it is therefore in the transcript — they should have Ruby change it on first login); creating accounts with credentials from chat is not something to do. The Admin creates it from the Users page.
+
+**Verification**: 212 tests (28 new), typecheck, build. Local end-to-end with synthetic orders that reproduce real invoice 01954 ($280.10 exactly): draft → edit → rebuild → issue (SC/2026/00001) → void → regenerate → issue-all in location order → ZIP → blank GENERAL invoice ($66.14 = real 01945's per-order cost) → access probes as Billing user vs Admin (all blocked/allowed as intended), real browser walk-through of both profiles. Production (Version `99145ab8-c238-4bb9-b051-11cb23dd3371`, migrations 0022-0023 applied): temp Admin and Billing accounts confirmed the same 403/200 pattern and a **read-only** preview for the week ending 10/22: 171 orders, 22 locations, $12,372.72 so far. Against Odoo's sale orders since 10/16 the 38 "no" ones are cancelled re-imports (not billable); of the other 192, 10/16 matches exactly (60 = 60) and the rest (10/19: 83 vs 89; 10/20: 28 vs 43) are orders staff hadn't marked shipped in the app yet — so before creating drafts on Thursday, confirm everything for the week is in Shipped. No real invoice was created; temp accounts deleted.
+- Test lapse to know about: one local-dev test edited a tracking number (`999999999999`, FedEx) and, because local dev uses the production EasyPost key, registered one real tracker for that made-up number. Harmless; avoid tracking numbers in local tests (see feedback_local_tests_hit_real_easypost).
+
+**Next / open**: Admin creates Ruby's account; Ruby tests on Thursday 10/22 and reviews the PDF layout; rules still manual (book-only, address correction, returns); phase 2 (Odoo drafts) after a test database exists.
+
+## 2026-10-20 (later): invoice prefix INV-SC, UPD Urns logo on the PDFs, Ruby's profile sees all three Shipments tabs
+
+Three changes from the owner's follow-up, plus an answer about the temp accounts. **Supersedes** the `SC/2026/NNNNN` numbering and the "Billing + Shipped only" profile described in the section above.
+
+- **Invoice numbers are now `INV-SC/2026/00001`** (`INVOICE_NUMBER_PREFIX = "INV-SC"`, `worker/lib/billing.ts`) so staff keep the familiar "INV" while the series stays separate from Odoo's `INV/2026/NNNNN` (shared with the web store). Nothing needed migrating — no invoice had been issued yet; the counter display and the file names (`INV-SC_2026_00001_Smart Cremation 8371_$280.1.pdf`) follow automatically. Tests updated.
+- **The PDF carries the UPD Urns logo** (`worker/lib/billingLogo.ts`, an embedded PNG, 30 pt high at the top-left over a black rule, as in the real Odoo invoices) and was rewritten to match the Odoo layout (A4; small gray company block; bold address labels; accent title; Invoice Date / Due Date / Orders / Location Number row; table with separators; Total + payment note; footer with contact line and "Page x / n"; DRAFT/VOID watermark). Rendered and compared against a real Odoo invoice page, single page, draft and 3-page (23-order) cases. A draft with notes can push the Total onto a second page — correct pagination, not a bug.
+- **Ruby's (BILLING) profile now sees For Shipping, Shipped and Removed/Cancelled** (previously Shipped only), still with no delete, cancel, reserve or report buttons. The tabs are read-only except Shipped, where remarks, Invoice flag and tracking number stay editable. Server side (`worker/lib/accessProfile.ts`, tested): `GET /shipments-dashboard/(for-shipping|shipped|removed-cancelled|locate|sync-status)` added to the allowlist; refresh-tracking, shipping-batches (preview / todays-report / persist / generate), `POST /orders`, soft-delete, hold/release, mark-shipped, `/dashboard`, `/invoices` and `/admin/**` remain 403. UI: `ShipmentsDashboardPage.tsx` `restricted` no longer forces the Shipped tab; `ForShippingTable` and `RemovedCancelledTable` take `readOnly` (no checkboxes, status menu, expected-date / remarks editing, Actions column or name-conflict review — remarks as plain text via `ReadOnlyRemarks`), the For Shipping action row ("Select Today's Orders", "Ship Today's Orders") is hidden, name-conflict highlights/legend are stripped from the rows, and the empty "Actions" column on Shipped is gone. The sidebar for this profile is Billing + a Shipments dropdown with those three tabs (no Add Order, no Odoo Invoices page).
+- Verified: 212 tests, typecheck, build; a real browser session as a Billing-profile user locally (no buttons or inputs in For Shipping / Removed-Cancelled, Shipped keeps its edit controls, the "found in: Shipped" search hint works); and against production through a temp Billing account: for-shipping / shipped / removed-cancelled / sync-status / billing overview → 200; refresh-tracking, batch preview, todays-report persist, POST /orders, /dashboard, /invoices, /admin/users → 403. Deployed (Version ID `fd009a31-8235-4f01-8862-f6a1f151f740`); temp account fully deleted.
+- **The 10 `tmp-*@example.com` users on the Users page** are all fictitious accounts created by me for earlier data fixes and verifications (only `neftali@updurns.com` is real). They are **not safe to delete**: they are the author of record of real audit rows (3 to 297 each) and `tmp-masterlist-admin` authored 5 real import batches (`import_batches.uploaded_by` is NOT NULL). The reversible way to retire them is "Disable" (`users.active = 0`), which blocks login and keeps the history; offered to the owner, not done unasked.
+
+## 2026-10-20 (evening): the 10 tmp accounts disabled; Users page gets an Active / Disabled / All filter; Odoo draft question answered
+
+- **Disabled (not deleted) the 10 `tmp-*@example.com` production accounts**, at the owner's explicit request: `users.active = 0`, their sessions removed, one `USERS_BULK_DISABLED_TEMP_ACCOUNTS` audit row (attributed to the real admin, with the list of emails). Only `neftali@updurns.com` is active. They stay in the table on purpose — they are the author of record of real audit rows and import batches. A fresh `tmp-*` verification account is still deleted outright when it authored nothing durable (that is what was done with `tmp-billing-verify-1020`).
+- **Users page** (`src/pages/admin/UsersPage.tsx`): a segmented filter above the table — **Active** (default) / **Disabled** / **All**, each with a count (`.segmented` in `styles.css`). Chosen over a sidebar dropdown because the sidebar groups are for different pages (Shipments' tabs have different columns and actions); Users is one list with one status. Enable/Disable still work from any view, and the row moves between views. The role column now says `BILLING` for the restricted profile and the create-user option reads "Billing (invoices + Shipments)" (the old label said "Shipped only", outdated since the profile sees all three Shipments tabs). Verified in a real browser locally (counts, each view, Enable moving a row from Disabled to Active) and deployed (Version ID `f14f352b-1421-46dc-94e5-286531ca34f6`); live JS bundle name identical to the local build.
+- **Odoo draft invoices (phase 2) — what a read-only check of the live Odoo found** (Odoo **15.0 Enterprise**): `account.move.state` is draft / posted / cancel; an invoice created through the API is born **draft** and only becomes official on `action_post`. A draft has no number (`name = "/"`), no journal entries and does not count in receivables or reports. There are already 14 old draft customer invoices (none from "Smart Orders"). Sale journals: Customer Invoices (id 1 and 35, code INV), Memorial Store, UPD Urns Store. In Odoo 15 the same group can create **and** post, so Odoo itself cannot stop a confirmation — protection must be our code (allow only `create` of draft `account.move`, never `action_post`, re-read the state) plus a visible reference with our `INV-SC/…` number. A separate "backup" sales journal would be created **in Odoo** by its administrator/accountant (the app only references it); a draft's journal can be changed before confirming, so a backup can still become the official invoice if ever needed. Waiting on the owner's talk with the invoices person (3 questions: production drafts vs test database, separate journal vs reference only, what to do with the drafts).
+
+## 2026-10-20 (night): password eye + English validation messages; invoices now fill the Invoice / Invoice Number boxes (a real bug fixed); light days let Logistics ship tomorrow's orders
+
+- **Password boxes** (`src/components/PasswordInput.tsx`, used by the login / create-account / change-password / Users "Add a user" / Smart Access login forms): an eye button inside the box shows or hides the typed password (`EyeIcon` / `EyeOffIcon`). The Spanish text the owner saw ("Aumenta la longitud del texto a 12 caracteres…") was **the browser's own validation bubble**, localized to the browser's language, not app copy — so `src/lib/formValidation.ts` (`englishInvalid` / `clearInvalid`, set through `setCustomValidity`) replaces it with English ("Please use at least 12 characters (you have entered 8)."). Wired on the password boxes and on the Name / Email boxes of the Users form; other forms' required fields still show the browser's own text. `tooShort` only fires after a person actually types (a script setting the value never triggers it), so test it by typing.
+- **Real bug: issuing an invoice did not fill the Shipped tab's "Invoice" box.** `orders.invoice_sent` is TEXT `'YES' | 'NO' | NULL` (migration 0009) but `issueInvoice` (`worker/routes/billing.ts`) wrote the number `1`, which SQLite stored as the text `'1'` — the dropdown shows it as blank. Now writes `'YES'` (voiding still clears it to NULL). "Invoice Number" already read the issued invoice through `billing_invoice_shipments`. Both fill **when an invoice is issued** (when it gets its number); a draft fills neither. Production had no issued invoices and 0 rows holding `'1'`, so nothing needed repairing. Verified locally end to end: 7 shipped orders → generate → issue → every row `YES` + `INV-SC/2026/00001` in the Shipped tab (dropdown value and column) → void → both blank again.
+- **Light days — ship tomorrow's orders early** (Logistics / Jaci asked: when a day has ≤ 10 orders, let her select the next day's). Shipments → For Shipping:
+  - The server adds an **unfiltered `dueTodayCount`** to the For Shipping payload (`countOrdersDueToday`, `worker/routes/shipmentsDashboard.ts`): orders still to ship that are due today or overdue (an overdue `ON_HOLD` one shows the "Hold" badge and is never a bulk "today" order) **plus** orders already shipped today whose Expected Ship Date is today or earlier — so shipping a busy day's orders in the morning does not make the afternoon look light, and a State / Group / search filter can never make a busy day look light. Orders shipped early do not count.
+  - When `dueTodayCount ≤ 10` (`NEXT_DAY_THRESHOLD` in `ShipmentsDashboardPage.tsx`) the page shows "Light day (N today) — tomorrow's M can be added", an **"Add Tomorrow's Orders"** button (adds to the current selection, so "Select Today's Orders" then this gives both), and enables the checkbox of rows due **exactly tomorrow** (`daysBeforeShipping === 1`) that are not Hold-badged. Nothing else changes: two or more days ahead, manually held rows, and everything on a busy day stay blocked; "select all" and "Select Today's Orders" still never include tomorrow's. The selection label says how many will ship a day early, and "Ship Today's Orders" drops any ticked row that is no longer allowed instead of shipping it.
+  - **The hold date itself is not changed**; `POST /orders/mark-shipped` records the early shipment — `ORDER_MARKED_SHIPPED_MANUALLY` gets "Shipped N day(s) before its Expected Ship Date." in its reason and `shippedEarlyDays` / `expectedShipDate` in its values (`worker/lib/earlyShipping.ts`, 6 tests). The server does not block early shipping (it never did — the guard has always been the For Shipping checkbox), so this stays a front-end rule plus an audit trail. Not shown to the restricted Billing profile (no selection UI) or Smart Access.
+  - Open question for the owner: on a **Friday** "tomorrow" is Saturday; orders due Saturday/Sunday are today still handled by hand (logistics brings weekend dates forward). Extending the rule to Friday → Sat + Sun was not assumed.
+- Verified: 218 tests (+6), typecheck, build; real browser: eye toggle, English bubble when typing 8 characters, light day (3 today + 4 tomorrow → tomorrow's checkboxes enabled, "7 selected · 4 will ship 1 day early", the 4 early shipments audited and the 3 on-time ones not), busy day (11 more orders → option and checkboxes gone, `dueTodayCount` 14 = 11 pending + 3 shipped today). Production (Version ID `9dce85af-64c7-42bf-b6c7-8dc988ab5033`): `dueTodayCount` 6 today (a light day), 12 orders due tomorrow; temp account deleted.
+
+## 2026-10-21: Friday "Add Saturday & Sunday Orders"; Shipped's Invoice / Invoice Number filled from Odoo's weekly invoices
+
+- **Friday button.** On a light day (≤ 10 orders today, same rule as 2026-10-20) a second button, **"Add Saturday & Sunday Orders"**, appears **only on Fridays** (Central calendar day, from the server's `todayDateKey`) next to "Add Tomorrow's Orders" (which on a Friday adds Saturday's). It adds orders due 1–2 days ahead that are not Hold-badged, and on a Friday the checkboxes of those rows (Sunday's included) are enabled. Other days: only exactly tomorrow, as before. It is **gated by the same ≤ 10 threshold** — an assumption: the owner's wording ("también agregue un botón… solo aparezca este día") followed the light-day question, so a busy Friday still shows neither; if weekend orders should be addable on any Friday, drop the `nextDayOpen` condition on that button. The early shipments are audited as on 2026-10-20 (reason "Shipped N day(s) before its Expected Ship Date"). Verified in a real browser by faking the Friday/light-day values the page receives (the real calendar day was a Tuesday): both buttons and 6 weekend rows enabled; on a faked Wednesday only "Add Tomorrow's Orders" and the Sunday rows disabled.
+- **Invoice / Invoice Number from Odoo.** Why most of Shipped was blank: the Invoice flag was `Yes` only through mid-August (set from the Masterlist); and the old Odoo sync linked **one invoice to one order**, so Odoo's weekly per-location invoices (one invoice, dozens of orders) all came out UNMATCHED (4,439 of 4,490), leaving Invoice Number empty. Read-only dry run first: of the 2,624 shipped orders without the flag, **2,437 appear in Odoo invoice lines**; the 187 that don't were shipped 10/16 or later (invoiced from the dashboard's Billing section, not Odoo).
+  - Migration `0024`: `odoo_invoice_orders (odoo_invoice_id, order_id, invoice_number, invoice_date, contract_number)`, primary key `(odoo_invoice_id, order_id)`, **no foreign key** to `orders` on purpose (permanent order deletion must not fail on it).
+  - `POST /api/v1/invoices/sync` (Invoices page → Sync now; read-only on the Odoo side) now also scans **every line name** of each invoice with `extractContractNumbers` (`worker/lib/invoiceMatching.ts`: "{Order Number} - {MM/DD/YYYY}" anywhere in a name, so the handling-fee line's second line counts; 4 tests), upserts a link per order that exists locally (only new/changed ones are written), then in one statement sets `orders.invoice_sent = 'YES'` on every linked order that is blank or `No`. Multi-order invoices are no longer counted as "need manual review". The response and the page banner report `orderLinks` and `flaggedYes`.
+  - The Shipped tab's `invoiceNumber` is now: invoice **issued by the dashboard** → else **every Odoo invoice that bills the order**, newest first, joined with ", " (15 orders are on two invoices — re-sends, shown so a double billing is visible) → else the old one-order match. Smart Access shows the same value (shared payload). Measured in production: 2,326 rows read, ~6 ms for 500 rows.
+  - **Run once in production** (temp account, then disabled — kept as the audit-of-record, `tmp-odoo-sync-1021@example.com`): checked 4,635 invoices, **11,861 order links, Invoice set to Yes on 2,442 orders** in 55 s. Afterwards every shipped order from Jan–Sep has `Yes` and almost all have an Invoice Number (e.g. Sep 1,282 of 1,282; a few dozen Jan–Jul Masterlist-flagged orders are not in any Odoo line); October 614 of 800. The 186 orders without it are shipped 10/16 and later (+1 on 10/02) — they fill when invoiced (Billing → issue) or on the next Odoo sync. The sync is manual (button); a scheduled run was not added.
+  - Not handled: an Odoo invoice later cancelled/reset to draft keeps its links (the sync only adds/updates), and a credit note is not read (only posted `out_invoice`).
+- Local-dev gotcha: running `wrangler d1 migrations apply --local` **while `wrangler dev` is running** left the dev server hanging on every D1 call (no log, requests time out); restart the dev server after applying a migration.
+- Verified: 222 tests (+4), typecheck, build; locally against the real Odoo (15 synthetic orders using real Order Numbers → links, `Yes`, both numbers for the doubly-invoiced ones; a second sync wrote 0 new links). Deployed (Version ID `4d4d0ed3-4771-4312-baff-bf01799a6ca0`), migration 0024 applied to production.
+
+## 2026-10-21 (later): the Odoo invoice sync runs by itself every other day
+
+- Owner asked for it "cada tercer día, para no saturar el sistema" — read as **every other day** (every 2 days, the usual Mexican-Spanish meaning); if every 3 days was meant it is one constant (`RUN_EVERY_MS` in `worker/jobs/odooInvoiceSync.ts`).
+- The sync body moved out of the route into `worker/lib/odooInvoiceSync.ts` (`syncOdooInvoices`), shared by the Invoices page's "Sync now" and the new Cron job `runOdooInvoiceSyncJob` (`worker/jobs/odooInvoiceSync.ts`, registered in `worker/index.ts` `scheduled()` beside the label search; job name `odoo_invoice_sync`, shown on Home's freshness panel as "Odoo invoice sync", also added to the Smart Access Home). The Cron still ticks every 15 minutes; the job runs only when ≥ 47.5 h have passed since its last success (so ≈ every 48 h), and after a failure retries no sooner than an hour later. Read-only against Odoo; writes only this app's tables; scheduled runs record an audit row (`user_id` null, `scheduled: true`) only when something changed.
+- **Unchanged invoice rows are no longer rewritten** (the old sync rewrote all ~4,500 every time and counted them as "updated"): the existing rows are compared first, so a quiet run writes nothing — measured locally: a repeat sync reports `updated: 0`. `updated` now means "changed".
+- Verified locally against the real Odoo (first tick created 4,635 invoices, linked the 3 seeded orders and set Yes; a tick right after was skipped as not due; a manual sync reported 0 changes; with the job forced due, a tick ran and wrote no audit row). In production (Version ID `a0ed1245-3382-4300-a3a2-6fbbec043440`) the first scheduled run happened on the 18:30 UTC tick: checked 4,635, 0 changes. Next due ≈ 2026-10-22 18:00 UTC. Local note: `/cdn-cgi/local/scheduled` runs **every** job (including the real-EasyPost label search), so one tick takes ~1.5–3 minutes.
+- Ruby's production account exists (`ruby@updurns.com`, role OPERATIONS + access profile BILLING, active, never logged in as of 2026-10-20 18:24 UTC). There is **no admin "reset password"** control — only Enable/Disable on the Users page; a person can change their own password at Account settings. If an admin-set temporary password is ever wanted, that control would need building.
+
+
+## 2026-10-21 (afternoon): why UPS/USPS shipments stay "UNKNOWN" after the tracking number is typed — diagnosis only, no code changed
+
+Owner: UPS/USPS orders (and a few FedEx) still show UNKNOWN on Shipped after saving the tracking number; "Refresh tracking" said "0 updated … 1 shipment(s) could not be re-checked".
+
+- **The sync is not broken.** Read-only replay of the resync against the real EasyPost account (all 320 in-flight trackers): 0 errors, and every local `normalized_status` already equals EasyPost's. The "1 could not be re-checked" was transient. Every pictured order has a real `trk_…` registered (UPS/USPS ones were created in EasyPost the moment the number was saved, 11:56–12:02 UTC today).
+- **Cause for UPS/USPS: the shipments are old.** All 31 UPS and 14 USPS trackers at `unknown` belong to shipments labeled 232+ days ago (Jan–Feb 2026 Masterlist orders whose real numbers were typed in by hand today — likely the 62 cleared collisions). EasyPost returns **0 tracking events** for them (carrier no longer returns history). No UPS/USPS shipment younger than that is unknown; recent USPS labels track fine (70 of 75 delivered in the 7–21-day range of the account). I did NOT confirm the carriers' exact retention window (EasyPost docs search didn't state one) — the best check is pasting the number into ups.com / usps.com.
+- **FedEx unknowns:** 50 are labels bought in the last 3 days (normal until FedEx posts its first scan; the webhook then pushes the change), 16 are >120 days old (same expiry), and 2 are 117 days old (`382272881248`, orders 8500000148959/963).
+- The three audit rows for these orders show `SHIPMENT_TRACKING_NUMBER_ADDED_MANUALLY` on 2026-10-21 (not "yesterday").
+- Offered, not built (needs owner's go-ahead): stop re-checking UNKNOWN trackers older than ~120 days on every Refresh / 6-hour Cron (≈113 pointless EasyPost calls each time), and/or show those rows with an "old shipment — carrier has no history" label instead of UNKNOWN.
+
+## 2026-10-21 (evening): Shipped gets two EasyPost buttons, an "Old shipment" status and a Month filter
+
+Built from the diagnosis above, at the owner's request (threshold became **150 days**, not 120).
+
+- **"Old shipment"** (`worker/lib/oldShipments.ts`, `OLD_SHIPMENT_DAYS = 150`, 5 tests): an `UNKNOWN` shipment that has a registered tracker (`provider_tracker_id`) and a `label_created_at` older than 150 days. A shipment with a real status keeps it however old; a number that was never registered at EasyPost isn't "old" (nobody asked the carrier). The Shipped payload carries `isOldShipment` (and `hasTracker`, never the tracker id); the status cell shows a gray "OLD SHIPMENT" label with an arrow that expands "No carrier history…" (`src/components/OldShipmentStatus.tsx`, shared with Smart Access — purely local state). UI copy is English per the standing rule, although the owner wrote "Envío antiguo".
+- **Both the "Update statuses" button's resync and the 6-hourly `easypost_reconciliation` Cron skip them** (`stillWorthRechecking`, keeps a NULL `label_created_at`). In production 55 shipments are skipped (31 UPS, 14 USPS, 10 FedEx); the next refresh checks ~265 trackers instead of ~320.
+- **The old single "Refresh tracking" button is split** (same `POST /shipments-dashboard/refresh-tracking`, same short idempotent steps): **Find tracking numbers** (steps `partners` + `search`×12 slices + `finish`, job record `manual_easypost_sync`, header "Last number search") and **Update statuses** (step `resync` + `finish` with `kind:"statuses"`, job record `manual_easypost_status_update`, header "Last status update"; the first resync chunk also returns `total` so the page shows "N of M checked"). `GET /sync-status` returns both (`statusUpdate` is new). Renaming the existing button is my choice (it no longer refreshes anything) — easy to revert. Home's data-freshness panel got labels for both job names.
+- **Month filter on Shipped** ("Month shipped", staff + Smart Access): `?month=YYYY-MM` applied in SQL before the limit, on `shipments.label_created_at` as ISO text (UTC date = the Processed Date printed on the row; a few first-of-month rows backfilled at 00:00Z can differ from the Dashboard's Central-day counts — the known 9,719-date shift). The options are generated client-side (`src/lib/shippedMonths.ts`, January 2026 → current month; no DISTINCT query). **Real months hold 736–1,414 shipments**, so a month view uses `MONTH_LIST_LIMIT = 3000` instead of the usual 500 (the default Shipped view is still capped at 500, newest first). Measured in production: Feb 2026 = 1,414 rows, 1.27 MB, ~2.8 s.
+- **Not built, asked to the owner:** 56 shipments from the 2026-08-24 Masterlist batch have a tracking number (51 are 12-digit FedEx) but **no tracker at all** (`provider: MANUAL`, carrier blank), so neither button can ever update them. Registering them would create ~56 trackers in the owner's EasyPost account.
+- Verified locally in a real browser (synthetic orders: old-unknown, old-delivered, recent-unknown, September in-transit, old without tracker): only the old-unknown one is flagged; the resync counted 2 of 5 and made no call for the old one; month filter and both buttons behaved; Smart Access mirror shows the filter and the old-shipment cell with no buttons. Production: live bundle SHA-256 identical to the local build, 55 old flags confirmed with a temp account (deleted). `npm run typecheck`, `npx vitest run` (228), `npm run build` clean; no migration. Deployed (Version ID `e2bc6bf5-5e19-4dcb-aee5-c64cff409e47`). The real buttons were NOT clicked in production — left to the owner.
+
+## 2026-10-21 (night): the 55 tracker-less shipments registered; correction — EasyPost, not the carrier, has no history for old shipments
+
+- **Registered the 55 shipments (42 distinct numbers) that had a real-format tracking number but no EasyPost tracker** (the 51 FedEx numbers dated 2026-08-24/25 from `Smart Shipment Masterlist (1).xlsx`, 1 FedEx dated 09-01, 3 USPS dated 09-08), at the owner's explicit go-ahead. Done through the real `PATCH /shipments/:id/tracking-number` (carrier guessed: 12 digits FedEx, 22 USPS) with a temp account, one shipment at a time — the endpoint's combined-sibling propagation skips a partner that already holds the same number, so each of the 13 pairs had to be patched individually (EasyPost returns the same tracker for the second call). Two shipments (one pair) failed once with a transient EasyPost error (`easypostError: "null"`) and succeeded on retry. Result: **all 55 DELIVERED** (their orders moved from `HISTORICAL_UNRECONCILED`/`LABEL_CREATED` to DELIVERED), 42 new trackers, **$0.84 charged in total** ($0.02 `TrackerFee` each, read back from the trackers' `fees`), `shipped_at` untouched, label dates untouched (urn counts unaffected). The 2 rows whose "tracking number" is a note ("Cant locate tracking number", "1 book") were deliberately left alone. The temp user `tmp-register-trackers-1021@example.com` is kept **disabled** as author of record of the 59 audit rows.
+- **Billing fact (measured on the real account):** a standalone tracker (a number typed/linked from this app) carries `TrackerFee` $0.02 `charged: true`; a tracker of a label bought in EasyPost has no fee. EasyPost's public price is $0.01–$0.03 per shipment for the Tracking API ("contact sales"). From a sample of 70 trackers this app created, ~16% were truly standalone → roughly 260 standalone trackers ≈ $5 since August (estimate; `provider_shipment_id` is NOT a reliable "standalone" marker — label-search links don't store it).
+- **Correction of my earlier explanation.** The "Old shipment" text said the carrier no longer returns tracking information. The owner checked FedEx's own site: `380287111530` (Chelette pair, label 2026-04-07) still shows **Delivered 4/08/2026** with a photo, while its EasyPost tracker created today has `unknown` and 0 events. So it is **EasyPost** that returns nothing for a number that old (the exact cut-off is unknown: ~58-day-old numbers came back fine, 117 days did not), not the carrier. Wording changed to "No tracking history. EasyPost has no tracking events for this shipment… Check the carrier's website for the real status." (`OldShipmentStatus.tsx`; comment in `oldShipments.ts`). The 150-day rule itself is unchanged.
+- **Same check, other case:** `380323013369` (orders 810230003305/306, Gurgone/Huffman, remark "For dispute", label 2026-04-08) shows on FedEx **"Label created"** only — no scan in ~196 days, i.e. FedEx may never have received that package. EasyPost `unknown` matches. Flagged to the owner; nothing changed.
+- Gotcha: Cloudflare answers `error code: 1010` to Python's default `urllib` User-Agent on the production API (nothing reached the Worker); send a normal `User-Agent` (curl's works).
+
+## 2026-10-21 (late night): recovering the history of old shipments from the ORIGINAL EasyPost tracker
+
+Owner's finding: for `1ZGH33160304704070` (Phillips, UPS) the carrier site shows nothing, but the EasyPost dashboard lists the **Shipment bought on 2026-01-30, Delivered**. So EasyPost does keep the history — on the tracker created when the label was bought — while the tracker this app registers later for a typed-in number is a new, empty one (`unknown`, 0 events, and a $0.02 fee). My "EasyPost has no history for old shipments" was wrong again; what is empty is OUR tracker.
+
+- **How to get it:** `GET /trackers?tracking_code=X&start_datetime=<old>&end_datetime=<now>` returns BOTH trackers (the default window is the last month, which is why a plain `?tracking_code=` only ever showed ours). `listTrackersByCode` (`worker/lib/easypost.ts`, 400-day lookback). Verified on the real account for UPS (original `delivered`, 11 events) and FedEx (Chelette `380287111530`, `delivered`, 10 events).
+- **`worker/lib/historyRecovery.ts`** (5 tests): `pickOriginalTracker` (the tracker that is not ours and not an empty `unknown`; most events wins) and `recoverShipmentHistory` (re-points `provider_tracker_id`/`provider_shipment_id`/carrier at it, flags `sync_flag = UPDATED`, runs `applyTrackerSnapshot` so the status, events and the order status follow, audits `SHIPMENT_HISTORY_RECOVERED_FROM_EASYPOST`).
+- **"Update statuses" now has a second phase** (`step: "recover"`, `recoverHistoryChunk` in `shipmentsDashboard.ts`): every shipment that is still `UNKNOWN`, has a tracker and a label older than 14 days gets that lookup, 15 per call, **2 at a time with one retry — 5 at a time made 13 of 63 lookups fail** (EasyPost rate limit). Whatever EasyPost has nothing for stays "Old shipment" (>150 days). The Cron still skips old UNKNOWN ones; recovery is only on the button.
+- **Registering a typed number no longer creates a duplicate empty tracker:** `applyTrackingNumberToShipment` first looks the number up with the same helper and reuses an existing tracker that has data (no new tracker, no $0.02); any failure of that lookup falls back to `createTracker` as before. Verified locally against the real account: typing the Phillips number on a blank shipment gave DELIVERED immediately and EasyPost still had 2 trackers for that code.
+- **Dry run on production (read-only, before building): all 63 candidate shipments (36 distinct numbers) have an original tracker with data — 53 delivered, 4 pre_transit, 6 in_transit.** The 10 that do not end delivered are stale last-known statuses: FedEx `380323013369` (810230003305/306, Gurgone/Huffman) pre_transit "Shipment information sent to FedEx" 2026-04-08 — matches FedEx's "Label created"; USPS 8471000140852 and 8471000140853/854 in_transit "ARRIVE USPS FACILITY" (03-10, 03-19); 8471000140892/896 in_transit "MIS-SHIPPED" (05-02); 8502000140115 and 8504000140358 pre_transit "SHIPPING LBL CREATED USPS AWAITS ITEM" (02-02, 02-05); 8510000140154 (Hasegawa, remark "For dispute") in_transit "PICKED UP" (02-02). The order status follows the shipment (PRE_TRANSIT also maps the order to IN_TRANSIT, the existing mapping).
+- The 1ZGH… number the owner pasted into usps.com was a UPS number — USPS saying "Tracking Not Available" for a `1Z…` code means nothing.
+- **Not run in production by me:** the recovery changes the status of ~63 shipments and their orders, so it is left to the owner's click on "Update statuses" (~1–2 min). Verified locally in a real browser against the real account (synthetic orders): recovered 1, DELIVERED with 11 events, an unrecoverable fake number stayed "Old shipment". `npm run typecheck`, `npx vitest run` (233), `npm run build` clean.
+
+## 2026-10-23: Billing totals; Report History for Ruby's profile; Report History compact with a date filter
+
+Owner (looking at Ruby's Billing screen, a yellow line under the "Waiting to be invoiced" table) asked for totals, for Report History to be visible/downloadable to Ruby, and for that page to show only the first 10 with a "show all" option and a date filter.
+
+- **Totals on `/billing`** (frontend only, `BillingPage.tsx`; CSS `.totals-row` / `.totals-row-grand`): a **Total** row under "Waiting to be invoiced" (locations, Orders, Combined, Urn-only, Estimated total) and, under "Invoices for this week", **Issued** (the final ones) and **Drafts (not final yet)** rows plus a **Total** row when both exist; with only issued invoices it reads "Total issued · N invoices". **Void invoices are never counted** (a note says how many are left out). The per-invoice editor already had its own Total. Interpretation of "al momento de que se termina de elaborar la factura final": totals are always shown and update as drafts are issued, so the Issued row is the final figure.
+- **Report History for the BILLING profile, read-only.** Sidebar item "Report History"; `ProfileGate` (App.tsx) lets `/report-history` through; `worker/lib/accessProfile.ts` allows only `GET /shipping-batches`, `GET /shipping-batches/{uuid}`, `…/reports/download-all` and `…/reports/{uuid}/download`. The UUID pattern is what keeps `GET /shipping-batches/preview` and `/todays-report*` blocked; every POST (generate, persist, void) stays 403. Test added to `accessProfile.test.ts`. The void controls were already Admin-only.
+- **Report History page** (`ReportHistoryPage.tsx`, all users): shows the first 10 batches with "Show all N" / "Show only the first 10"; **From / To** date inputs filter on the batch **Business Date** (both ends inclusive, either may stay empty) and "Clear dates"; Business Date shown as MM/DD/YYYY; opening a batch scrolls its detail card into view (with the whole list expanded it opens far below the row). `GET /shipping-batches` now takes `?from=&to=` applied **in SQL before the cap**, and the cap went from 50 to 500 (50 was about two months of daily batches, so a date range could never have reached older ones).
+- **Known, pre-existing:** the 11 batches with a business date before 2026-09-01 have report files in the orphaned R2 bucket (see the 2026-09-01 R2 note), so their downloads 404. Now more visible because the list can be expanded / filtered back to them. Not fixed (needs copying objects from the old bucket if wanted).
+- Verified locally in a real browser as a BILLING-profile user: totals match by hand (283.60 = 70.90 + 70.90 + 141.80; 354.50 = 212.70 + 141.80), sidebar shows Report History, 10 of 15 batches then all 15, the date range 10/15–10/18 returns 4, a batch opens with its ZIP and four file buttons and no void controls; API: list / filter / detail / ZIP / file → 200, POST generate / GET preview / POST persist / POST void → 403. `npm run typecheck`, `npx vitest run` (234), `npm run build` clean; no migration.
+
+## 2026-10-23 (later): old report files restored; Odoo-vs-app location check; Shipped gets a date range, an Invoice filter and an Excel export
+
+Owner, from Ruby's (BILLING profile) reconciliation of the week 10/16–10/22 against Odoo's "Orders to Invoice" screen.
+
+- **Pre-September report files restored.** The 11 batches dated before 2026-09-01 (39 files) had their objects only in the orphaned R2 bucket `order-shipment-files` (see the 2026-09-01 R2 note). Each was downloaded from the old bucket and uploaded to `order-shipment-files-v2` under the **same key** (`wrangler r2 object get/put --remote`, `--content-type` the OOXML type, since all 39 are `XLSX`), and every copy was verified by SHA-256 (one failed its check once and was retried). The old bucket was NOT touched. Report History downloads of those batches work again.
+- **"Odoo has 25 locations to invoice, the app 23" — the two missing are `8506` and the generic `Smart Cremation`**, both sales that exist only in Odoo: `S58906` (order `8506000155706`, $45.15, urn-only, 10/19 — no such order in the app at all) and `S58955` ("2 Smart Urns", $90.30, no Order Number, 10/20 — by design the app can't know a sale without an order number; it is the "New blank invoice for GENERAL" case). Method (read-only): Odoo `sale.order` non-cancelled, Central week 10/16–10/22 → 325 orders / 25 customers; the app's Billing overview for the same week → 23 locations / 315 shipments. By order number: 12 only in Odoo (8 created directly in Odoo and absent from the app: `8303000139557/558`, `8475000114700`, `8475000144702`, `8476000155145`, `8502000119977`, `8502000155935`, `8506000155706`; 3 that exist in the app but were shipped in another week — `810230003642` 08/21, `8477000155294` 10/05, `8508000141127` 02/17 — i.e. extra charges re-billed on an old order; plus the generic one) and 2 only in the app (`8507000153562 (Urn Order)` / `(Urn)` — the Order Number text carries a suffix, so it doesn't match Odoo's number). Odoo's screenshot state can't be rebuilt exactly because those sales are already `invoiced` now.
+- **Shipped tab: date range + Invoice filter + Excel export** (`worker/routes/shipmentsDashboard.ts`, `ShipmentsDashboardPage.tsx`, Smart Access mirror for the filters only):
+  - `?from=YYYY-MM-DD&to=YYYY-MM-DD` filters the Processed Date in **Central-time calendar days, inclusive** — exactly the days the Billing weeks use, so 10/16 to 10/22 is one invoice week (verified at the boundaries: 10/15 23:30 and 10/23 00:00 Central are out, 10/22 22:00 Central — already 10/23 in UTC — is in). A month and a date range are alternatives: picking one clears the other. The on-screen "Processed Date" column still shows the **UTC** day (as the Month filter does); in production this week 0 of 315 shipments straddle the two.
+  - `?invoice=NOT_INVOICED|INVOICED` — Not invoiced = Invoice blank or No (`orders.invoice_sent` null or ≠ 'YES'; an order on a DRAFT billing invoice still counts as not invoiced); Invoiced = Yes. Month, date range and Invoice filters use `MONTH_LIST_LIMIT` (3,000) instead of the usual 500-row cap.
+  - **`GET /shipments-dashboard/shipped/export`** takes the same filters, has no row cap (422 above 20,000) and returns a **.xls (BIFF8)** with two sheets: `Shipped` (Location, Customer, Order Number, Ship To - Name, State, Group, Order Date, Processed Date in Central days, Combined/Individual, Carrier, Tracking Number, Shipment Status, Invoice, Invoice Number, Remarks) and `By location` (orders / combined / individual / invoiced / not invoiced per location + a total row — the same grouping as Odoo's screen). Order Numbers are text cells. File name from the filters (`Shipped_2026-10-16_to_2026-10-22_not-invoiced.xls`). Each export is audited (`SHIPPED_LIST_EXPORTED`, filters and row count). Allowed for the BILLING profile (`accessProfile.ts`, test added) and **not** mirrored to Smart Access (404 there — no downloads in the read-only shared-password realm). `buildMultiSheetXls` added to `reportEngine.ts`.
+  - UI: "Export to Excel (.xls)" button in the Shipped header (visible to Ruby too, unlike the Find/Update/Generate buttons), From/To date inputs with "Clear dates", Invoice select (All / Not invoiced / Invoiced); the export link carries exactly the filters on screen.
+- Verified locally with 8 shipped orders around the Central boundaries (API, a real browser, the generated .xls read back with SheetJS) and the Smart Access mirror API; `npm run typecheck`, `npx vitest run` (234), `npm run build` clean; no migration.
+
+## 2026-10-23 (afternoon): Odoo "Sync now" run in production; visible Sync button on Billing for Ruby's profile; warning for orders already invoiced in Odoo
+
+Owner: "ejecuta el Sync now por mí y posteriormente coloca ese botón visible de Sync para Ruby en la sección de Billing".
+
+- **Sync now run in production** (read-only on Odoo, through a temp staff account, then **disabled** — kept as author of the audit row, `tmp-odoo-sync-1023@example.com`): checked 4,660 invoices, 13 new, 167 order links, **Invoice set to Yes on 165 orders**, 16 s. For the week 10/16–10/22 (315 shipments) the invoiced count went from **148 to 313**; the 2 still not invoiced are `8507`'s "(Urn Order)/(Urn)" orders that exist only in the app. Before, the flag was stale because the scheduled sync last ran 10/22 18:16 UTC and Ruby invoiced in Odoo afterwards.
+- **Billing page: "Sync now" + "Last synced" next to the Week selector** (`BillingPage.tsx`). New `POST /api/v1/billing/odoo-sync` (`worker/routes/billing.ts`): the same `syncOdooInvoices` as the Invoices page and the every-other-day Cron, read-only on Odoo, audited `INVOICES_SYNCED_FROM_ODOO` ("… (Billing page)"), 502 with the real message on an Odoo failure. It needed **no allowlist change** — `/billing/**` is already allowed for the BILLING profile; `POST /invoices/sync` stays 403 for it (test added). The page disables the button while running ("Syncing with Odoo… Keep this page open."), uses a 180 s timeout, reloads afterwards and shows "Odoo sync finished — checked N invoice(s); M new order link(s); K order(s) now marked as invoiced." Measured: ~26 s in production.
+- **"Last synced" is now durable and shared**: `/billing/overview` returns `odooSync { lastSyncedAt, lastDetail }` from `job_runs` (`odoo_invoice_sync`). The job name/detail moved to `worker/lib/odooInvoiceSync.ts` (`ODOO_INVOICE_SYNC_JOB`, `odooSyncJobDetail`) and **all three triggers now write it** — the Cron, the Invoices page button (it didn't before, so a manual run never showed up), and the new Billing button. A manual run also pushes the next scheduled run back (it runs ≥47.5 h after the last success) — fine, the data is fresh.
+- **Found while checking, not asked for — double-billing risk.** Billing's "Waiting to be invoiced" excludes only shipments that are on an *app* invoice (`billing_invoice_shipments`); it does not know about Odoo. The go-live is 10/16 and the list also picks up older unbilled shipments, so for the week 10/23–10/29 it showed **411 orders / 24 locations / ≈$29,720, of which 313 (the 10/16–10/22 ones Ruby already invoiced in Odoo)** were already marked Invoice = Yes. "Create all drafts" + issue would have billed them twice. **Not changed: what is billed** (that is a business-rule decision). Added a non-blocking warning in `loadBillableOrders` (`worker/lib/billingData.ts`, shown by the existing warnings banner): "313 order(s) in this list are already marked Invoice = Yes (invoiced in Odoo). Check them before creating drafts, or they will be billed twice." Live in production. **Open question for the owner:** exclude Invoice = Yes orders from the pending list automatically? Caveat: the flag is per order, so a re-send (second shipment of an order already invoiced) would also be hidden, and voiding an app invoice clears the flag to blank even if Odoo had set it.
+- Verified: `npm run typecheck`, `npx vitest run` (234), `npm run build`; locally in a real browser as a BILLING-profile user against the real Odoo (button, progress banner, success banner, "Last synced", `job_runs` and audit rows; `/invoices/sync` → 403); in production the endpoint answered 200 with the same counts, the live JS bundle SHA-256 matched the local build, and the warning appears in `/billing/overview`. Local temp user/invoices/audit rows deleted. Deployed (Version ID `12dc4c64-0cf4-47b4-be53-4f0148aedd9a`; the button alone was `c39fcaef-8331-4884-9648-3c8448c32f17`).
+
+## 2026-10-23 (evening): Billing checks Odoo by itself when it opens; the sync can't run twice at once; "Month shipped" filter removed; temp files cleaned
+
+- **Automatic read-only Odoo check when Billing opens** (owner: "en cuanto Ruby genere la lista 'Waiting to be invoiced' se haga una llamada de solo lectura a Odoo"). As soon as the overview is on screen, `BillingPage.tsx` calls `POST /billing/odoo-sync` once per visit with `max_age_minutes: 5`. The **server decides**: if the last successful sync (`job_runs.odoo_invoice_sync`) is newer than that, it answers `{ skipped: true }` in ~10 ms without touching Odoo (`worker/lib/odooSyncFreshness.ts`, 3 tests); otherwise it runs the same read-only sync as the button (~16–26 s; the first ever run on an empty database ~30–60 s). While it runs the page shows "Checking Odoo for invoices already issued there… Keep this page open." and **every create/issue button is disabled**, so nobody can create drafts before the check ends. The page only speaks up if the check found something ("N order(s) were already invoiced there and are now marked Invoice = Yes") or failed (soft warning, "press Sync now to try again"). The **Sync now** button sends no age, so it always runs and always reports. 5 minutes is my choice: short enough that something invoiced in Odoo moments ago is seen on the next visit after a few minutes, long enough that reloads and week changes don't re-read ~4,600 invoices. Audit: `INVOICES_SYNCED_FROM_ODOO` ("Checked … automatically (Billing page opened)", `from: billing-auto`) only when it actually ran.
+  - The list itself is **still not filtered** by Odoo (owner did not answer that question): what changes is that the flags behind the "N order(s) in this list are already marked Invoice = Yes" warning are now fresh whenever the page is opened. Still open: auto-exclude Invoice = Yes orders? (see the previous section for the caveats).
+- **Real bug found by testing it: two syncs at once collided** — `UNIQUE constraint failed: invoices.odoo_record_id`. It happened because the SPA had already opened Billing after login and my page reload started a second automatic check while the first was running; it would happen to Ruby if she reloads during a check (and could in principle happen between the Cron and a button). Fixed with `worker/lib/odooSyncLock.ts`: one row in `job_runs` (`odoo_invoice_sync_lock`) taken with a single atomic `INSERT … ON CONFLICT DO UPDATE … WHERE last_run_at < cutoff` (only one caller gets `changes > 0`), released in `finally`, and a **4-minute expiry** so a killed Worker can never block syncing for good. Billing's route **waits up to 90 s** for a running sync, then (if it was an automatic check and Odoo is now fresh) answers `{ skipped, waitedForOtherRun }` so the page reloads its data; the Invoices page's button answers 409 "An Odoo sync is already running"; the Cron job just skips that tick. The lock row is hidden from Home's data-freshness panel (`dashboard.ts` filters it). Verified: two simultaneous requests → one ran (25.7 s), the other waited (24 s) and returned skipped, no error; two page loads in the browser → no red error.
+- **"Month shipped" filter removed** (owner: From/To is enough): the dropdown on the staff and Smart Access Shipped tab, `src/lib/shippedMonths.ts`, the `month` query parameter, `monthBounds`, and the month part of the export filename. An old `?month=` is simply ignored. Date range, Invoice filter and the Excel export are unchanged; the larger 3,000-row cap now applies to the date-range / Invoice filters (`FILTERED_LIST_LIMIT`, was `MONTH_LIST_LIMIT`).
+- **Temp files cleaned** (owner asked): the whole session scratchpad (analysis scripts, test PDFs/PNGs, logs — all synthetic or throw-away), wrangler logs older than today (7.6 MB → 1.4 MB), and the local miniflare observability traces. Nothing in Downloads, `/tmp` of the system, the repo's tracked files, or the local D1/R2 databases was touched.
+- Verified: `npm run typecheck`, `npx vitest run` (237), `npm run build`; real browser as a BILLING user locally (automatic check with banner and disabled buttons, skip when fresh, double page load, Shipped tab without Month); production: bundle SHA-256 identical, automatic check ran then skipped, `month=` ignored, date range returned today's 96 shipments, `/invoices/sync` still 403 for BILLING, no stale lock row, temp account (`tmp-billing-auto-1023@example.com`, author of one audit row) disabled. Deployed (Version ID `9f074de2-25a7-4935-8539-eeb1aaeef76b`).
+
+## 2026-10-23 (night): Billing's list now leaves out Invoice = Yes orders; "Sync now" has a 5-minute cooldown
+
+Owner: "excluye los pedidos con Invoice = Yes de la lista" (answering the open question) and "un candado para que Sync now no haga la consulta hasta pasados al menos 5 minutos y arroje una leyenda… que espere al menos otro x tiempo".
+
+- **Orders with Invoice = Yes are no longer in "Waiting to be invoiced"** (`loadBillableOrders`, `worker/lib/billingData.ts` — so the overview, "Create draft", "Create drafts for all" and a draft's "Rebuild" all agree). Real production effect: **411 orders / 24 locations / ≈$29,720 → 98 orders / 19 locations / ≈$7,079**; the 313 left out are the 10/16–10/22 ones Ruby invoiced in Odoo. A yellow note says how many were left out and how to bring one back ("If one of them still has to be billed — for example a re-send — clear its Invoice on the Shipped tab"); Ruby's profile can edit that flag there. The card text says the same.
+  - **Pairs are still decided over ALL orders, then the invoiced ones are removed.** Verified: C (Invoice = Yes) and D (not) at one address/date → only D is listed, still **Combined**, $67.90 (= 70.90 − the $3 pair discount) instead of being billed as an Individual; clearing C's flag brings C back and both show Combined ($135.80).
+  - An uncategorized order that is already invoiced no longer triggers the "no Smart/Legacy category" warning.
+  - Caveats that still hold, now documented in the note shown to staff: the flag is per order, so a **re-send** of an already-invoiced order is hidden until its Invoice is cleared; voiding an app invoice clears the flag even if Odoo had set it (the next Odoo check sets it again). A *draft* created earlier is not re-checked when Odoo flags its orders afterwards — "Rebuild" drops them; issuing a stale draft is not blocked (not built).
+- **"Sync now" cooldown** (Billing page button **and** the Invoices page button): not again until **5 minutes** after the last successful check (`ODOO_SYNC_MIN_INTERVAL_MINUTES`, `worker/lib/odooSyncFreshness.ts`, 6 tests). The server answers **429** with `Retry-After`, `retryAfterSeconds`, `lastSyncedAt` and the legend — "Odoo was just checked (2 minutes ago). Please wait at least 3 more minutes before checking again." — shown as a yellow banner (`BillingPage.tsx`, `InvoicesPage.tsx`); nothing is queried and nothing reloads. It is the same clock for all triggers (`job_runs.odoo_invoice_sync`), so a check made by the page opening, the Cron or another person also counts. If the button waited on a running check (the lock from earlier today) and that check just finished, it answers 429 instead of running a second one. The automatic check when Billing opens still answers `skipped` (not an error) inside the same 5 minutes. The every-other-day Cron is unaffected.
+- Verified: `npm run typecheck`, `npx vitest run` (238), `npm run build`; locally by API and in a real browser as a BILLING user (list without the flagged orders, the note, the legend on the button); production: the numbers above, "Sync now" #1 ran in 15 s and #2 right after got 429 "less than a minute ago … 5 more minutes", `/invoices/sync` still 403 for BILLING, bundle SHA-256 identical. Temp account `tmp-billing-excl-1023@example.com` (author of one audit row) disabled. Deployed (Version ID `182e346b-b5ec-4f2d-972b-d53d7a69e02c`).
+
+## 2026-10-23 (late night): stale drafts can't be issued; temporary accounts are re-used instead of created
+
+- **A draft can no longer be issued if any of its orders is now marked Invoice = Yes** (owner: "implementa el bloqueo al emitir borradores desactualizados"). Case it closes: a draft is made, then Odoo (the sync) or staff mark its orders as invoiced; issuing would bill them twice. `issueInvoice` (`worker/routes/billing.ts`, shared by "Issue invoice" and "Issue all") checks the draft's orders (`billing_invoice_shipments` → `orders.invoice_sent = 'YES'`) and answers **409 `ORDERS_ALREADY_INVOICED`**: "N order(s) on this draft are already marked Invoice = Yes (invoiced in Odoo or elsewhere): <order numbers>. Rebuild the draft to take them off (or discard it if nothing is left to bill). If one of them still has to be billed, clear its Invoice on the Shipped tab first." (`staleDraftMessage`, `worker/lib/billing.ts`, 2 tests). The same condition is also inside the atomic numbering `UPDATE`, so a flag set between the check and the issue can't slip through (that rare case answers the existing "Someone else issued or changed this invoice" message). A refused draft **does not use up a number** (verified: the next invoice got 00002). "Issue all" issues the clean drafts and lists the stale ones in its "Skipped" message. The editor shows the message in red inside the confirmation dialog. "Rebuild" on a draft whose orders are all invoiced now says "No shipped orders are left to bill for this location (orders already marked Invoice = Yes are left out)… Discard this draft." Not built: a warning on the draft *before* pressing Issue (the overview/editor don't flag a stale draft until you try).
+- **Temporary accounts are re-used, never created** (owner: re-enable the existing ones so the Users history stops growing). There were already 15 disabled `tmp-*@example.com` accounts; each new one stays forever because it becomes the author of audit rows. New script **`scripts/temp-account.mjs`**: `enable <tmp-…@example.com> --password-file PATH [--profile BILLING] [--role ADMIN] [--local]` gives an existing account a NEW random password (written to PATH, never printed; same PBKDF2 format as `worker/lib/passwords.ts`), turns it on and sets profile/role; `disable <email> [--local]` turns it off, resets profile/role, deletes its sessions and login attempts and replaces the password with an unknown one. It only accepts `tmp-*@example.com`, refuses an account that doesn't exist (it never creates one) *before* changing anything, and re-reads the account to confirm the change. Remote runs use `wrangler d1 execute --file`, whose output carries no row counts and mixes progress lines into stdout — that is why outcomes are checked with `SELECT`s and the output isn't parsed (the first version failed on exactly that; it left the account disabled, i.e. safe). Default accounts to use: production **`tmp-billing-excl-1023@example.com`** (BILLING profile or none; `--role ADMIN` only when an admin check is really needed, then disable); local **`tmp-script-test@example.com`**. Verified in production: enable → login 200 → overview OK → disable → the previous password gets 401 and sessions are 0; the total stays at 15.
+- Verified: `npm run typecheck`, `npx vitest run` (240), `npm run build`; locally end to end with real drafts (clean draft issued as INV-SC/2026/00001, stale draft 409 and still a draft, "Issue all" issued the clean one and skipped the two stale ones, the dialog message in a real browser); production smoke test (route alive: unknown draft → 404). The guard itself could not be exercised on production data without creating a real draft that reserves shipments, so its end-to-end proof is the local run. Deployed (Version ID `24050db1-38ca-44a5-84fc-f0156399c4be`); bundle SHA-256 identical.
+
+## 2026-10-23 (late night, 2): a stale draft now warns BEFORE you press Issue
+
+Owner: "avisa si el borrador está desactualizado antes de emitir" (follow-up to the block added just before).
+
+- **Three places now say it, before anything is attempted** (`loadStaleDraftOrders`, `worker/routes/billing.ts`: one join query — DRAFT invoices × their orders flagged Invoice = Yes — returning contract numbers per invoice, no id lists so no bound-parameter ceiling; the same function now also feeds the issue-time refusal):
+  - **Billing page, per draft row**: a red **"Out of date"** tag next to the Draft pill (tooltip: how many orders, "rebuild or discard before issuing"). `GET /billing/overview` adds `staleOrderCount` to each invoice.
+  - **Billing page, banner** above the lists: "N draft(s) are out of date and can't be issued as they are: Smart Cremation 8622 (1 order already invoiced), … Open each one and rebuild it, or discard it if nothing is left to bill."
+  - **Draft editor**: a red banner at the top — "This draft is out of date and can't be issued as it is." + the same message the server gives on refusal (order numbers, rebuild/discard, clear Invoice on Shipped if it still has to be billed). `GET /billing/invoices/:id` adds `staleOrders` and `staleMessage`. The Issue button stays enabled on purpose: the server decides at the moment of issuing (a flag can change after the page loaded), and its refusal appears in the dialog.
+  - Issued and void invoices never show it (only DRAFTs are looked at).
+- **Rebuild clears it**: verified that rebuilding a draft with two orders, one flagged, leaves one order and the banner disappears ("Rebuilt from the shipped orders."); a draft whose orders are all invoiced can only be discarded (Rebuild says so).
+- Verified: `npm run typecheck`, `npx vitest run` (240), `npm run build`; locally with the re-used local temp account — three drafts (clean / all orders flagged / one of two flagged): overview counts 0 / 1 / 1, detail messages, the banner, the row tags and the editor banner in a real browser, banner gone after Rebuild; production smoke test (overview and detail routes answer, unknown invoice → 404; there are no real drafts yet, so the warning itself was only seen locally). Re-used `tmp-billing-excl-1023@example.com` with `scripts/temp-account.mjs` and disabled it again (still 15 temp accounts in total, none created). Deployed (Version ID `a73b8a3a-8501-4810-af52-723c25f84cd7`); bundle SHA-256 identical.
+
+## 2026-10-26: 810230003807 / 810230003809 shown as Combined — the CET file had the same "Apt 96" for both; Billing locations vs Odoo (no code changed)
+
+- **Cause was the data, not the grouping rule.** Both orders came from the CET file `Legacy Link - SMART FILE_..._10052026.xlsx` with `Primary Street Address = "6701 Chester Ave Apt 96"`; the Masterlist has Apt 43 for 810230003809 (and says Individual). The unit is **always part of the primary line** in real data (0 of 2,288 orders since 09/01 carry a real `Secondary Address`; it is empty or the literal "Legacy Link"), so `normalizeAddress` already treats a different apartment as a different address — no rule on the unit number could have caught an error that is already in the CET file. Left as is on purpose: `normalizeAddress` ignores `secondary_address`.
+- **Side effect to remember:** because the app believed they were a pair, the label search's pair rule (`linkCombinedPartners`) gave 810230003807 the tracker of 810230003809's label (`384339307079`), while EasyPost actually has TWO separate labels bought 11:13 UTC, one per person (`…517` for Mote, `…079` for Slasor — both printed with "APT 96", since they were bought from the app's data). A pair fill never checks whether the partner has a label of its own. Checked all 190 pairs that share a tracking number since 10/10 against the last 11 days of EasyPost labels: this was the only wrong one (the other six hits were correct pairs next to a separate third order).
+- **Fixed in production** (data only): 810230003809 address → "6701 Chester Ave, Apt 43" (audit `ORDER_ADDRESS_CORRECTED_FROM_MASTERLIST`, old value kept there), then 810230003807's tracking number set to its own label `384339307517` through the real `PATCH /shipments/:id/tracking-number` (reused its own tracker, no propagation). Both now read **Individual** on Shipped. The label for Slasor still says Apt 96 — worth the owner checking delivery with FedEx.
+- **Possible safeguard, offered not built:** "own label wins" — in the label search, treat an order whose shipment holds a tracker shared with another order as a candidate again, and relink it when a label addressed to its own name (different tracker) shows up.
+- **Billing locations vs Odoo (week 10/23–10/29, read-only):** app lists 22 locations, Odoo has 24 customers with Smart sales "to invoice". The two missing are the generic "Smart Cremation" (3 sales entered in Odoo as "New Order…" with no Order Number) and 8510 (one sale, `8510000151556` Mark R Day, shipped 08/14 and already Invoice = Yes). All 172 shipments the app has since 10/23 match an Odoo sale; the extra 9 Odoo sales were all created by hand in Odoo by one user at the same second (10/23 16:50:49): 6 with a recipient (4 for orders the app does not have: `810230003792` Raymond Goodman 8102, `8500000016169` Yvonne Marie Johnson, `8500000154005` Andrew Dykstra, `8507000026940` Lydia Moore; 2 re-bills of already-invoiced orders) plus the 3 generic ones.
+- Temp account `tmp-billing-excl-1023@example.com` re-used with `scripts/temp-account.mjs` and disabled again (still 15 temp accounts).
+
+## 2026-10-26 (later): "own label wins" is built — a Combined partner that gets its OWN label moves onto it
+
+Supersedes the "offered, not built" line in the section above (owner: "Sí, implementa la regla").
+
+- **The rule** (`worker/lib/shipmentAutoLink.ts`, bottom): an order whose shipment holds a tracking number that ANOTHER order's shipment also holds (a "borrowed" tracker — in practice a Combined partner given the pair's label by `linkCombinedPartners`) is a candidate again for label matching. When an unused label addressed to that order's own name+address appears, the order is relinked to it **only if** the label it currently holds is positively addressed to its partner (`classifySharedLabelOwner`: same strict `matchOrderForRecipient` over the order + its partners, so a couple with the same surname is only decided when one full name is on the label; anything unclear answers UNKNOWN and nothing moves). Extra guards: the new label's tracker is not used by any shipment; the label was bought within 3 days of the shipment's `label_created_at` (`OWN_LABEL_MAX_DAYS_APART`, so a later re-send label never steals the original shipment); the shared group must be at ONE address (a shared tracker across different addresses is the old bad-data case and is ignored); the shared label's recipient is looked up from EasyPost (tracker → shipment → `to_address`, one lookup per tracker per call, any failure = UNKNOWN).
+- **What a relink changes:** the shipment's tracker, `provider_shipment_id`, carrier, tracking number and status; `sync_flag = UPDATED` (the "Updated" badge shows on Shipped); a `shipment_events` row (`own_label`); audit `SHIPMENT_RELINKED_TO_OWN_LABEL` (previous tracking number kept in `previous_values`). It keeps the shipment's own dates (`label_created_at`, `shipped_at`) — so Dashboard counts don't move. The partner keeps the label it already had.
+- **Wired into both link paths:** `scanLabelSlice` (`labelSearch.ts` — the Find tracking numbers button and the daily Cron; it loads the borrowed shipments around the slice's dates, and registers a pair as borrowed the moment `linkCombinedPartners` fills it, so a partner's own label later in the SAME scan is caught) and the real-time webhook (`webhooksEasypost.ts`, borrowed shipments near the label's state + ZIP). In both, loading the borrowed shipments is wrapped so that a failure only skips this add-on and the normal linking runs exactly as before. No migration.
+- **Verified end to end with the real Mote/Slasor labels** (local D1 + read-only calls to the real EasyPost account, synthetic local orders with the original wrong "Apt 96"): scan → Mote linked, Slasor filled with Mote's tracker (the original bug), then Slasor's own label arrived and relinked her — final Mote `…517` / Slasor `…079`, audit row written. Same result through a hand-signed webhook event. Negative case with the real Brady trio (a pair sharing one label + a third order with its own): nothing moved. 248 tests (+8: owner classification, shared-group detection, bad-data group ignored). Deployed (Version ID `11f1631d-e15b-4f08-ac4c-7d74766cde68`); production smoke test of the Shipments endpoints OK. The rule has nothing to fix in production today (810230003807/…809 were corrected by hand), so it has not fired there yet.
+- Ruby's Odoo screenshot (25 customers, filter Order Date 10/15–10/22) is the same window analysed on 2026-10-23: the extra ones versus the app are 8506 and the generic "Smart Cremation" (sales created by hand in Odoo). Today's week (10/23–10/29): app 22 locations, Odoo 24 (see the section above).
+
+## 2026-10-28: For Shipping gets a date-range filter and an Excel export
+
+Owner: "en la sección de envíos, añade un filtro por fecha y permite la exportación a un archivo XLS con ese rango de fechas" — then corrected, with the screenshot of the For Shipping tab in mind, that it is for **For Shipping**, not Shipped (Shipped already had From/To + Export since 2026-10-23, and Removed/Cancelled was left alone on purpose).
+
+- **Filter** (`worker/routes/shipmentsDashboard.ts`, `orderDateRange`): `?from=&to=&date_field=EXPECTED|ORDER`, inclusive, applied in SQL before the cap. "Which date" was not specified, so there is a selector on the page: **Expected Ship Date** (default) or **Order Date**. Both columns are plain text (an ISO instant / a YYYY-MM-DD key), so the range is `>= from` and `< the day after to` on the text — it matches exactly the calendar day printed in the column (the "Days before shipping" count also reads that printed day) and keeps using the index on `eligible_ship_at`. An order with no Order Date never matches an Order Date range. With a range set the list cap is `FILTERED_LIST_LIMIT` (3,000) instead of 500 — note that the **unfiltered** For Shipping view is still capped at 500 (production has 619), so a date range is also the way to see past the first 500 on screen. *(Superseded 2026-10-30: the unfiltered view now loads every order as you scroll — see the section at the end.)*
+- **Export** `GET /shipments-dashboard/for-shipping/export`: same filters (range, Group, State, search), no row cap (422 above 20,000), BIFF8 `.xls`, one sheet "For Shipping" with the same 14 columns as the table; **Order Status prints the label the screen shows** — to do that the rule `forShippingDisplayStatus` moved to `worker/lib/forShippingStatus.ts` and `src/lib/forShippingStatus.ts` now just re-exports it (staff page, Smart Access and the export can't drift). Order Numbers/ZIP/phone are text, cells go through `sanitizeCell` (a name starting with `=` is exported as `'=…`), audited as `FOR_SHIPPING_LIST_EXPORTED`. File name from the filters (`For_Shipping_expected-ship_2026-10-28_to_2026-11-10.xls`). Allowed for the BILLING profile (`accessProfile.ts` + test); `removed-cancelled/export` does not exist and stays 403.
+- **UI**: on the For Shipping tab only — "Export to Excel (.xls)" button, a "Date" select + From/To + "Clear dates", and "· In the selected dates: N" in the page header (the existing "Total" stays the unfiltered count). The range has its **own state**, separate from the Shipped tab's Processed Date range, and is only sent while For Shipping is the open tab (the page also fetches For Shipping in the background on other tabs for the header counts, and a range must not change those). **Mirrored to Smart Access** (filter + selector, per the standing parity rule); Smart Access has no export (404), like Shipped's.
+- Verified locally (6 seeded orders via the real Add Order endpoint; API, a real browser as a BILLING-profile user, the downloaded .xls read back, audit rows, Smart Access API) and in production through the re-used `tmp-billing-excl-1023@example.com` (disabled again): filtered lists, a 354-row export with the right dates, `removed-cancelled/export` 403. `npm run typecheck`, `npx vitest run` (248), `npm run build` clean; no migration. Deployed (Version ID `7a926749-17b9-4c33-a0dc-df2f6144e62f`), live bundle SHA-256 identical to the local build.
+
+## 2026-10-30: For Shipping loads every order as you scroll; the delivery address can be edited (reason required, recorded); dark mode
+
+Owner asked for three things in one message: (1) with no filter, For Shipping must show the real number of orders (the 619 its own header said) — loading gradually as the person scrolls is fine; (2) a way to edit the delivery address once an order is in the app, asking for the reason and recording it; (3) a dark mode, keeping the light one. All three shipped together, **no migration**.
+
+### 1. For Shipping reaches every order
+
+- **Why it was wrong:** the tab ran one query with `LIMIT 500` while its header said "Total: 619", so the last ~120 orders could not be reached without a filter. **Supersedes** the 2026-10-28 remark that the unfiltered view is capped at 500 (and the 3,000 cap with a date range): neither cap applies to this tab any more. Shipped (500, or 3,000 with a date range / Invoice filter) and Removed/Cancelled keep their fixed caps — not asked for.
+- **Keyset paging, not OFFSET** (`worker/lib/forShippingPaging.ts`, page 200, max 1,000). The cursor is `eligible_ship_at|id` of the last row sent; the list is ordered `eligible_ship_at ASC, id ASC` — the id tiebreak matters because a whole batch often shares one release date — and the next page asks `(orders.eligible_ship_at, orders.id) > (?, ?)` (a row-value comparison, 2 bound parameters, nowhere near D1's ~100 ceiling). `limit + 1` rows are fetched to learn whether another page exists. OFFSET was rejected on purpose: orders leave this list while someone scrolls (shipped, put on hold, deleted, cancelled) and an offset would then skip rows silently; a cursor can't. A bad `?limit=` / `?cursor=` answers 400 `INVALID_INPUT`.
+- **One definition of the list.** `buildForShippingPage(db, filters, { limit, cursor })` (`worker/routes/shipmentsDashboard.ts`) serves the page route, Smart Access's route (`buildForShippingForRequest`), the Excel export (`limit: EXPORT_LIMIT`, so the export and the paged list can't disagree) and the cross-tab "found in…" lookup (`limit: 1`). `applyForShippingFilters` is the single filter function used by both the page query and the matching COUNT, so the count can't drift from the rows. The payload gains `nextCursor` and `matchingCount` (orders matching the current filters — with no filter, the true total).
+- **Page** (`src/components/LoadMoreFooter.tsx`, `ShipmentsDashboardPage.tsx`): an IntersectionObserver rooted at the table frame (`.sheet-body`), re-armed after every page; the footer reads "Showing N of M orders — scroll for more" / "All N orders loaded" / a Retry on error. A sequence counter drops a late response from a stale request; changing a filter resets paging and scrolls to the top; after an action (ship, hold, edit…) the reload fetches as many rows as were already loaded, so the list doesn't jump back to 200. Header: "· Matching your filters: N". The selection helpers ("Select Today's Orders", the light-day buttons) and the header "select all" act on the rows **loaded** (the select-all tooltip says so); since the list is sorted by Expected Ship Date, the page keeps loading by itself while the last loaded row is ≤ 2 days from shipping, so the rows those helpers care about (due today / tomorrow / the weekend) are always present.
+- **Smart Access mirror** (standing parity rule): same paging (200 on For Shipping, 1 on the other tabs where only the header count is needed), same footer, same header text.
+- **Cost** (production, `rows_read` read with `wrangler d1 execute --remote --json`): page 1 ≈ 1,306 rows (the same as the old capped query), later pages ≈ 490 each, plus one indexed COUNT.
+- **Verified:** locally with 651 synthetic orders (every one reachable by scrolling, counts, filters resetting the list, reload keeping the loaded rows, Smart Access) and in production: the paged total **633** = the Excel export **633** = the header.
+
+### 2. Editable delivery address, with a required reason
+
+- `PATCH /api/v1/orders/:orderId/address` (`worker/routes/orders.ts`), any authenticated staff — the same tier as Remarks / Expected Ship Date. **The BILLING profile can't call it** (deny-by-default allowlist; asserted in `accessProfile.test.ts`) and Smart Access has no editing at all.
+- **What can change:** Address 1 (`primary_street_address` — the apartment/unit lives inside it in real data), City and ZIP. **The State is deliberately not editable**: it decides the hold period, so changing it silently could release an order early or hold it needlessly (the same reason a differing state is refused when an uploaded duplicate is applied, `STATE_DIFFERS`). Offered, not built: a state change that recalculates the hold automatically.
+- **Rules** (`worker/lib/addressEdit.ts`, 13 tests): street ≤ 200 and city ≤ 100 characters; ZIP `12345` or `12345-6789` (nine digits typed together are stored with the hyphen); whitespace collapsed; the reason is required (3–500 characters); nothing changed → 400 "The address is the same as the one already on file". Refused with 409 when the order is deleted/cancelled (restore it first) or **BATCHED** (its report was generated from the old address — void the batch first); 404 for an unknown order.
+- **Atomic and audited:** the UPDATE (only the fields that changed) and its audit row go through `runAtomicBatch`; the new `compileAuditInsert` (`worker/lib/audit.ts`) builds the audit statement without running it. Action `ORDER_ADDRESS_EDITED`: `previous_values` = order number, state and the three old fields; `new_values` = the same with the new fields plus `changedFields`; `reason` exactly as typed.
+- **UI:** a pencil beside Address 1 in For Shipping, Shipped and Removed/Cancelled (`src/components/EditAddressButton.tsx`, a modal through the portal `Modal`): the three fields, State shown but disabled ("The state can't be changed here — it sets the hold period."), a Reason box, an "On file:" line, Save enabled only once something changed and the reason is filled. On a shipped order a warning banner says the edit "only corrects our record — it does not redirect the package". The pencil is disabled with a tooltip on a BATCHED order, and the address is plain text for the Billing profile, in Smart Access, and on cancelled rows that have a Restore button.
+- **Audit Log made readable at the same time** (`worker/routes/auditLog.ts` now joins `users` → `user_email`; `worker/lib/auditDetails.ts`, tested): columns **By** (who did it), **Entity** ("Order 8473…" instead of an id fragment), **Reason** and a collapsible **Details** showing each field **before → after** (`describeAuditChanges`, which ignores `changedFields`); the search also matches the user's email and the recorded values. This applies to every audit row that stores previous/new values, not just addresses.
+
+### 3. Dark mode (light mode kept)
+
+- **Choice per browser**: Light / Dark / Match my device — the default is to follow the operating system (live, so the automatic switch at night applies at once). Stored in `localStorage` key `osa_theme` (private windows / blocked storage just follow the system) and applied as `data-theme="light|dark"` on `<html>`. `src/index.html` sets it with an inline script **before the first paint** (no white flash), `src/lib/theme.ts` keeps it in sync (OS change, another tab) and exposes `useTheme()` (`useSyncExternalStore`). Not stored on the server — Ruby (BILLING profile) and the Smart Access group each choose their own.
+- **Toggle** (`src/components/ThemeToggle.tsx`): a segmented control in the staff sidebar footer; a single icon button that cycles device → light → dark in the collapsed rail; the same in the Smart Access sidebar, the customer `/track` portal header and both login pages (`.theme-corner`).
+- **How it is built:** `src/styles.css` defines **every colour as a token** — `:root` for light, `:root[data-theme="dark"]` for dark, with `color-scheme` so native scrollbars and controls follow. Every hard-coded colour in the stylesheet and in the inline styles of shared components (status/state charts, badges, KPI cards, `CardTitle`) was replaced with a token. Two families on purpose: **fill** variants (`--color-accent`, `--color-fill-success|warning|teal|muted` — backgrounds that carry white text) and **text** variants (`--color-accent-text`, `--color-success|warning|danger` — used as text/emphasis on a surface), plus `--tone-*-bg/-border/-fg` families for banners, badges, highlights, name-conflict and split-shipment rows. Native form controls are dark-styled through zero-specificity `:where()` base rules so every more specific rule still wins; disabled inputs and placeholders have their own dark style.
+- **Palette chosen with computed WCAG ratios, not by eye:** white on the accent fill 5.6:1; accent-as-text on the dark surface 7.76:1; success / warning / danger text ≥ 7.3:1; every status badge ≥ 6.6:1; text on the row highlights ≥ 10:1; the accent fill itself ≥ 3:1 against the dark surface (the first value, `#9c2f56`, failed that and was brightened to `#bd305f`). Then re-checked with an automated in-browser contrast scan over ~20 pages in both themes (staff, Billing profile, Smart Access, signed-out pages): the only low-contrast hits were disabled buttons (exempt) and one decorative caret.
+- **Logos** are dark artwork on a transparent background — unreadable on a dark sidebar — so in dark mode they sit on a light plate (`.brand-logos`) instead of being recoloured (brand accuracy). Status badge colours keep the same meaning in both themes (Pre Transit yellow, In Transit orange, Out for Delivery blue, Delivered green, Returned to Sender red, Unknown gray).
+
+### Verification, deploy, lessons
+
+- `npm run typecheck` (3 configs), `npx vitest run` (**276** tests in 27 files; +28 over the 248 of 2026-10-28), `npm run build` clean. Deployed (Version ID `250e2bc1-3fa3-4c89-a41b-5d0e4f7721e8`). In production, through the re-used `tmp-billing-excl-1023@example.com` (disabled again): paged For Shipping total 633 = export 633; the BILLING profile gets **403** on `PATCH /orders/:id/address`; an ADMIN request for an unknown order gets 404 (**no real order's address was changed**); audit-log rows carry `user_email`; the pre-paint theme script is in the live `index.html`; the live JS (`index-BlBibg0l.js`) and CSS (`index-yhpGoIj9.css`) are byte-identical to the local build.
+- **Two `wrangler dev` instances on the same persisted `.wrangler/state` fight over the SQLite file** (`SQLITE_BUSY`) and crash the first one — run exactly one, and stop the old one before starting another (and don't run `wrangler d1 … --local` while it is running if avoidable).
+- **The browser pane stops producing animation frames when it isn't visible, which also pauses `IntersectionObserver`** — infinite scroll looked broken until a screenshot woke it. Take a screenshot between scroll steps when testing scroll-driven loading.
+- To log into Smart Access locally without typing the real shared password anywhere, start dev with `--var SMART_ACCESS_PASSWORD:<throwaway>`; a click by coordinates right after a layout shift can miss — use the element ref (or a JS `click()`) to open a modal in tests.
+- **Open / not built:** the State can't be edited (see above); Shipped and Removed/Cancelled still load a fixed number of rows — the same gradual loading can be added if wanted *(built later the same day — see the next section; deployed 2026-11-03)*; the header "select all" selects only the rows loaded so far.
+
+## 2026-10-30 (later): edited-address highlight, Date selector removed, softer dark burgundy, gradual loading on Shipped and Removed/Cancelled (deployed 2026-11-03)
+
+Owner asked for: (1) edited-address orders get the same burgundy highlight and legend as partial shipments; (2) remove the "Date" selector (Expected Ship Date / Order Date) from For Shipping; (3) a softer burgundy in dark mode; (4) gradual loading for Shipped and Removed/Cancelled — plus a cleanup of temp files first.
+
+- **Cleanup (done):** deleted `.DS_Store` files, `.wrangler/tmp`, the stale `dist/`, three unused one-off scripts (`scripts/build-dedupe-test-file.mjs`, `build-reject-test-file.mjs`, `check-precision.mjs` — tracked in git, restore with `git checkout -- scripts/<file>`), wrangler's global logs older than 2 days and two empty old Claude session folders. Kept on purpose: `vendor/xlsx-0.20.3.tgz` (a package.json dependency), `worker-configuration.d.ts` (worker tsconfig uses it), `scripts/inspect-xlsx.mjs`, `scripts/temp-account.mjs`, `.claude/settings.local.json`, `node_modules` (extraneous `tslib`/`@emnapi/runtime` left alone). An import-graph check found no unused source file under `src/` or `worker/`.
+- **(1) Edited address:** migration `0025_order_address_edited.sql` adds `orders.address_edited_at` (nullable, NOT backfilled); set by `PATCH /orders/:id/address` and by "Use the uploaded data" in a name/address review when the address differs. One highlight for both causes: `src/lib/rowFlags.ts` (`isPartialOrEdited`), CSS class `row-partial-or-edited` (was `row-split-shipment`), `src/components/PartialOrEditedLegend.tsx` (was `SplitShipmentLegend.tsx`), on all three tabs, staff and Smart Access. Legend text (the owner's draft only explained the partial-shipment half, so it was split in two): "Partial shipment or edited address — part of this order has already shipped while another part is still pending (so it appears under both For Shipping and Shipped), or its delivery address was changed after the order was loaded." The address pencil's tooltip shows the edit date.
+- **(2) Date selector:** removed on both pages; From/To now always mean the Expected Ship Date; `date_field` and `dateField` are gone from the backend (a stale tab that still sends it is ignored).
+- **(3) Dark mode:** `--color-accent` #bd305f → **#a8506b**, hover #c93a68 → #b25a75 (`:root[data-theme="dark"]`, `src/styles.css`): white text 5.2:1 / 4.6:1, fill 3.4:1 against the surface; an in-browser contrast scan of For Shipping and the Dashboard found nothing under AA. Light mode untouched. The request ("a lighter burgundy like the one that marks the section you're in") was ambiguous — this is a softer, less saturated fill; if it isn't what they meant it is a single token to change.
+- **(4) Gradual loading:** Shipped and Removed/Cancelled page like For Shipping (200 per page, max 1,000, cursor not OFFSET) — `worker/lib/listPaging.ts` + tests. Shipped: ORDER BY `label_created_at DESC, id DESC`, cursor `at|shipmentId` (undated shipments sort last; production has none), `applyShippedFilters` is shared by the page and the COUNT, the first page carries `matchingCount`, response `{ matchingCount, shipments, nextCursor }` (was a bare array). Removed/Cancelled: the three sources (CANCELED, returned, soft-cancelled) stay in that order, newest event first inside each, built in memory and sliced by `pageAfterKey`; the returned source is now `id IN (SELECT order_id … RETURN_TO_SENDER)`; response `{ matchingCount, orders, nextCursor }`. `applyGroupStateSearch` is shared by For Shipping and Removed/Cancelled; the Shipped export, `/locate` and Smart Access use the same builders; the Shipped export answers 422 only when `nextCursor` is set. `LIST_LIMIT` (500) now serves only the unused Tracking endpoint.
+- **Verified locally** (synthetic data, local D1 only): a 60-check script (paging at limits 37/100/200/485/486/487 returns identical rows and order, ties and undated rows right, counts equal rows for 12 filter combinations, bad limit/cursor → 400, Removed/Cancelled order and counts, For Shipping unchanged, `/locate`) and a real browser on both realms (infinite scroll to the end of Shipped, footers, highlight + legend, address edit → highlight + tooltip + audit row, light and dark). `npm run typecheck`, `npx vitest run` (291 tests, +15) and `npm run build` are clean. Production, read-only: the Shipped COUNT reads 24,825 rows (67 ms) for 12,404 shipments; 0 shipments lack a Processed Date; Removed/Cancelled sources are 0 canceled / 9 returned / 37 soft-cancelled.
+
+**Deployed 2026-11-03** (see the next section for the production check). The dark colour `#a8506b` is one token (`--color-accent`) if the owner wants it adjusted.
+
+## 2026-11-03: Hirchert pair corrected to Combined (one label, Order Dates a day apart); the 2026-10-30 changes deployed
+
+- **Report:** `8301000156967` Leslie J and `8301000156980` Richard W Hirchert (633 Pima Rd, Prescott AZ, Smart) came out Individual on the 11/02 report; the Masterlist says Combined. **The rule worked as designed:** their Order Dates are 10/30 and 10/31 and the owner's rule (2026-09-14) needs the same date. EasyPost has a single label for that address, to Leslie (`384423090803`, bought 11/02), so physically it was one package.
+- **How rare, measured:** Masterlist Shipped sheet, July to 10/15: 692 groups at the same address and processed day have the same Order Date, 4 have different dates (2 all Combined, 2 mixed). App, shipments since 09/15: 2 of 516 such groups (this one and the 8503 trio of 10/12). So the rule was **not changed**: allowing a day's gap would also combine orders really shipped apart, and the owner's own example was "David orders today and tomorrow: not combined". If this keeps happening, revisit with the owner.
+- **Fixed for this pair only (owner approved):** `combined_override = 'COMBINED'` on both, one `ORDER_COMBINED_OVERRIDE_SET` audit row each, attributed to the real admin (direct SQL; there is still **no endpoint or UI to set `combined_override` on an existing order**, only Add Order sets it). Billing and `/todays-report` honour it, so this week's invoice applies the pair discount; the real `POST /shipping-batches` pipeline does not (2026-09-08 decision). Richard's tracking number set through the real `PATCH /shipments/:id/tracking-number`: it reused the existing tracker (`trk_8a4e…`, no new tracker, no fee), kept `label_created_at`, left `shipped_at` null. The stored 11/02 report (`SB-20261102-3132C6`) was not regenerated, so it still lists them as Individual.
+- **Deployed the 2026-10-30 work:** migration `0025` applied first, then Version ID `246b52ff-c4a7-44fe-a72f-330c3a15444d`; live JS and CSS SHA-256 identical to the local build. Production walk by cursor through a re-used temp account (disabled again, still 15 temp accounts, 0 active): For Shipping 680 = `matchingCount`, Shipped 12,526, Removed/Cancelled 50, no duplicates; a default Shipped page takes ~430 ms and page 2 ~650 ms (a 1,000-row page at most ~800 ms), so narrowing the grouping query with `json_each` is not needed; bad `limit`/`cursor` answer 400. Smart Access routes were only checked to answer 401 without a session; logging in needs the real shared password, which I don't have, so **its paged lists were not walked in production** (they use the same builders and were tested locally). Stale tabs show "Couldn't load" on Shipped / Removed-Cancelled until reloaded (those responses changed from arrays to objects).
+- **Mistake to remember:** an ad-hoc self-join over ~2,000 shipments on production got "D1 DB exceeded its CPU time limit and was reset" (code 7429). No data lost; the app answered normally right after. Select with a plain query and cross the rows locally. Other gotchas from this pass: an apostrophe in an audit reason broke the SQL file (nothing applied, it is one atomic transaction), and Masterlist headers contain line breaks (`Ship To\nAddress 1`), so collapse whitespace before matching them, or a lookup silently returns -1 and groups everything by day.
+- Local test data removed (`.wrangler/state` rebuilt with `npm run db:migrate:local`, `dist/` deleted). 291 tests, typecheck and build clean. Nothing committed.

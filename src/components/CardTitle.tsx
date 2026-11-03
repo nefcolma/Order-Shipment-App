@@ -1,9 +1,9 @@
 import type { ComponentType, ReactNode, SVGProps } from "react";
 
 const BOX_TONE: Record<"accent" | "warning" | "success", { bg: string; fg: string }> = {
-  accent: { bg: "var(--color-accent-soft)", fg: "var(--color-accent)" },
-  warning: { bg: "#fdf1e6", fg: "var(--color-warning)" },
-  success: { bg: "#e9f5ee", fg: "var(--color-success)" },
+  accent: { bg: "var(--color-accent-soft)", fg: "var(--color-accent-text)" },
+  warning: { bg: "var(--tone-warning-bg)", fg: "var(--color-warning)" },
+  success: { bg: "var(--tone-success-bg)", fg: "var(--color-success)" },
 };
 
 /** KPI-tile title with a colored icon box, matching the reference dashboard's card headers. Shared by the staff Home page and its Smart Access mirror. */

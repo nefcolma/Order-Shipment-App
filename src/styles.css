@@ -1,15 +1,59 @@
 :root {
+  color-scheme: light;
+
+  /* Brand accent. --color-accent is the solid FILL (buttons, active nav — white text goes on top);
+     --color-accent-text is the same colour used as TEXT or emphasis on a surface (links, active tabs). They are
+     the same in light mode; dark mode needs a lighter text version and a brighter fill. */
   --color-accent: #7a1f3d;
   --color-accent-hover: #611830;
+  --color-accent-text: #7a1f3d;
   --color-accent-soft: #f6e9ed;
+
   --color-bg: #faf9f8;
   --color-surface: #ffffff;
+  --color-surface-alt: #f6f2f3;
   --color-border: #e6e1e0;
   --color-text: #211b1d;
   --color-text-muted: #6b6265;
+
+  /* Status colours used as TEXT / borders on a surface… */
   --color-danger: #b3261e;
   --color-warning: #8a5a00;
   --color-success: #1e6b3c;
+  /* …and as solid FILLS that carry white text (chart bars, the "New" pill). */
+  --color-fill-success: #1e6b3c;
+  --color-fill-warning: #8a5a00;
+  --color-fill-teal: #3d6b6b;
+  --color-fill-muted: #6b6265;
+
+  /* Tinted backgrounds + borders for badges, banners and the KPI icon boxes. */
+  --tone-warning-bg: #fdf1e6;
+  --tone-warning-border: #f2ddb8;
+  --tone-success-bg: #e9f5ee;
+  --tone-success-border: #bfe3cd;
+  --tone-danger-bg: #fbeaea;
+  --tone-danger-border: #f1c6c4;
+  --tone-accent-border: #e6c9d3;
+  --tone-yellow-bg: #fff6c7;
+  --tone-yellow-fg: #7a6200;
+  --tone-yellow-border: #ecd978;
+  --tone-orange-bg: #ffe4cc;
+  --tone-orange-fg: #b3470a;
+  --tone-orange-border: #f5b98a;
+  --tone-blue-bg: #e3effd;
+  --tone-blue-fg: #1d5fa8;
+  --tone-blue-border: #b5d0f0;
+  --tone-neutral-bg: #efefef;
+  --tone-neutral-border: #dcdcdc;
+
+  /* Table row highlights (partially shipped = burgundy, name needs review = amber). */
+  --highlight-split: #f2dbe2;
+  --highlight-conflict: #fff0c2;
+  --highlight-conflict-hover: #fff7dc;
+
+  --skeleton-mid: #f0ecec;
+  --color-backdrop: rgba(33, 27, 29, 0.5);
+  --shadow-pop: 0 4px 16px rgba(0, 0, 0, 0.18);
 
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 
@@ -22,6 +66,63 @@
 
   --radius-md: 0.5rem;
   --radius-lg: 0.75rem;
+}
+
+/* Dark mode (2026-10-30). Switched by data-theme="dark" on <html> — set before first paint by the inline script in
+   index.html and kept in sync by src/lib/theme.ts. Every text colour here clears WCAG AA (4.5:1) on the surface
+   it sits on, and every fill that carries white text does too; the ratios were computed, not eyeballed. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Softer burgundy fill (2026-10-30, explicit request: the previous #bd305f / #c93a68 read as too intense on the dark
+     surface). Same hue family as the "you are here" tint below, lighter and less saturated: white text on it is
+     5.2:1 (hover 4.6:1) and the fill itself is 3.4:1 against the surface, so buttons still stand out. */
+  --color-accent: #a8506b;
+  --color-accent-hover: #b25a75;
+  --color-accent-text: #f08fb0;
+  --color-accent-soft: #35202a;
+
+  --color-bg: #131011;
+  --color-surface: #1c1819;
+  --color-surface-alt: #262123;
+  --color-border: #3b3336;
+  --color-text: #f1eaed;
+  --color-text-muted: #b4a9ae;
+
+  --color-danger: #f28b82;
+  --color-warning: #f0b45a;
+  --color-success: #6ccf97;
+  --color-fill-success: #2e7d4f;
+  --color-fill-warning: #9a6700;
+  --color-fill-teal: #3f7f7f;
+  --color-fill-muted: #6f6468;
+
+  --tone-warning-bg: #2e2412;
+  --tone-warning-border: #5a4519;
+  --tone-success-bg: #14291d;
+  --tone-success-border: #245c3b;
+  --tone-danger-bg: #331a19;
+  --tone-danger-border: #6b2f2c;
+  --tone-accent-border: #6a3447;
+  --tone-yellow-bg: #2d2a10;
+  --tone-yellow-fg: #e8d36b;
+  --tone-yellow-border: #5c5420;
+  --tone-orange-bg: #33200f;
+  --tone-orange-fg: #ffb27a;
+  --tone-orange-border: #6b4020;
+  --tone-blue-bg: #14243a;
+  --tone-blue-fg: #8fbdf5;
+  --tone-blue-border: #274b78;
+  --tone-neutral-bg: #2a2527;
+  --tone-neutral-border: #413a3d;
+
+  --highlight-split: #3d1f2b;
+  --highlight-conflict: #3d3314;
+  --highlight-conflict-hover: #4a3d17;
+
+  --skeleton-mid: #2c2628;
+  --color-backdrop: rgba(0, 0, 0, 0.65);
+  --shadow-pop: 0 4px 16px rgba(0, 0, 0, 0.55);
 }
 
 * {
@@ -81,8 +182,27 @@ textarea {
   font-size: 1rem;
 }
 
+/* Native controls follow the theme: the browser's own defaults are white with black text, which would stay light in
+   dark mode. :where() keeps this at zero specificity, so every more specific rule below still wins. */
+:where(
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not([type="button"]):not([type="submit"]),
+    select,
+    textarea
+  ) {
+  background-color: var(--color-surface);
+  color: var(--color-text);
+}
+:where(input, select, textarea):disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+:root[data-theme="dark"] ::placeholder {
+  color: var(--color-text-muted);
+  opacity: 0.85;
+}
+
 a {
-  color: var(--color-accent);
+  color: var(--color-accent-text);
 }
 
 #root {
@@ -265,7 +385,7 @@ a {
 
 .sidebar-sublink.active {
   background: var(--color-accent-soft);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   font-weight: 600;
 }
 
@@ -306,7 +426,7 @@ a {
 }
 
 .sidebar-avatar-muted {
-  background: var(--color-text-muted);
+  background: var(--color-fill-muted);
 }
 
 .sidebar-icon-btn {
@@ -406,6 +526,45 @@ a {
   color: var(--color-danger);
 }
 
+/* Segmented filter (Users: Active / Disabled / All) */
+.segmented {
+  display: inline-flex;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  margin-bottom: var(--space-4);
+}
+
+.segmented-btn {
+  padding: var(--space-2) var(--space-4);
+  border: 0;
+  border-right: 1px solid var(--color-border);
+  background: var(--color-surface);
+  color: var(--color-text-muted);
+  font-size: 0.9rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.segmented-btn:last-child {
+  border-right: 0;
+}
+
+.segmented-btn:hover {
+  background: var(--color-bg);
+}
+
+.segmented-btn.active {
+  background: var(--color-accent-soft);
+  color: var(--color-accent-text);
+}
+
+.segmented-count {
+  margin-left: var(--space-1);
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
 /* Forms */
 .field {
   display: flex;
@@ -427,6 +586,38 @@ a {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   background: var(--color-surface);
+}
+
+/* Password box with a show/hide eye inside it (PasswordInput) */
+.password-field {
+  position: relative;
+  display: flex;
+}
+
+.password-field input {
+  flex: 1;
+  min-width: 0;
+  padding-right: 2.5rem;
+}
+
+.password-toggle {
+  position: absolute;
+  top: 50%;
+  right: 0.5rem;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.25rem;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+
+.password-toggle:hover {
+  color: var(--color-text);
 }
 
 .field input:focus,
@@ -598,32 +789,55 @@ a {
 }
 
 .badge-hold {
-  background: #fdf1e6;
+  background: var(--tone-warning-bg);
   color: var(--color-warning);
-  border-color: #f2ddb8;
+  border-color: var(--tone-warning-border);
 }
 
 .badge-ready {
-  background: #e9f5ee;
+  background: var(--tone-success-bg);
   color: var(--color-success);
-  border-color: #bfe3cd;
+  border-color: var(--tone-success-border);
 }
 
-.badge-batched,
-.badge-transit {
+.badge-batched {
   background: var(--color-accent-soft);
-  color: var(--color-accent);
-  border-color: #e6c9d3;
+  color: var(--color-accent-text);
+  border-color: var(--tone-accent-border);
+}
+
+/* Shipment tracking statuses (2026-10-16, owner's color scheme): yellow Pre
+   Transit, orange In Transit, blue Out for Delivery, green Delivered (the
+   shared .badge-ready), red Returned to Sender (the shared .badge-exception),
+   gray Unknown (.badge-neutral). */
+.badge-pretransit {
+  background: var(--tone-yellow-bg);
+  color: var(--tone-yellow-fg);
+  border-color: var(--tone-yellow-border);
+}
+
+.badge-transit {
+  background: var(--tone-orange-bg);
+  color: var(--tone-orange-fg);
+  border-color: var(--tone-orange-border);
+}
+
+.badge-outfordelivery {
+  background: var(--tone-blue-bg);
+  color: var(--tone-blue-fg);
+  border-color: var(--tone-blue-border);
 }
 
 .badge-exception {
-  background: #fbeaea;
+  background: var(--tone-danger-bg);
   color: var(--color-danger);
-  border-color: #f1c6c4;
+  border-color: var(--tone-danger-border);
 }
 
 .badge-neutral {
+  background: var(--tone-neutral-bg);
   color: var(--color-text-muted);
+  border-color: var(--tone-neutral-border);
 }
 
 /* For Shipping's Order Status control (2026-09-17): looks like a select
@@ -659,7 +873,7 @@ a {
   background: var(--color-surface);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+  box-shadow: var(--shadow-pop);
 }
 
 .status-dropdown-item {
@@ -692,7 +906,7 @@ a {
 }
 
 .skeleton {
-  background: linear-gradient(90deg, var(--color-border) 25%, #f0ecec 50%, var(--color-border) 75%);
+  background: linear-gradient(90deg, var(--color-border) 25%, var(--skeleton-mid) 50%, var(--color-border) 75%);
   background-size: 200% 100%;
   animation: skeleton-pulse 1.4s ease-in-out infinite;
   border-radius: var(--radius-md);
@@ -716,21 +930,21 @@ a {
 }
 
 .banner-error {
-  background: #fbeaea;
+  background: var(--tone-danger-bg);
   color: var(--color-danger);
-  border: 1px solid #f1c6c4;
+  border: 1px solid var(--tone-danger-border);
 }
 
 .banner-success {
-  background: #e9f5ee;
+  background: var(--tone-success-bg);
   color: var(--color-success);
-  border: 1px solid #bfe3cd;
+  border: 1px solid var(--tone-success-border);
 }
 
 .banner-warning {
-  background: #fdf1e6;
+  background: var(--tone-warning-bg);
   color: var(--color-warning);
-  border: 1px solid #f2ddb8;
+  border: 1px solid var(--tone-warning-border);
 }
 
 .stack {
@@ -800,7 +1014,7 @@ a {
 
 .sheet-tab.active {
   background: var(--color-accent-soft);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   border-color: var(--color-accent);
   position: relative;
   top: 1px;
@@ -813,7 +1027,10 @@ a {
   flex-wrap: wrap;
 }
 
-/* Split shipments — an order with one component already shipped and another
+/* Partial shipments and edited addresses — one burgundy highlight, one legend
+   (PartialOrEditedLegend, rule in src/lib/rowFlags.ts).
+
+   Partial shipment: an order with one component already shipped and another
    still pending (e.g. the book/urn case: the book went out and was
    delivered, the urn is still on hold). This app's schema has exactly one
    `order_status` per order and cannot represent that split, so such an
@@ -821,22 +1038,26 @@ a {
    the row in burgundy (2026-09-01 explicit request) keeps that from reading
    as a duplicate or a bug.
 
+   Edited address: an order whose delivery address was changed inside the app
+   after it was loaded gets the same highlight and legend (2026-10-30
+   explicit request).
+
    A *solid* burgundy fill would make the inline controls those rows carry
    (status dropdown, date button, remarks input, delete/cancel buttons)
    unreadable, so this uses a burgundy tint plus a solid burgundy bar down
    the leading edge — unmistakably burgundy, still usable. */
-.data-table tr.row-split-shipment > td {
-  background: #f2dbe2;
+.data-table tr.row-partial-or-edited > td {
+  background: var(--highlight-split);
 }
 /* The frozen columns set their own opaque background (so scrolled rows
    don't show through), which would otherwise punch white holes in the
    highlight — re-apply it at higher specificity for those cells. */
-.sheet-body .data-table tr.row-split-shipment td:nth-child(1),
-.sheet-body .data-table tr.row-split-shipment td:nth-child(2),
-.sheet-body .data-table.sticky-col-checkbox-ordernum-name tr.row-split-shipment td:nth-child(3) {
-  background: #f2dbe2;
+.sheet-body .data-table tr.row-partial-or-edited td:nth-child(1),
+.sheet-body .data-table tr.row-partial-or-edited td:nth-child(2),
+.sheet-body .data-table.sticky-col-checkbox-ordernum-name tr.row-partial-or-edited td:nth-child(3) {
+  background: var(--highlight-split);
 }
-.data-table tr.row-split-shipment > td:first-child {
+.data-table tr.row-partial-or-edited > td:first-child {
   box-shadow: inset 4px 0 0 var(--color-accent);
 }
 
@@ -853,9 +1074,141 @@ a {
   width: 1.75rem;
   height: 0.9rem;
   border-radius: 3px;
-  background: #f2dbe2;
+  background: var(--highlight-split);
   box-shadow: inset 4px 0 0 var(--color-accent);
   flex: none;
+}
+
+/* Legends live OUTSIDE the scrolling table frame (2026-10-14) so they're
+   always visible; the frame (.sheet) keeps absorbing the remaining height
+   and this strip just takes what it needs below it. */
+.table-legends {
+  flex: none;
+}
+.table-legends:empty {
+  display: none;
+}
+
+.muted {
+  color: var(--color-text-muted);
+}
+
+/* Name conflicts — a later CET upload carried this row's Order Number under
+   a different name and the import kept it for review. Amber (not burgundy,
+   which already means "partially shipped") so the two read as clearly
+   different things. Declared after the split-shipment rules on purpose: a
+   row that is both needs action, so amber wins. Same frozen-column and
+   leading-bar treatment as the split-shipment highlight. */
+.data-table tr.row-name-conflict > td {
+  background: var(--highlight-conflict);
+}
+.sheet-body .data-table tr.row-name-conflict td:nth-child(1),
+.sheet-body .data-table tr.row-name-conflict td:nth-child(2),
+.sheet-body .data-table.sticky-col-checkbox-ordernum-name tr.row-name-conflict td:nth-child(3) {
+  background: var(--highlight-conflict);
+}
+.data-table tr.row-name-conflict > td:first-child {
+  box-shadow: inset 4px 0 0 var(--color-warning);
+}
+.table-legend .legend-swatch.legend-swatch-conflict {
+  background: var(--highlight-conflict);
+  box-shadow: inset 4px 0 0 var(--color-warning);
+}
+
+.name-conflict-btn {
+  margin-top: 0.2rem;
+  padding: 0.1rem 0.5rem;
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--color-warning);
+  background: var(--color-surface);
+  border: 1px solid var(--color-warning);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.name-conflict-btn:hover {
+  background: var(--highlight-conflict-hover);
+}
+.name-conflict-compare {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--color-border, #e3dcde);
+  border-radius: 8px;
+}
+.name-conflict-side {
+  padding: var(--space-3);
+  border-radius: 6px;
+  background: var(--color-surface-alt);
+}
+.name-conflict-side-new {
+  background: var(--highlight-conflict);
+}
+.name-conflict-label {
+  font-size: 0.6875rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-text-muted);
+  margin-bottom: 0.25rem;
+}
+.name-conflict-name {
+  font-size: 1rem;
+  font-weight: 700;
+  margin-bottom: 0.15rem;
+  word-break: break-word;
+}
+.name-conflict-diff {
+  font-weight: 700;
+  text-decoration: underline;
+  text-decoration-color: var(--color-warning);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+.name-conflict-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+@media (max-width: 600px) {
+  .name-conflict-compare {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* "Already in the system" box under each skipped duplicate on CET Uploads. */
+.existing-order-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  margin: 0.35rem 0 0.6rem;
+  padding: 0.5rem 0.7rem;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-left: 3px solid var(--color-accent);
+  border-radius: 6px;
+  color: var(--color-text);
+  font-size: 0.8125rem;
+  font-weight: 400;
+}
+.existing-order-card-title {
+  font-size: 0.6875rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-text-muted);
+}
+.existing-order-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.existing-order-card-link {
+  align-self: flex-start;
+  margin-top: 0.15rem;
+  font-weight: 600;
 }
 
 /* First modal/dialog in the app (Modal.tsx) — used by
@@ -865,7 +1218,7 @@ a {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(33, 27, 29, 0.5);
+  background: var(--color-backdrop);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -884,4 +1237,177 @@ a {
   overflow: auto;
   flex: 1;
   min-height: 0;
+}
+
+/* Billing (2026-10-20): compact inputs inside the invoice line editor. */
+.cell-input {
+  padding: 0.3rem 0.5rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  font: inherit;
+}
+textarea.cell-input {
+  resize: vertical;
+  min-height: 2rem;
+}
+.data-table tfoot td {
+  border-top: 2px solid var(--color-border);
+}
+
+/* "Total" rows under the Billing tables (2026-10-23) and the Report History pager. */
+.data-table tfoot .totals-row td {
+  font-weight: 600;
+  background: var(--color-bg);
+}
+.data-table tfoot .totals-row + .totals-row td {
+  border-top: 1px solid var(--color-border);
+}
+.data-table tfoot .totals-row-grand td {
+  border-top: 2px solid var(--color-border);
+  background: var(--color-accent-soft);
+}
+
+/* "Old shipment" status cell (2026-10-21): a gray label with an arrow that opens
+   the explanation below it, like an accordion row. */
+.old-shipment {
+  max-width: 15rem;
+}
+
+.old-shipment-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  cursor: pointer;
+}
+
+.old-shipment-toggle:hover .badge {
+  border-color: var(--color-text-muted);
+}
+
+.old-shipment-chevron {
+  color: var(--color-text-muted);
+  transition: transform 0.15s ease;
+  flex-shrink: 0;
+}
+
+.old-shipment-chevron.expanded {
+  transform: rotate(180deg);
+}
+
+.old-shipment-note {
+  margin: 0.35rem 0 0;
+  font-size: 0.75rem;
+  line-height: 1.35;
+  color: var(--color-text-muted);
+  white-space: normal;
+}
+
+/* End of a list that loads in pages (LoadMoreFooter.tsx): "Showing 200 of 619 — scroll for more". */
+.load-more-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid var(--color-border);
+  font-size: 0.8125rem;
+  color: var(--color-text-muted);
+}
+
+/* Small square icon button inside a table cell (the pencil next to an editable address). */
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.2rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  line-height: 0;
+}
+.icon-btn:hover:not(:disabled) {
+  background: var(--color-accent-soft);
+  color: var(--color-text);
+  border-color: var(--color-border);
+}
+.icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* Audit Log "Details": the value before a change is struck through, the value after stands out. */
+.audit-before {
+  color: var(--color-text-muted);
+  text-decoration: line-through;
+}
+.audit-after {
+  font-weight: 600;
+}
+
+/* The brand logos (BrandLogos.tsx) are dark artwork on a transparent background, so in dark mode they sit on a light
+   plate — their real colours stay intact instead of being inverted. Declared after .stack on purpose. */
+.brand-logos {
+  padding: 0 var(--space-2);
+}
+:root[data-theme="dark"] .brand-logos {
+  padding: 0.45rem 0.6rem;
+  background: #f7f4f5;
+  border-radius: var(--radius-md);
+}
+
+/* Light / dark / device switch (ThemeToggle.tsx). */
+.theme-toggle {
+  display: inline-flex;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--color-surface);
+}
+.theme-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.3rem 0.6rem;
+  border: 0;
+  border-right: 1px solid var(--color-border);
+  background: var(--color-surface);
+  color: var(--color-text-muted);
+  cursor: pointer;
+  line-height: 0;
+}
+.theme-toggle-btn:last-child {
+  border-right: 0;
+}
+.theme-toggle-btn:hover {
+  background: var(--color-bg);
+  color: var(--color-text);
+}
+.theme-toggle-btn.active {
+  background: var(--color-accent-soft);
+  color: var(--color-accent-text);
+}
+.theme-toggle-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+}
+/* Sits in the top-right corner of the signed-out pages (login, tracking). */
+.theme-corner {
+  position: fixed;
+  top: var(--space-4);
+  right: var(--space-4);
+  z-index: 10;
+}
+/* In the sidebar footer the three buttons share the full width evenly. */
+.sidebar-footer .theme-toggle {
+  display: flex;
+}
+.sidebar-footer .theme-toggle-btn {
+  flex: 1;
 }

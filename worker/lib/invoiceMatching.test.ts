@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseContractNumberFromLineName, matchInvoiceByLineItems, suggestInvoiceMatchByAmount, type CandidateOrder } from "./invoiceMatching";
+import { parseContractNumberFromLineName, matchInvoiceByLineItems, suggestInvoiceMatchByAmount, extractContractNumbers, type CandidateOrder } from "./invoiceMatching";
 
 function makeOrder(overrides: Partial<CandidateOrder>): CandidateOrder {
   return {
@@ -96,5 +96,31 @@ describe("suggestInvoiceMatchByAmount", () => {
     const candidates = [makeOrder({ id: "order-1" })];
     const result = suggestInvoiceMatchByAmount({ amountTotal: 45.15, partnerName: null }, candidates, prices);
     expect(result.matchConfidence).toBe("UNMATCHED");
+  });
+});
+
+describe("extractContractNumbers", () => {
+  it("collects every order a weekly invoice bills, once each", () => {
+    const lines = [
+      "837130003641 - 10/15/2026",
+      "837130003641 - 10/15/2026",
+      "837130003641 - 10/15/2026",
+      "8371000155559 - 10/12/2026\n",
+      "Shipping Fee",
+      "Combined Shipments Discount",
+    ];
+    expect(extractContractNumbers(lines).sort()).toEqual(["8371000155559", "837130003641"]);
+  });
+
+  it("finds the number on the second line of a handling-fee line", () => {
+    expect(extractContractNumbers(["Handling Fee - Smarts\n8371000155559 - 10/12/2026"])).toEqual(["8371000155559"]);
+  });
+
+  it("ignores lines without a date and numbers that are too short or part of a longer number", () => {
+    expect(extractContractNumbers(["8371000155559 - Address Correction Fee", "12345 - 10/12/2026", "99999999999999999 - 10/12/2026"])).toEqual([]);
+  });
+
+  it("returns nothing for an invoice with no order lines", () => {
+    expect(extractContractNumbers(["Shipping Fee", ""])).toEqual([]);
   });
 });

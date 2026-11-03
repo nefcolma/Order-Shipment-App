@@ -1,0 +1,13 @@
+-- Restricted access profile for staff who only handle billing (2026-10-20).
+--
+-- NULL (every existing user) = the normal behaviour: `role` alone decides what
+-- a person can do. 'BILLING' = an OPERATIONS user who may only use the Billing
+-- section plus the Shipped tab (view, and edit remarks / invoice flag /
+-- tracking number — never delete or add orders). It is enforced server-side,
+-- deny-by-default, in requireAuth (worker/middleware/auth.ts).
+--
+-- Deliberately a separate column, NOT a third value of `role`: users.role has
+-- a CHECK constraint, SQLite can't alter a CHECK in place, and rebuilding the
+-- users table (every other table references it) would risk cascading deletes
+-- on the audit trail. ADD COLUMN with a CHECK on the new column is safe.
+ALTER TABLE users ADD COLUMN access_profile TEXT CHECK (access_profile IN ('BILLING'));

@@ -6,16 +6,16 @@
 // own muted teal rather than reusing LABEL_CREATED's accent color — the two
 // commonly appear side by side in this exact breakdown and need to be
 // visually distinguishable, not just distinguishable by position.
-const BATCHED_COLOR = "#3d6b6b";
+const BATCHED_COLOR = "var(--color-fill-teal)";
 const STATUS_COLOR: Record<string, string> = {
-  ON_HOLD: "var(--color-warning)",
-  READY_TO_SHIP: "var(--color-success)",
-  DELIVERED: "var(--color-success)",
+  ON_HOLD: "var(--color-fill-warning)",
+  READY_TO_SHIP: "var(--color-fill-success)",
+  DELIVERED: "var(--color-fill-success)",
   BATCHED: BATCHED_COLOR,
   LABEL_CREATED: "var(--color-accent)",
   IN_TRANSIT: "var(--color-accent)",
 };
-const DEFAULT_COLOR = "var(--color-text-muted)";
+const DEFAULT_COLOR = "var(--color-fill-muted)";
 
 /** Horizontal stacked-bar breakdown of a status→count map, with a legend below. Shared by the staff Home page and its Smart Access mirror. */
 export default function StatusBreakdownChart({ byStatus }: { byStatus: Record<string, number> }) {

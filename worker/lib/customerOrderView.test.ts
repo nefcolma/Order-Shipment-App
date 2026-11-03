@@ -24,6 +24,7 @@ function makeShipment(overrides: Partial<Shipment> = {}): Shipment {
     provider_detail: null,
     sync_stale: 0,
     sync_flag: null,
+    remarks: null,
     last_synced_at: null,
     created_at: "2026-08-19T00:00:00.000Z",
     updated_at: "2026-08-19T00:00:00.000Z",

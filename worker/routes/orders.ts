@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { getDb } from "../db/client";
-import { recordAudit } from "../lib/audit";
+import { compileAuditInsert, recordAudit } from "../lib/audit";
 import {
   calculateReleaseDate,
   nextBusinessDay,
@@ -9,15 +9,19 @@ import {
   resolveHoldStartDateKey,
   DEFAULT_AUTO_HOLD_BUSINESS_DAYS,
 } from "../lib/holdEngine";
-import { zonedMidnightToUtc, currentCentralDateKey, CENTRAL_TZ } from "../lib/centralTime";
+import { zonedMidnightToUtc, currentCentralDateKey, dateKeyInZone, CENTRAL_TZ } from "../lib/centralTime";
+import { daysShippedEarly } from "../lib/earlyShipping";
 import { createTracker, EasyPostError } from "../lib/easypost";
 import { normalizeEasyPostStatus } from "../lib/shipmentStatus";
 import { applyTrackerSnapshot } from "../lib/shipmentSync";
-import { groupingKey, type GroupableOrder } from "../lib/shipmentGrouping";
+import { groupingKey, groupOrdersForShipping, type GroupableOrder } from "../lib/shipmentGrouping";
 import { guessCarrierFromTrackingNumber } from "../lib/carrierGuess";
 import { ensureActiveHoldRuleForState } from "./admin/holdRules";
 import { shipToName } from "./shipmentsDashboard";
 import { applyTrackingNumberToShipment } from "./shipments";
+import { addressesDiffer, incomingMatchesExisting, parseIncoming } from "../lib/nameConflicts";
+import { validateAddressEdit } from "../lib/addressEdit";
+import { findActiveInvoiceForOrder, describeInvoice } from "../lib/billingGuards";
 import { requireAuth, requireRole, type AppEnv } from "../middleware/auth";
 import { runAtomicBatch } from "../db/batch";
 import type { OrderStatus, OrderCategory, NewOrder } from "../db/types";
@@ -45,7 +49,7 @@ const ORDER_STATUSES: OrderStatus[] = [
 // an order id regardless of router-matching order.
 // 'CANCELLED'-kind soft-deletes deliberately excluded here — per explicit
 // user instruction they surface in Shipments' existing Removed/Cancelled
-// tab instead (see buildRemovedCancelledPayload), not mixed into this
+// tab instead (see buildRemovedCancelledPage), not mixed into this
 // page. `is not distinct from` isn't available in Kysely's SQLite dialect,
 // so pre-migration-0012 rows (soft_delete_kind still NULL) are matched
 // explicitly alongside 'DELETED' rather than relying on a NULL default.
@@ -133,6 +137,16 @@ interface DetectGroupingBody {
  * not just pre-shipment ones — since the rule no longer depends on
  * shipment status at all.
  *
+ * 2026-09-30 / 2026-10-05: also respects MAX_COMBINED_GROUP_SIZE (now 2 —
+ * combined shipments are pairs) — sharing an address+date is no longer
+ * enough on its own once 2+ real orders already share it (see
+ * shipmentGrouping.ts, whose groupOrdersForShipping decides pair
+ * membership deterministically by state/name regardless of the order this
+ * draft is appended in below) — so "matches" now reports specifically the
+ * order this draft would physically pack with, not every order that merely
+ * shares its address+date (which, once the existing orders already form a
+ * complete pair, can be zero even though same-key orders exist).
+ *
  * Deliberately does not consult any existing order's `combined_override`
  * — that column only corrects one order's own Shipped-tab display after
  * the fact; it says nothing about whether a brand-new order should
@@ -188,12 +202,15 @@ ordersRoutes.post("/detect-grouping", async (c) => {
     .where("zip", "=", zip)
     .execute();
 
-  const matches = candidates.filter((o) => groupingKey(o) === draftKey);
+  const sameKeyExisting = candidates.filter((o) => groupingKey(o) === draftKey);
+  const grouped = groupOrdersForShipping([...sameKeyExisting, draft]);
+  const draftEntry = grouped.find((g) => g.order === draft)!;
+  const chunkMates = grouped.filter((g) => g.groupKey === draftEntry.groupKey && g.order !== draft).map((g) => g.order as (typeof sameKeyExisting)[number]);
 
   return c.json({
-    suggested: matches.length > 0 ? "COMBINED" : "INDIVIDUAL",
-    basis: matches.length > 0 ? "ADDRESS_DATE" : "NONE",
-    matches: matches.map((o) => ({ orderId: o.id, contractNumber: o.contract_number, name: shipToName(o) })),
+    suggested: draftEntry.isCombined ? "COMBINED" : "INDIVIDUAL",
+    basis: draftEntry.isCombined ? "ADDRESS_DATE" : "NONE",
+    matches: chunkMates.map((o) => ({ orderId: o.id, contractNumber: o.contract_number, name: shipToName(o) })),
   });
 });
 
@@ -794,6 +811,16 @@ ordersRoutes.delete("/:orderId", requireRole("ADMIN"), async (c) => {
     );
   }
 
+  // An order whose shipment is on an active billing invoice can't be removed
+  // from under it (FK + it would corrupt the invoice) — void/discard first.
+  const billedOn = await findActiveInvoiceForOrder(db, orderId);
+  if (billedOn) {
+    return c.json(
+      { error: "ORDER_BILLED", message: `Cannot delete: this order is on ${describeInvoice(billedOn)}. Void or discard that invoice first.` },
+      409,
+    );
+  }
+
   const affectedBatches = await db
     .selectFrom("shipping_batch_orders")
     .select("shipping_batch_id")
@@ -822,7 +849,13 @@ ordersRoutes.delete("/:orderId", requireRole("ADMIN"), async (c) => {
     // referencing shipments, not the other way around).
     ...(existingShipment
       ? [
-          db.deleteFrom("shipment_events").where("shipment_id", "=", existingShipment.id).compile(),
+          // Events of EVERY shipment of the order, not just the first: an order
+          // can carry a re-send (a second shipments row — 2026-10-15), and
+          // leaving its events behind would trip the FK on the delete below.
+          db
+            .deleteFrom("shipment_events")
+            .where("shipment_id", "in", db.selectFrom("shipments").select("id").where("order_id", "=", orderId))
+            .compile(),
           db.deleteFrom("shipments").where("order_id", "=", orderId).compile(),
         ]
       : []),
@@ -954,6 +987,174 @@ ordersRoutes.post("/:orderId/restore", async (c) => {
 });
 
 /**
+ * Resolves one open name conflict on an order (2026-10-14): a later CET file
+ * carried the same Order Number under a different name, and the import kept
+ * that row as a DUPLICATE_NAME_CONFLICT issue instead of discarding it.
+ *
+ *   KEEP_CURRENT — leave the order untouched; the conflict is closed so it
+ *                  stops being highlighted (re-uploading the same file won't
+ *                  raise it again either).
+ *   USE_NEW      — the order takes the uploaded row's names and delivery
+ *                  address. Deliberately NOT state / dates / hold / status /
+ *                  shipment: those drive the legally-required hold period
+ *                  and the shipping workflow, and a different spelling of a
+ *                  name is not a reason to touch them.
+ *
+ * Any authenticated staff (same tier as remarks / Hold-Release), audited
+ * with the full before/after. Blocked while the order is reserved in a
+ * shipping batch — the batch's report was already generated from the old
+ * data, so void it first (same rule as soft-delete and Hold).
+ */
+ordersRoutes.post("/:orderId/name-conflicts/:issueId/resolve", async (c) => {
+  const db = getDb(c.env.DB);
+  const orderId = c.req.param("orderId");
+  const issueId = c.req.param("issueId");
+  if (!orderId || !issueId) return c.json({ error: "INVALID_INPUT" }, 400);
+
+  const body = await c.req.json().catch(() => null);
+  const action = body?.action;
+  if (action !== "KEEP_CURRENT" && action !== "USE_NEW") {
+    return c.json({ error: "INVALID_INPUT", message: "action must be KEEP_CURRENT or USE_NEW." }, 400);
+  }
+
+  const issue = await db
+    .selectFrom("import_issues")
+    .selectAll()
+    .where("id", "=", issueId)
+    .where("issue_code", "=", "DUPLICATE_NAME_CONFLICT")
+    .where("existing_order_id", "=", orderId)
+    .executeTakeFirst();
+  if (!issue) return c.json({ error: "NOT_FOUND", message: "That name conflict doesn't exist." }, 404);
+  if (issue.resolved_at) {
+    return c.json({ error: "ALREADY_RESOLVED", message: "This name conflict was already resolved." }, 409);
+  }
+
+  const order = await db.selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirst();
+  if (!order) return c.json({ error: "NOT_FOUND" }, 404);
+
+  const user = c.get("user");
+  const nowIso = new Date().toISOString();
+  const correlationId = c.get("correlationId");
+
+  if (action === "KEEP_CURRENT") {
+    await db
+      .updateTable("import_issues")
+      .set({ resolved_at: nowIso, resolved_by: user.id, resolution_notes: "Kept the name already on file." })
+      .where("id", "=", issueId)
+      .execute();
+    await recordAudit(db, {
+      userId: user.id,
+      action: "ORDER_NAME_CONFLICT_KEPT_CURRENT",
+      entityType: "ORDER",
+      entityId: orderId,
+      newValues: { issueId, keptName: order.shipping_recipient_name, rejectedName: parseIncoming(issue.incoming_value)?.shippingRecipientName ?? null },
+      reason: "Kept the name already on file over the one in a later upload.",
+      correlationId,
+    });
+    return c.json({ resolved: true, action });
+  }
+
+  const incoming = parseIncoming(issue.incoming_value);
+  if (!incoming) {
+    return c.json({ error: "INVALID_STATE", message: "The uploaded row's data is missing, so it can't be applied." }, 409);
+  }
+  if (order.order_status === "BATCHED") {
+    return c.json(
+      { error: "INVALID_STATE", message: "This order is already reserved in a shipping batch — void the batch first." },
+      409,
+    );
+  }
+
+  const orEmpty = (v: string) => (v.trim() ? v.trim() : null);
+
+  // Apply only what actually differs: the same person at a new address keeps
+  // the name already on file (the upload may just spell it in another format),
+  // and the same address with a corrected name keeps the address.
+  const nameDiffers = !incomingMatchesExisting(incoming.shippingRecipientName, order);
+  const addressDiffers = addressesDiffer(order, incoming);
+
+  // A different STATE is not swapped here: the state drives the hold period
+  // (and which rule applies), so changing it silently could release an order
+  // early or hold it needlessly. Handle it by hand, or keep the current one.
+  if (addressDiffers && incoming.state && incoming.state !== order.state) {
+    return c.json(
+      {
+        error: "STATE_DIFFERS",
+        message: `The uploaded row is for a different state (${incoming.state}, on file ${order.state}). The state sets the hold period, so it can't be swapped here — choose "Keep current" and correct the order by hand.`,
+      },
+      409,
+    );
+  }
+
+  const nameChanges = nameDiffers
+    ? {
+        purchaser_name: orEmpty(incoming.purchaserName),
+        shipping_recipient_name: incoming.shippingRecipientName,
+        shipping_recipient_source: incoming.shippingRecipientSource,
+        beneficiary_name: orEmpty(incoming.beneficiaryName),
+        beneficiary_last_name: orEmpty(incoming.beneficiaryLastName),
+        beneficiary_first_name: orEmpty(incoming.beneficiaryFirstName),
+        beneficiary_middle_name: orEmpty(incoming.beneficiaryMiddleName),
+        beneficiary_prefix: orEmpty(incoming.beneficiaryPrefix),
+      }
+    : {};
+  const addressChanges = addressDiffers
+    ? {
+        primary_street_address: orEmpty(incoming.primaryStreetAddress),
+        secondary_address: orEmpty(incoming.secondaryAddress),
+        city: orEmpty(incoming.city),
+        // An empty uploaded ZIP never erases one already on file.
+        ...(orEmpty(incoming.zip) ? { zip: orEmpty(incoming.zip) } : {}),
+      }
+    : {};
+  const changes = { ...nameChanges, ...addressChanges };
+  const previous = Object.fromEntries(
+    Object.keys(changes).map((k) => [k, (order as unknown as Record<string, unknown>)[k]]),
+  );
+  const appliedLabel = [nameDiffers ? "name" : null, addressDiffers ? "delivery address" : null].filter(Boolean).join(" and ");
+
+  await runAtomicBatch(c.env.DB, [
+    ...(Object.keys(changes).length > 0
+      ? [
+          db
+            .updateTable("orders")
+            // Applying an uploaded delivery address counts as an edited address too (row highlight, migration 0025);
+            // a name-only change doesn't. Kept out of `changes` so the audit values still list only the order's own fields.
+            .set({ ...changes, updated_at: nowIso, ...(addressDiffers ? { address_edited_at: nowIso } : {}) })
+            .where("id", "=", orderId)
+            .compile(),
+        ]
+      : []),
+    db
+      .updateTable("import_issues")
+      .set({
+        resolved_at: nowIso,
+        resolved_by: user.id,
+        resolution_notes: appliedLabel
+          ? `Replaced the ${appliedLabel} on file with the uploaded ${appliedLabel}.`
+          : "The order already matched the uploaded row; nothing to change.",
+      })
+      .where("id", "=", issueId)
+      .compile(),
+  ]);
+
+  await recordAudit(db, {
+    userId: user.id,
+    action: "ORDER_NAME_CONFLICT_USED_NEW",
+    entityType: "ORDER",
+    entityId: orderId,
+    previousValues: previous,
+    newValues: { issueId, ...changes },
+    reason: appliedLabel
+      ? `Used the uploaded ${appliedLabel} over the one on file (order was "${order.shipping_recipient_name}", upload said "${incoming.shippingRecipientName}").`
+      : "Chose the uploaded row, but the order already matched it.",
+    correlationId,
+  });
+
+  return c.json({ resolved: true, action, applied: { name: nameDiffers, address: addressDiffers } });
+});
+
+/**
  * Bulk "mark as shipped" for orders whose label was purchased through some
  * channel other than this app's own POST /:orderId/shipments — e.g. a real
  * bulk EasyPost label purchase using the reports this app generates, which
@@ -970,6 +1171,7 @@ ordersRoutes.post("/mark-shipped", async (c) => {
 
   const user = c.get("user");
   const nowIso = new Date().toISOString();
+  const todayKey = currentCentralDateKey();
   const skippedOrderIds: string[] = [];
   let markedCount = 0;
 
@@ -1014,17 +1216,23 @@ ordersRoutes.post("/mark-shipped", async (c) => {
       await db.updateTable("orders").set({ order_status: "LABEL_CREATED", updated_at: nowIso }).where("id", "=", orderId).execute();
     }
 
+    // Logistics can ship the next day's orders early on a light day (Shipments →
+    // For Shipping → "Add Tomorrow's Orders"). The hold date itself is not
+    // changed, so the audit row is what keeps an early shipment visible.
+    const earlyDays = daysShippedEarly(order.eligible_ship_at, todayKey);
     await recordAudit(db, {
       userId: user.id,
       action: "ORDER_MARKED_SHIPPED_MANUALLY",
       entityType: "ORDER",
       entityId: orderId,
-      newValues: { shipmentId },
+      newValues: earlyDays > 0 ? { shipmentId, shippedEarlyDays: earlyDays, expectedShipDate: dateKeyInZone(new Date(order.eligible_ship_at)) } : { shipmentId },
       // 2026-09-22: this action had no reason recorded at all, leaving the
       // Audit Log with hundreds of blank "Reason: —" rows for every bulk
       // "Ship Today's Orders" click — same hardcoded-descriptive-reason
       // convention already used for ORDER_CREATED_MANUALLY above.
-      reason: "Marked as shipped via the Shipments page (For Shipping → Ship Today's Orders / Mark as Shipped).",
+      reason:
+        "Marked as shipped via the Shipments page (For Shipping → Ship Today's Orders / Mark as Shipped)." +
+        (earlyDays > 0 ? ` Shipped ${earlyDays} day(s) before its Expected Ship Date.` : ""),
       correlationId: c.get("correlationId"),
     });
 
@@ -1062,6 +1270,73 @@ ordersRoutes.patch("/:orderId/remarks", async (c) => {
   });
 
   return c.json({ ok: true, special_comments: remarks || null });
+});
+
+/**
+ * Edit the delivery address of an order already loaded into the app (2026-10-30): Address 1 (the street, with the
+ * apartment/unit inside it), City and ZIP. Any authenticated staff — same tier as remarks / Expected Ship Date /
+ * Hold-Release — but a REASON is required and the change is written to the Audit Log, with the address before and
+ * after, in the SAME atomic batch as the update itself, so a changed address can never exist without its record.
+ *
+ * The STATE is not editable here: it sets the hold period, so changing it silently could release an order early
+ * or hold it needlessly (see worker/lib/addressEdit.ts). Nothing about the hold, status or shipment is touched.
+ *
+ * Refused while the order is reserved in a shipping batch (that batch's report was already generated from the old
+ * address — void it first, same rule as Hold, soft-delete and the name-conflict review) and while the order is
+ * deleted/cancelled (restore it first). An order that already shipped CAN be edited — it corrects our record
+ * (the package itself is not redirected), which the page says in the dialog.
+ */
+ordersRoutes.patch("/:orderId/address", async (c) => {
+  const db = getDb(c.env.DB);
+  const orderId = c.req.param("orderId");
+  if (!orderId) return c.json({ error: "INVALID_INPUT" }, 400);
+
+  const order = await db.selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirst();
+  if (!order) return c.json({ error: "NOT_FOUND", message: "That order doesn't exist." }, 404);
+  if (order.deleted_at) {
+    return c.json({ error: "INVALID_STATE", message: "This order was deleted or cancelled — restore it first to edit its address." }, 409);
+  }
+  if (order.order_status === "BATCHED") {
+    return c.json(
+      { error: "INVALID_STATE", message: "This order is already reserved in a shipping batch — void the batch first (its report was generated from the old address)." },
+      409,
+    );
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const checked = validateAddressEdit(body ?? {}, order);
+  if (!checked.ok) return c.json({ error: "INVALID_INPUT", message: checked.message }, 400);
+
+  const user = c.get("user");
+  const nowIso = new Date().toISOString();
+  const before = {
+    primary_street_address: order.primary_street_address,
+    city: order.city,
+    zip: order.zip,
+  };
+
+  await runAtomicBatch(c.env.DB, [
+    // address_edited_at is what makes the Shipments tables highlight the row (migration 0025).
+    db.updateTable("orders").set({ ...checked.changes, updated_at: nowIso, address_edited_at: nowIso }).where("id", "=", orderId).compile(),
+    compileAuditInsert(db, {
+      userId: user.id,
+      action: "ORDER_ADDRESS_EDITED",
+      entityType: "ORDER",
+      entityId: orderId,
+      // The reason is exactly what the staff member typed; the order number and the before/after addresses sit
+      // in the values so the Audit Log can show what changed without anyone having to look the order up.
+      previousValues: { orderNumber: order.contract_number, state: order.state, ...before },
+      newValues: { orderNumber: order.contract_number, state: order.state, ...checked.next, changedFields: checked.changedFields },
+      reason: checked.reason,
+      correlationId: c.get("correlationId"),
+    }),
+  ]);
+
+  return c.json({
+    ok: true,
+    changedFields: checked.changedFields,
+    order: { id: orderId, ...checked.next, state: order.state, updated_at: nowIso },
+  });
 });
 
 /**

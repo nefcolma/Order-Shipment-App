@@ -5,6 +5,19 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="robots" content="noindex, nofollow" />
     <title>Smart Cremation — Order Management &amp; Shipment App</title>
+    <!-- Sets light/dark BEFORE the first paint (no white flash for someone who chose dark). Same rule and storage
+         key as src/lib/theme.ts: an explicit choice wins, otherwise follow the operating system. -->
+    <script>
+      (function () {
+        var theme = "light";
+        try {
+          var pref = localStorage.getItem("osa_theme");
+          var dark = pref === "dark" || (pref !== "light" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          theme = dark ? "dark" : "light";
+        } catch (e) {}
+        document.documentElement.setAttribute("data-theme", theme);
+      })();
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link

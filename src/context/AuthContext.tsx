@@ -6,6 +6,8 @@ export interface CurrentUser {
   name: string;
   email: string;
   role: "OPERATIONS" | "ADMIN";
+  /** "BILLING" = restricted to the Billing section and the Shipped list; null for everyone else. */
+  accessProfile: "BILLING" | null;
 }
 
 interface AuthContextValue {

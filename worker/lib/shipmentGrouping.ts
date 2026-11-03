@@ -1,4 +1,5 @@
 import type { Order } from "../db/types";
+import { dateKeyInZone } from "./centralTime";
 
 export function normalizeAddress(order: Pick<Order, "primary_street_address" | "city" | "state" | "zip">): string {
   const street = (order.primary_street_address ?? "").trim().toUpperCase().replace(/\s+/g, " ");
@@ -55,6 +56,11 @@ export type GroupableOrder = Pick<
  * apart before in this app (see shipmentAutoLink.ts's candidate-query
  * history), so this is the one place it's allowed to live.
  *
+ * 2026-09-30: this key alone decides WHETHER a set of orders could ship
+ * together; it no longer decides how many actually do — see
+ * MAX_COMBINED_GROUP_SIZE / groupOrdersForShipping below for the cap that
+ * now also applies.
+ *
  * 2026-09-14: explicit user correction, dropping BOTH signals this used to
  * also require:
  *   - Last name (added 2026-08-21, refined for hyphenated compounds and
@@ -84,14 +90,53 @@ export function groupingKey(order: GroupableOrder): string {
 }
 
 /**
- * Groups orders by address + order date: two or more orders to the same
- * address, placed the same day, ship together ("Combined"); everything
- * else ships alone ("Individual"). Used for both the pre-shipment
- * prediction (report generation, the Add Order live-detect preview, and
+ * Explicit 2026-10-05 rule: orders sharing an address + order date are
+ * paired up — a Combined shipment is exactly 2 orders, never more; an
+ * odd order out ships Individual. So 2 → one pair, 3 → a pair + 1
+ * Individual, 4 → two pairs (all Combined), 5 → two pairs + 1 Individual,
+ * and so on.
+ *
+ * History: 2026-09-30 set this to 4 (a "box of up to 4"), which still
+ * satisfied the user's own example (5 orders → 4 Combined + 1 Individual)
+ * but quietly shipped 3 orders at one address as one Combined group of 3.
+ * The user corrected this directly from a real generated Smart-Combined
+ * file: three same-address orders appeared together there when only two
+ * of them had a shipping partner — "todos se deberían de agrupar en
+ * pares". The value is the only thing that changed; the chunking
+ * mechanism below was already general.
+ */
+export const MAX_COMBINED_GROUP_SIZE = 2;
+
+/**
+ * Groups orders by address + order date, then splits any group larger than
+ * MAX_COMBINED_GROUP_SIZE into multiple chunks of at most that many orders
+ * (see its own doc comment) — each chunk of 2 or more ships together
+ * ("Combined"); a lone order (its own bucket, or a capacity leftover) ships
+ * alone ("Individual"). Used for both the pre-shipment prediction (report
+ * generation, the Add Order live-detect preview, and
  * tracking-number-propagation-to-siblings) and, as of 2026-09-14, the
  * already-shipped Shipped tab's own display — there's exactly one
  * definition of "combined" anywhere in this app now, not two that could
  * disagree with each other.
+ *
+ * WHICH specific orders land in which chunk is decided by a fixed,
+ * deterministic sort applied internally (state, then shipping_recipient_name
+ * — the same order the real generated report's own rows already use, see
+ * fetchBatchEligibleOrders in shippingBatches.ts), never by the order the
+ * caller happens to pass `orders` in. This matters once a group exceeds the
+ * cap: without a single shared tie-break, the report-generation call site
+ * (which decides the real, physically-printed grouping) and the Shipped
+ * tab's own separate re-grouping-from-scratch call site could disagree
+ * about which specific order is the odd one out — exactly the kind of
+ * "two definitions of the same thing drift apart" bug this whole function
+ * already exists to prevent for the Combined/Individual decision itself.
+ * A caller never needs to pre-sort its own input for this to work.
+ *
+ * `groupKey` stays the plain address+date key when a group fits in one
+ * chunk (the common case, unchanged from before this rule existed); once
+ * a group splits into multiple chunks, each chunk gets its own distinct
+ * `#N`-suffixed key so two orders in *different* chunks of the same real
+ * address are never reported as sharing a group.
  */
 export function groupOrdersForShipping<T extends GroupableOrder>(orders: T[]): GroupedOrder<T>[] {
   const buckets = new Map<string, T[]>();
@@ -104,9 +149,60 @@ export function groupOrdersForShipping<T extends GroupableOrder>(orders: T[]): G
 
   const result: GroupedOrder<T>[] = [];
   for (const [key, bucket] of buckets) {
-    for (const order of bucket) {
-      result.push({ order, groupKey: key, groupSize: bucket.length, isCombined: bucket.length > 1 });
+    const sortedBucket = [...bucket].sort((a, b) => {
+      const stateCompare = (a.state ?? "").localeCompare(b.state ?? "");
+      if (stateCompare !== 0) return stateCompare;
+      return (a.shipping_recipient_name ?? "").localeCompare(b.shipping_recipient_name ?? "");
+    });
+    const needsChunking = sortedBucket.length > MAX_COMBINED_GROUP_SIZE;
+    for (let start = 0; start < sortedBucket.length; start += MAX_COMBINED_GROUP_SIZE) {
+      const chunk = sortedBucket.slice(start, start + MAX_COMBINED_GROUP_SIZE);
+      const chunkKey = needsChunking ? `${key}#${start / MAX_COMBINED_GROUP_SIZE}` : key;
+      for (const order of chunk) {
+        result.push({ order, groupKey: chunkKey, groupSize: chunk.length, isCombined: chunk.length > 1 });
+      }
     }
   }
   return result;
+}
+
+/**
+ * Given `order` plus other real orders that might share its shipping
+ * group, returns exactly the ones genuinely packed in the SAME physical
+ * chunk as `order` under the MAX_COMBINED_GROUP_SIZE cap above — sharing
+ * an address+date key is necessary but, once a group exceeds the cap, no
+ * longer sufficient (see groupOrdersForShipping's own doc comment).
+ * `candidates` need not already be filtered to the same groupingKey or
+ * sorted — groupOrdersForShipping itself decides chunk membership
+ * deterministically regardless of input order.
+ */
+export function findSiblingsInSameChunk<T extends GroupableOrder & { id: string }>(order: T, candidates: T[]): T[] {
+  const key = groupingKey(order);
+  const sameKeyCandidates = candidates.filter((o) => o.id !== order.id && groupingKey(o) === key);
+  if (sameKeyCandidates.length === 0) return [];
+
+  const grouped = groupOrdersForShipping([...sameKeyCandidates, order]);
+  const ownEntry = grouped.find((g) => g.order === order);
+  if (!ownEntry) return [];
+  return grouped.filter((g) => g.groupKey === ownEntry.groupKey && g.order !== order).map((g) => g.order);
+}
+
+/**
+ * Of a sibling order's shipments, the ones that are part of the SAME physical
+ * package as `edited`: shipped the same Central day. An order can have several
+ * shipments (a re-send under the same Order Number — 2026-10-15), and only the
+ * one from the same day was boxed together; the others are different packages
+ * that must keep their own tracking numbers when a tracking number is
+ * propagated to "the combined order". A shipment with no date can't be
+ * compared, so it stays in (the pre-existing behavior).
+ */
+export function sameDayShipments<T extends { label_created_at: string | null }>(
+  edited: { label_created_at: string | null },
+  siblingShipments: T[],
+): T[] {
+  if (!edited.label_created_at) return siblingShipments;
+  const editedDay = dateKeyInZone(new Date(edited.label_created_at));
+  return siblingShipments.filter(
+    (s) => !s.label_created_at || dateKeyInZone(new Date(s.label_created_at)) === editedDay,
+  );
 }

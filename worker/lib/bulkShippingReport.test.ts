@@ -61,6 +61,7 @@ function makeOrder(overrides: Partial<Order> = {}): Order {
     soft_delete_kind: null,
     pending_hold_rule_state: null,
     combined_override: null,
+    address_edited_at: null,
     created_at: "2026-08-19T00:00:00.000Z",
     updated_at: "2026-08-19T00:00:00.000Z",
     ...overrides,

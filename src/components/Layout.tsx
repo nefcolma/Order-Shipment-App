@@ -2,6 +2,7 @@ import { useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import BrandLogos from "./BrandLogos";
+import ThemeToggle from "./ThemeToggle";
 import SidebarNavItem, { type SidebarNavItemDef } from "./SidebarNavGroup";
 import {
   HomeIcon,
@@ -17,6 +18,7 @@ import {
   LogoutIcon,
   TrashIcon,
   PackageIcon,
+  InvoiceIcon,
 } from "./icons";
 
 // "Shipments" is the one item that renders as a collapsible sidebar
@@ -72,6 +74,25 @@ const NAV_ITEMS: SidebarNavItemDef[] = [
   { to: "/admin/hold-rules", label: "Hold Rules", icon: HoldRulesIcon },
 ];
 
+// Billing (2026-10-20): weekly invoices per Smart location. Shown to Admins and
+// to the restricted Billing profile only (worker/routes/billing.ts).
+const BILLING_ITEM: SidebarNavItemDef = { to: "/billing", label: "Billing", icon: InvoiceIcon };
+
+// The restricted Billing profile sees its own section, the three Shipments
+// tabs (For Shipping and Removed/Cancelled read-only; Shipped with the few
+// edits the owner allowed) and Report History (view and download only, 2026-10-23).
+// No Add Order and no Odoo Invoices page.
+const BILLING_PROFILE_NAV_ITEMS: SidebarNavItemDef[] = [
+  BILLING_ITEM,
+  {
+    to: "/shipments-dashboard",
+    label: "Shipments",
+    icon: TruckIcon,
+    children: SHIPMENTS_CHILDREN.filter((c) => c.tabKey === "for-shipping" || c.tabKey === "shipped" || c.tabKey === "removed-cancelled"),
+  },
+  { to: "/report-history", label: "Report History", icon: ReportHistoryIcon },
+];
+
 const ADMIN_NAV_ITEMS = [
   { to: "/admin/users", label: "Users", icon: UsersIcon },
   { to: "/admin/audit-log", label: "Audit Log", icon: AuditLogIcon },
@@ -100,6 +121,14 @@ export default function Layout() {
     });
   }
 
+  const restricted = user?.accessProfile === "BILLING";
+  const navItems: SidebarNavItemDef[] = restricted
+    ? BILLING_PROFILE_NAV_ITEMS
+    : user?.role === "ADMIN"
+      ? [NAV_ITEMS[0]!, NAV_ITEMS[1]!, BILLING_ITEM, ...NAV_ITEMS.slice(2)]
+      : NAV_ITEMS;
+  const roleLabel = restricted ? "BILLING" : user?.role;
+
   return (
     <div className="app-shell">
       <aside className={`sidebar${collapsed ? " sidebar-collapsed" : ""}`}>
@@ -116,7 +145,7 @@ export default function Layout() {
           </button>
         </div>
         <nav className="sidebar-nav">
-          {NAV_ITEMS.map((item) => (
+          {navItems.map((item) => (
             <SidebarNavItem key={item.to} item={item} collapsed={collapsed} />
           ))}
           {user?.role === "ADMIN" && (
@@ -137,12 +166,13 @@ export default function Layout() {
         <div className="sidebar-footer stack">
           {collapsed ? (
             <>
-              <div className="sidebar-avatar" title={`${user?.name} · ${user?.email} · ${user?.role}`}>
+              <div className="sidebar-avatar" title={`${user?.name} · ${user?.email} · ${roleLabel}`}>
                 {user ? getInitials(user.name) : "?"}
               </div>
               <NavLink to="/account" className="sidebar-icon-btn" title="Account settings">
                 <SettingsIcon />
               </NavLink>
+              <ThemeToggle variant="icon" />
               <button type="button" className="sidebar-icon-btn" onClick={() => logout()} title="Log out" aria-label="Log out">
                 <LogoutIcon />
               </button>
@@ -152,9 +182,10 @@ export default function Layout() {
               <div>
                 <div style={{ fontWeight: 500 }}>{user?.name}</div>
                 <div className="micro-copy">
-                  {user?.email} · {user?.role}
+                  {user?.email} · {roleLabel}
                 </div>
               </div>
+              <ThemeToggle />
               <NavLink to="/account" className={({ isActive }) => `sidebar-link${isActive ? " active" : ""}`} style={{ padding: "0.4rem 0.5rem" }}>
                 Account settings
               </NavLink>

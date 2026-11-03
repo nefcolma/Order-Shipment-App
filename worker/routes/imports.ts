@@ -6,8 +6,17 @@ import { recordAudit } from "../lib/audit";
 import { parseCetWorkbook, previewCetColumns, CetFileError, type ManualColumnMapping } from "../lib/cetParser";
 import { validateCetRow, type ValidatedOrderInput } from "../lib/cetValidation";
 import { dedupeInFile } from "../lib/dedupe";
+import {
+  addressesDiffer,
+  conflictKey,
+  incomingMatchesExisting,
+  loadKnownConflictKeys,
+  serializeIncoming,
+  type NameConflictIncoming,
+} from "../lib/nameConflicts";
 import { pickEffectiveHoldRule, computeHoldOutcome, DEFAULT_AUTO_HOLD_BUSINESS_DAYS, type HoldRuleLike } from "../lib/holdEngine";
 import { currentCentralDateKey } from "../lib/centralTime";
+import { loadExistingOrderContext } from "../lib/existingOrderContext";
 import { ensureActiveHoldRuleForState } from "./admin/holdRules";
 import { requireAuth, requireRole, type AppEnv } from "../middleware/auth";
 import type { NewOrder, NewImportIssue, ImportMode, OrderCategory } from "../db/types";
@@ -281,6 +290,23 @@ importsRoutes.post("/cet", async (c) => {
   // 82 rows today, which is the only reason it hadn't broken yet.
   const existingContractNumbers = new Set<string>();
   const existingNameByContractNumber = new Map<string, string>();
+  // 2026-10-14: also keep each existing order's id + every name field, so a
+  // duplicate whose NAME differs can be recorded as a name conflict (staff
+  // choose which to keep) instead of being discarded. See nameConflicts.ts.
+  const existingByContractNumber = new Map<
+    string,
+    {
+      id: string;
+      deleted_at: string | null;
+      shipping_recipient_name: string | null;
+      purchaser_name: string | null;
+      beneficiary_name: string | null;
+      primary_street_address: string | null;
+      city: string | null;
+      state: string;
+      zip: string | null;
+    }
+  >();
   for (const group of chunk(
     canonicalRows.map((r) => r.contractNumber),
     50,
@@ -288,12 +314,27 @@ importsRoutes.post("/cet", async (c) => {
     if (group.length === 0) continue;
     const existing = await db
       .selectFrom("orders")
-      .select(["contract_number", "purchaser_name", "shipping_recipient_name"])
+      .select([
+        "id",
+        "contract_number",
+        "deleted_at",
+        "purchaser_name",
+        "shipping_recipient_name",
+        "beneficiary_name",
+        "primary_street_address",
+        "city",
+        "state",
+        "zip",
+      ])
       .where("contract_number", "in", group)
       .execute();
     for (const e of existing) {
       existingContractNumbers.add(e.contract_number);
-      const name = e.purchaser_name || e.shipping_recipient_name;
+      existingByContractNumber.set(e.contract_number, e);
+      // The person the order ships to (Beneficiary-first since 2026-09-17),
+      // not the purchaser — which is often a funeral-home staff member and
+      // would read as the wrong person in the "who was skipped" list.
+      const name = e.shipping_recipient_name || e.purchaser_name;
       if (name) existingNameByContractNumber.set(e.contract_number, name);
     }
   }
@@ -479,7 +520,114 @@ importsRoutes.post("/cet", async (c) => {
     });
   }
 
+  // A duplicate Order Number is still never imported as a second order. But
+  // when the incoming NAME or DELIVERY ADDRESS differs from what is on file,
+  // the row is no longer thrown away: it's kept as an open
+  // DUPLICATE_NAME_CONFLICT issue carrying the incoming names/address, so
+  // staff can choose which record to keep from the Shipments page (2026-10-14
+  // for names — real case: 810230003835 "Henley, Jill A" on file vs "Hensley,
+  // Jill A" in a later file; widened to addresses 2026-10-15, because a row
+  // re-sent with a corrected address looked exactly like a harmless re-send and
+  // the correction was silently dropped). A difference staff already saw (open
+  // or decided) is not raised again when the same file is re-uploaded, so a
+  // "Keep current" decision sticks. The same person at the same address is
+  // simply "identical" — nothing to choose.
+  const knownConflictKeys =
+    existingDuplicateRows.length > 0 ? await loadKnownConflictKeys(db) : new Set<string>();
+  const nameConflictRows: Array<{
+    contractNumber: string;
+    existingName: string;
+    incomingName: string;
+    existingAddress: string;
+    incomingAddress: string;
+    differs: Array<"NAME" | "ADDRESS">;
+    rowNumber: number;
+  }> = [];
+  const nameConflictRowNumbers = new Set<number>();
+  // A difference that was already flagged earlier — not raised again, but must
+  // not be reported as "identical" either.
+  const alreadyFlaggedRowNumbers = new Set<number>();
+  const oneLineAddress = (street: string | null, city: string | null) =>
+    [street, city].map((p) => (p ?? "").trim()).filter(Boolean).join(", ") || "(none)";
+
   for (const r of existingDuplicateRows) {
+    const existing = existingByContractNumber.get(r.contractNumber);
+    const existingName = existingNameByContractNumber.get(r.contractNumber) ?? (r.value.purchaserName || "This order");
+    const incomingName = r.value.shippingRecipientName;
+    const live = existing !== undefined && existing.deleted_at === null;
+    const nameDiffers = live && !incomingMatchesExisting(incomingName, existing);
+    const addressDiffers =
+      live &&
+      addressesDiffer(existing, {
+        primaryStreetAddress: r.value.primaryStreetAddress,
+        city: r.value.city,
+        zip: r.value.zip,
+      });
+    const differs = nameDiffers || addressDiffers;
+    const key = existing
+      ? conflictKey(existing.id, incomingName, r.value.primaryStreetAddress, r.value.city, r.value.zip)
+      : "";
+    const isConflict = differs && existing !== undefined && !knownConflictKeys.has(key);
+    if (differs && !isConflict) alreadyFlaggedRowNumbers.add(r.rowNumber);
+
+    if (isConflict && existing) {
+      const incoming: NameConflictIncoming = {
+        shippingRecipientName: incomingName,
+        shippingRecipientSource: r.value.shippingRecipientSource,
+        purchaserName: r.value.purchaserName,
+        beneficiaryName: r.value.beneficiaryName,
+        beneficiaryLastName: r.value.beneficiaryLastName,
+        beneficiaryFirstName: r.value.beneficiaryFirstName,
+        beneficiaryMiddleName: r.value.beneficiaryMiddleName,
+        beneficiaryPrefix: r.value.beneficiaryPrefix,
+        primaryStreetAddress: r.value.primaryStreetAddress,
+        secondaryAddress: r.value.secondaryAddress,
+        city: r.value.city,
+        zip: r.value.zip,
+        state: r.value.state,
+      };
+      // Guard against the same conflict appearing twice in one file.
+      knownConflictKeys.add(key);
+      nameConflictRowNumbers.add(r.rowNumber);
+      // The name that conflicts is the SHIPPING RECIPIENT's — not the
+      // purchaser the generic duplicate message above uses (often a
+      // funeral-home staff member), which would read as the wrong person.
+      const onFileName = existing.shipping_recipient_name || existingName;
+      const differsList: Array<"NAME" | "ADDRESS"> = [...(nameDiffers ? (["NAME"] as const) : []), ...(addressDiffers ? (["ADDRESS"] as const) : [])];
+      const existingAddress = oneLineAddress(existing.primary_street_address, existing.city);
+      const incomingAddress = oneLineAddress(r.value.primaryStreetAddress, r.value.city);
+      nameConflictRows.push({
+        contractNumber: r.contractNumber,
+        existingName: onFileName,
+        incomingName,
+        existingAddress,
+        incomingAddress,
+        differs: differsList,
+        rowNumber: r.rowNumber,
+      });
+      const what =
+        nameDiffers && addressDiffers
+          ? `a different name ("${incomingName}") and a different delivery address (${incomingAddress}; on file: ${existingAddress})`
+          : nameDiffers
+            ? `a different name ("${incomingName}")`
+            : `a different delivery address (${incomingAddress}; on file: ${existingAddress})`;
+      issueRows.push({
+        import_batch_id: importBatchId,
+        row_number: r.rowNumber,
+        contract_number: r.contractNumber,
+        field_name: nameDiffers && addressDiffers ? "Name and address" : nameDiffers ? "Name" : "Address",
+        issue_code: "DUPLICATE_NAME_CONFLICT",
+        severity: "MEDIUM",
+        message: `${onFileName} (Contract Number ${r.contractNumber}) is already registered, but this file carries ${what}. Neither was changed — review it on Shipments to choose which to keep.`,
+        incoming_value: serializeIncoming(incoming),
+        existing_order_id: existing.id,
+        resolved_at: null,
+        resolved_by: null,
+        resolution_notes: null,
+      });
+      continue;
+    }
+
     issueRows.push({
       import_batch_id: importBatchId,
       row_number: r.rowNumber,
@@ -487,7 +635,9 @@ importsRoutes.post("/cet", async (c) => {
       field_name: null,
       issue_code: "DUPLICATE_EXISTING_ORDER",
       severity: "MEDIUM",
-      message: `${existingNameByContractNumber.get(r.contractNumber) ?? (r.value.purchaserName || "This order")} (Contract Number ${r.contractNumber}) is already registered. The existing order was preserved; this row was not imported.`,
+      message: alreadyFlaggedRowNumbers.has(r.rowNumber)
+        ? `${existingName} (Contract Number ${r.contractNumber}) is already registered and this file carries a different name or address that was already flagged for review earlier. The existing order was preserved; this row was not imported.`
+        : `${existingName} (Contract Number ${r.contractNumber}) is already registered and this row is identical. The existing order was preserved; this row was not imported.`,
       incoming_value: null,
       existing_order_id: null,
       resolved_at: null,
@@ -583,9 +733,17 @@ importsRoutes.post("/cet", async (c) => {
       importMode,
       pendingHoldRuleStates: [...pendingHoldRuleStates],
       autoCreatedHoldRuleStates: autoCreatedHoldRules.map((r) => r.state),
+      nameConflicts: nameConflictRows.length,
     },
     correlationId,
   });
+
+  // The order each already-registered row collided with, so staff see which
+  // existing order it was — not just that "it's already registered".
+  const existingOrderContext = await loadExistingOrderContext(
+    db,
+    existingDuplicateRows.map((r) => r.contractNumber),
+  );
 
   return c.json({
     importBatchId,
@@ -614,19 +772,47 @@ importsRoutes.post("/cet", async (c) => {
     // it, since that's the record the uploader would go looking for;
     // "twice in this file" carries the name off the uploaded row itself.
     duplicates: [
-      ...existingDuplicateRows.map((r) => ({
-        contractNumber: r.contractNumber,
-        name: existingNameByContractNumber.get(r.contractNumber) ?? (r.value.purchaserName || null),
-        reason: "ALREADY_REGISTERED" as const,
-        rowNumber: r.rowNumber,
-      })),
+      ...existingDuplicateRows.map((r) => {
+        const conflict = nameConflictRows.find((n) => n.rowNumber === r.rowNumber);
+        return {
+          contractNumber: r.contractNumber,
+          name: conflict?.existingName ?? existingNameByContractNumber.get(r.contractNumber) ?? (r.value.purchaserName || null),
+          // "NEEDS_REVIEW": already registered but the uploaded row differs in
+          // name and/or address — kept for review, not discarded (see above).
+          reason: (nameConflictRowNumbers.has(r.rowNumber) ? "NEEDS_REVIEW" : "ALREADY_REGISTERED") as
+            | "NEEDS_REVIEW"
+            | "ALREADY_REGISTERED",
+          rowNumber: r.rowNumber,
+          incomingName: conflict?.incomingName ?? null,
+          // What differs, and both sides' address, for the "Needs review" list.
+          differs: conflict?.differs ?? [],
+          existingAddress: conflict?.existingAddress ?? null,
+          incomingAddress: conflict?.incomingAddress ?? null,
+          existingOrder: existingOrderContext.get(r.contractNumber) ?? null,
+          // IDENTICAL: same person at the same address, nothing to choose.
+          // ALREADY_FLAGGED: it differs, but staff already saw that difference
+          // (open or decided). null for NEEDS_REVIEW (it has its own flow).
+          detail: nameConflictRowNumbers.has(r.rowNumber)
+            ? null
+            : alreadyFlaggedRowNumbers.has(r.rowNumber)
+              ? ("ALREADY_FLAGGED" as const)
+              : ("IDENTICAL" as const),
+        };
+      }),
       ...dedupeResult.duplicates.map((d) => ({
         contractNumber: d.row.contractNumber,
         name: d.row.value.purchaserName || null,
         reason: "REPEATED_IN_FILE" as const,
         rowNumber: d.row.rowNumber,
+        incomingName: null,
+        differs: [] as Array<"NAME" | "ADDRESS">,
+        existingAddress: null,
+        incomingAddress: null,
+        existingOrder: null,
+        detail: null,
       })),
     ],
+    nameConflictCount: nameConflictRows.length,
   });
 });
 
@@ -655,7 +841,21 @@ importsRoutes.get("/:importId/issues", async (c) => {
     .where("import_batch_id", "=", c.req.param("importId"))
     .orderBy("row_number")
     .execute();
-  return c.json(issues);
+
+  // Duplicate-type issues also carry the order that is already in the system
+  // (looked up by Contract Number, so batches imported before this existed get
+  // it too) — the full context behind "already registered".
+  const isDuplicate = (code: string) => code === "DUPLICATE_EXISTING_ORDER" || code === "DUPLICATE_NAME_CONFLICT";
+  const context = await loadExistingOrderContext(
+    db,
+    issues.filter((i) => isDuplicate(i.issue_code) && i.contract_number).map((i) => i.contract_number as string),
+  );
+  return c.json(
+    issues.map((i) => ({
+      ...i,
+      existingOrder: isDuplicate(i.issue_code) && i.contract_number ? (context.get(i.contract_number) ?? null) : null,
+    })),
+  );
 });
 
 /**

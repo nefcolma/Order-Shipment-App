@@ -21,6 +21,25 @@ const NO_MATCH: InvoiceMatchResult = { contractNumber: null, orderId: null, matc
 // (12-13 digits in every real sample seen) followed by " - " and a date.
 const CONTRACT_NUMBER_LINE_PATTERN = /^(\d{10,14})\s*-\s*\d{1,2}\/\d{1,2}\/\d{2,4}/;
 
+/**
+ * Every Order Number an invoice bills, from ALL of its line names. A weekly
+ * per-location invoice lists dozens of orders, each as "{Order Number} -
+ * {MM/DD/YYYY}" on 2-3 lines (and a handling-fee line carries it on its second
+ * line: "Handling Fee - Smarts\n8371000155559 - 10/12/2026"), so this scans for
+ * the pattern anywhere in a name rather than only at its start. Lines like
+ * "8371000155559 - Address Correction Fee" (no date) are deliberately not
+ * matched — the same order always has its dated lines too.
+ */
+const CONTRACT_NUMBER_ANYWHERE = /(?<!\d)(\d{10,14})\s*-\s*\d{1,2}\/\d{1,2}\/\d{2,4}/g;
+
+export function extractContractNumbers(lineNames: string[]): string[] {
+  const found = new Set<string>();
+  for (const name of lineNames) {
+    for (const m of (name ?? "").matchAll(CONTRACT_NUMBER_ANYWHERE)) found.add(m[1]!);
+  }
+  return [...found];
+}
+
 export function parseContractNumberFromLineName(name: string): string | null {
   const match = name.trim().match(CONTRACT_NUMBER_LINE_PATTERN);
   return match?.[1] ?? null;

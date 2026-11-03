@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../../lib/api";
+import { auditEntityLabel, describeAuditChanges } from "../../../worker/lib/auditDetails";
 
 interface AuditEntry {
   id: string;
@@ -9,6 +10,10 @@ interface AuditEntry {
   entity_id: string | null;
   reason: string | null;
   timestamp: string;
+  // Who did it (null for system actions) and what changed, as stored.
+  user_email: string | null;
+  previous_values: string | null;
+  new_values: string | null;
 }
 
 // Every entity_type used across worker/**/*.ts's recordAudit() calls —
@@ -23,7 +28,37 @@ function matchesSearch(entry: AuditEntry, query: string): boolean {
   return (
     entry.action.toLowerCase().includes(q) ||
     (entry.reason ?? "").toLowerCase().includes(q) ||
-    (entry.entity_id ?? "").toLowerCase().includes(q)
+    (entry.entity_id ?? "").toLowerCase().includes(q) ||
+    (entry.user_email ?? "").toLowerCase().includes(q) ||
+    // The recorded values too, so an order number or an address can be searched for.
+    (entry.new_values ?? "").toLowerCase().includes(q) ||
+    (entry.previous_values ?? "").toLowerCase().includes(q)
+  );
+}
+
+/** What changed, as a collapsible list of "field: before → after" — empty for entries that recorded no values. */
+function AuditDetails({ entry }: { entry: AuditEntry }) {
+  const changes = describeAuditChanges(entry.previous_values, entry.new_values);
+  if (changes.length === 0) return <span className="muted">—</span>;
+  return (
+    <details>
+      <summary style={{ cursor: "pointer" }}>
+        {changes.length} {changes.length === 1 ? "change" : "changes"}
+      </summary>
+      <ul style={{ margin: "0.35rem 0 0", paddingLeft: "1.1rem" }}>
+        {changes.map((c) => (
+          <li key={c.field}>
+            <strong>{c.field}</strong>:{" "}
+            {c.before !== null && (
+              <>
+                <span className="audit-before">{c.before}</span> →{" "}
+              </>
+            )}
+            <span className="audit-after">{c.after ?? "(removed)"}</span>
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }
 
@@ -78,7 +113,7 @@ export default function AuditLogPage() {
           type="search"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Search by action, reason, or entity ID…"
+          placeholder="Search by action, user, reason, order number, address…"
           style={{
             flex: "1 1 16rem",
             minWidth: "14rem",
@@ -114,8 +149,10 @@ export default function AuditLogPage() {
                   <th>Timestamp</th>
                   <th>Event type</th>
                   <th>Action</th>
+                  <th>By</th>
                   <th>Entity</th>
                   <th>Reason</th>
+                  <th>Details</th>
                 </tr>
               </thead>
               <tbody>
@@ -124,8 +161,12 @@ export default function AuditLogPage() {
                     <td>{new Date(e.timestamp).toLocaleString()}</td>
                     <td>{e.entity_type.replaceAll("_", " ")}</td>
                     <td>{e.action}</td>
-                    <td>{e.entity_id ? `${e.entity_id.slice(0, 8)}…` : "—"}</td>
+                    <td>{e.user_email ?? "System"}</td>
+                    <td title={e.entity_id ?? undefined}>{auditEntityLabel(e)}</td>
                     <td style={{ whiteSpace: "normal" }}>{e.reason ?? "—"}</td>
+                    <td style={{ whiteSpace: "normal" }}>
+                      <AuditDetails entry={e} />
+                    </td>
                   </tr>
                 ))}
               </tbody>

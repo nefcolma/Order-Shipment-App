@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { useAuth } from "../context/AuthContext";
 import { api, ApiError } from "../lib/api";
+import PasswordInput from "../components/PasswordInput";
 
 export default function AccountSettingsPage() {
   const { user } = useAuth();
@@ -53,9 +54,8 @@ export default function AccountSettingsPage() {
         <form onSubmit={handleSubmit}>
           <div className="field">
             <label htmlFor="current-password">Current password</label>
-            <input
+            <PasswordInput
               id="current-password"
-              type="password"
               required
               value={currentPassword}
               onChange={(e) => setCurrentPassword(e.target.value)}
@@ -63,9 +63,8 @@ export default function AccountSettingsPage() {
           </div>
           <div className="field">
             <label htmlFor="new-password">New password (min 12 characters)</label>
-            <input
+            <PasswordInput
               id="new-password"
-              type="password"
               required
               minLength={12}
               value={newPassword}
@@ -74,9 +73,8 @@ export default function AccountSettingsPage() {
           </div>
           <div className="field">
             <label htmlFor="confirm-password">Confirm new password</label>
-            <input
+            <PasswordInput
               id="confirm-password"
-              type="password"
               required
               minLength={12}
               value={confirmPassword}

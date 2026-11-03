@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import { api, ApiError } from "../lib/api";
 import StatusBadge from "../components/StatusBadge";
+import ExistingOrderCard, { type ExistingOrderInfo } from "../components/ExistingOrderCard";
 
 interface ImportBatch {
   id: string;
@@ -25,6 +26,8 @@ interface ImportIssue {
   issue_code: string;
   severity: string;
   message: string;
+  /** For duplicate-type issues: the order that was already in the system. */
+  existingOrder?: ExistingOrderInfo | null;
 }
 
 interface ColumnPreview {
@@ -37,8 +40,21 @@ interface ColumnPreview {
 interface DuplicateDetail {
   contractNumber: string;
   name: string | null;
-  reason: "ALREADY_REGISTERED" | "REPEATED_IN_FILE";
+  reason: "ALREADY_REGISTERED" | "REPEATED_IN_FILE" | "NEEDS_REVIEW";
   rowNumber: number;
+  /** Only set for NEEDS_REVIEW: what the uploaded row carried, and what differs. */
+  incomingName: string | null;
+  differs?: Array<"NAME" | "ADDRESS">;
+  existingAddress?: string | null;
+  incomingAddress?: string | null;
+  /**
+   * For ALREADY_REGISTERED: IDENTICAL = same person at the same address as the
+   * order on file (nothing to choose); ALREADY_FLAGGED = it differs, but that
+   * difference was already raised (or decided) earlier.
+   */
+  detail?: "IDENTICAL" | "ALREADY_FLAGGED" | null;
+  /** The order that was already in the system under this Order Number. */
+  existingOrder?: ExistingOrderInfo | null;
 }
 
 /**
@@ -415,24 +431,65 @@ export default function ImportsPage() {
             )}
           </div>
         )}
-        {result && Array.isArray(result.duplicates) && (result.duplicates as DuplicateDetail[]).length > 0 && (
-          <div className="banner banner-warning" style={{ marginTop: "0.5rem" }}>
-            <div style={{ marginBottom: "0.4rem" }}>
-              Skipped as duplicate{(result.duplicates as DuplicateDetail[]).length === 1 ? "" : "s"} — these were{" "}
-              <strong>not</strong> imported:
+        {result &&
+          Array.isArray(result.duplicates) &&
+          (result.duplicates as DuplicateDetail[]).some((d) => d.reason === "NEEDS_REVIEW") && (
+            <div className="banner banner-warning" style={{ marginTop: "0.5rem" }}>
+              <div style={{ marginBottom: "0.4rem" }}>
+                <strong>Needs review</strong> — already registered, but this file carries a{" "}
+                <strong>different name or delivery address</strong>. Neither was changed. Find the highlighted row in
+                Shipments (click "Review differences") to choose which to keep:
+              </div>
+              <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+                {(result.duplicates as DuplicateDetail[])
+                  .filter((d) => d.reason === "NEEDS_REVIEW")
+                  .map((d) => (
+                    <li key={`conflict-${d.rowNumber}-${d.contractNumber}`}>
+                      Order Number {d.contractNumber} ·{" "}
+                      {(d.differs ?? []).includes("NAME") && (
+                        <>
+                          name — on file: <strong>{d.name ?? "(no name)"}</strong>, this file:{" "}
+                          <strong>{d.incomingName ?? "(no name)"}</strong>
+                        </>
+                      )}
+                      {(d.differs ?? []).length === 2 && " · "}
+                      {(d.differs ?? []).includes("ADDRESS") && (
+                        <>
+                          address — on file: <strong>{d.existingAddress ?? "(none)"}</strong>, this file:{" "}
+                          <strong>{d.incomingAddress ?? "(none)"}</strong>
+                        </>
+                      )}
+                      <ExistingOrderCard order={d.existingOrder} />
+                    </li>
+                  ))}
+              </ul>
             </div>
-            <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
-              {(result.duplicates as DuplicateDetail[]).map((d) => (
-                <li key={`${d.reason}-${d.rowNumber}-${d.contractNumber}`}>
-                  <strong>{d.name ?? "(no name on record)"}</strong> — Order Number {d.contractNumber} ·{" "}
-                  {d.reason === "ALREADY_REGISTERED"
-                    ? "already registered in the system"
-                    : `repeated within this file (row ${d.rowNumber})`}
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
+          )}
+        {result &&
+          Array.isArray(result.duplicates) &&
+          (result.duplicates as DuplicateDetail[]).some((d) => d.reason !== "NEEDS_REVIEW") && (
+            <div className="banner banner-warning" style={{ marginTop: "0.5rem" }}>
+              <div style={{ marginBottom: "0.4rem" }}>
+                Skipped as duplicate{(result.duplicates as DuplicateDetail[]).filter((d) => d.reason !== "NEEDS_REVIEW").length === 1 ? "" : "s"} — these were{" "}
+                <strong>not</strong> imported:
+              </div>
+              <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+                {(result.duplicates as DuplicateDetail[])
+                  .filter((d) => d.reason !== "NEEDS_REVIEW")
+                  .map((d) => (
+                    <li key={`${d.reason}-${d.rowNumber}-${d.contractNumber}`}>
+                      <strong>{d.name ?? "(no name on record)"}</strong> — Order Number {d.contractNumber} ·{" "}
+                      {d.reason === "ALREADY_REGISTERED"
+                        ? d.detail === "ALREADY_FLAGGED"
+                          ? "already registered — this file carries a different name or address that was already flagged for review earlier"
+                          : "already registered — identical to the order on file, nothing to change"
+                        : `repeated within this file (row ${d.rowNumber})`}
+                      <ExistingOrderCard order={d.existingOrder} />
+                    </li>
+                  ))}
+              </ul>
+            </div>
+          )}
         {result &&
           Array.isArray(result.pendingHoldRuleStates) &&
           (result.pendingHoldRuleStates as string[]).length > 0 && (
@@ -586,14 +643,25 @@ function IssuesTable({ issues }: { issues: ImportIssue[] }) {
         </thead>
         <tbody>
           {issues.map((issue, i) => (
-            <tr key={i}>
-              <td>{issue.row_number}</td>
-              <td>{issue.contract_number ?? "—"}</td>
-              <td>{issue.field_name ?? "—"}</td>
-              <td>{issue.issue_code}</td>
-              <td>{issue.severity}</td>
-              <td style={{ whiteSpace: "normal" }}>{issue.message}</td>
-            </tr>
+            <Fragment key={i}>
+              <tr>
+                <td>{issue.row_number}</td>
+                <td>{issue.contract_number ?? "—"}</td>
+                <td>{issue.field_name ?? "—"}</td>
+                <td>{issue.issue_code}</td>
+                <td>{issue.severity}</td>
+                <td style={{ whiteSpace: "normal" }}>{issue.message}</td>
+              </tr>
+              {/* The order that was already in the system gets its own
+                  full-width row — the Message column is far too narrow for it. */}
+              {issue.existingOrder && (
+                <tr>
+                  <td colSpan={6} style={{ whiteSpace: "normal", paddingTop: 0 }}>
+                    <ExistingOrderCard order={issue.existingOrder} />
+                  </td>
+                </tr>
+              )}
+            </Fragment>
           ))}
         </tbody>
       </table>

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import { SmartAccessProvider, useSmartAccess } from "./context/SmartAccessContext";
 import Layout from "./components/Layout";
@@ -12,6 +12,8 @@ import ReportHistoryPage from "./pages/ReportHistoryPage";
 import SmartChargesPage from "./pages/SmartChargesPage";
 import InventoryPage from "./pages/InventoryPage";
 import InvoicesPage from "./pages/InvoicesPage";
+import BillingPage from "./pages/BillingPage";
+import BillingInvoicePage from "./pages/BillingInvoicePage";
 import AddOrderPage from "./pages/AddOrderPage";
 import AnomaliesPage from "./pages/AnomaliesPage";
 import ImportsPage from "./pages/ImportsPage";
@@ -36,6 +38,38 @@ function RequireAuth({ children }: { children: ReactNode }) {
     );
   }
   if (!user) return <Navigate to="/login" replace />;
+  return <>{children}</>;
+}
+
+/**
+ * The restricted Billing profile (users.access_profile) only sees the Billing
+ * section, the Shipments tabs, Report History (view/download) and its own account page. This keeps its screens
+ * tidy — the real enforcement is server-side (worker/lib/accessProfile.ts).
+ */
+function ProfileGate({ children }: { children: ReactNode }) {
+  const { user } = useAuth();
+  const { pathname } = useLocation();
+  if (user?.accessProfile === "BILLING") {
+    const allowed =
+      pathname === "/billing" ||
+      pathname.startsWith("/billing/") ||
+      pathname === "/shipments-dashboard" ||
+      pathname === "/report-history" ||
+      pathname === "/account";
+    if (!allowed) return <Navigate to="/billing" replace />;
+  }
+  return <>{children}</>;
+}
+
+function HomeRedirect() {
+  const { user } = useAuth();
+  return <Navigate to={user?.accessProfile === "BILLING" ? "/billing" : "/home"} replace />;
+}
+
+/** Billing: Admins and the Billing profile only. */
+function RequireBillingAccess({ children }: { children: ReactNode }) {
+  const { user } = useAuth();
+  if (user?.role !== "ADMIN" && user?.accessProfile !== "BILLING") return <Navigate to="/home" replace />;
   return <>{children}</>;
 }
 
@@ -81,11 +115,29 @@ export default function App() {
           <Route
             element={
               <RequireAuth>
-                <Layout />
+                <ProfileGate>
+                  <Layout />
+                </ProfileGate>
               </RequireAuth>
             }
           >
-            <Route path="/" element={<Navigate to="/home" replace />} />
+            <Route path="/" element={<HomeRedirect />} />
+            <Route
+              path="/billing"
+              element={
+                <RequireBillingAccess>
+                  <BillingPage />
+                </RequireBillingAccess>
+              }
+            />
+            <Route
+              path="/billing/:invoiceId"
+              element={
+                <RequireBillingAccess>
+                  <BillingInvoicePage />
+                </RequireBillingAccess>
+              }
+            />
             <Route path="/home" element={<HomePage />} />
             <Route path="/shipments-dashboard" element={<ShipmentsDashboardPage />} />
             <Route path="/report-history" element={<ReportHistoryPage />} />

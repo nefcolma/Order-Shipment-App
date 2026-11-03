@@ -51,6 +51,13 @@ export function buildCsvBuffer<T>(columns: ReportColumn<T>[], rows: T[]): ArrayB
  * existing "Order Number stays a string, never a formatted number"
  * convention (`bulkShippingReport.ts`) or any other cell value.
  */
+/** Several sheets in one BIFF8 (.xls) workbook — cells are written as given (callers sanitize). */
+export function buildMultiSheetXls(sheets: { name: string; rows: unknown[][] }[]): ArrayBuffer {
+  const wb = XLSX.utils.book_new();
+  for (const sheet of sheets) XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(sheet.rows), sheet.name.slice(0, 31));
+  return XLSX.write(wb, { type: "array", bookType: "biff8" }) as ArrayBuffer;
+}
+
 export function buildWorkbookBufferFromAoa(rows: unknown[][], sheetName: string): ArrayBuffer {
   const sheet = XLSX.utils.aoa_to_sheet(rows);
   const wb = XLSX.utils.book_new();

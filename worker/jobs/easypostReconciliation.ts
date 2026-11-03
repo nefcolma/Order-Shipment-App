@@ -3,10 +3,12 @@ import type { Database } from "../db/types";
 import { getTracker, EasyPostError } from "../lib/easypost";
 import { applyTrackerSnapshot } from "../lib/shipmentSync";
 import { upsertJobRun } from "../lib/jobRuns";
+import { oldShipmentCutoffIso, stillWorthRechecking } from "../lib/oldShipments";
 
 const JOB_NAME = "easypost_reconciliation";
 const STALE_AFTER_MS = 6 * 60 * 60 * 1000; // 6 hours since last successful sync
 const ANOMALY_AFTER_MS = 24 * 60 * 60 * 1000; // flag as an anomaly after 24h stale
+const MAX_PER_TICK = 150;
 export const TERMINAL_SHIPMENT_STATUSES = ["DELIVERED", "RETURN_TO_SENDER", "CANCELED"];
 
 /**
@@ -27,8 +29,20 @@ export async function runEasyPostReconciliationJob(db: Kysely<Database>, apiKey:
     const candidates = await db
       .selectFrom("shipments")
       .selectAll()
+      .where("provider_tracker_id", "is not", null)
       .where("normalized_status", "not in", TERMINAL_SHIPMENT_STATUSES as never[])
+      // An UNKNOWN shipment older than 150 days is never re-checked: the carrier
+      // returns no history that old, so it can't change (see oldShipments.ts).
+      .where(stillWorthRechecking(oldShipmentCutoffIso()))
       .where((eb) => eb.or([eb("last_synced_at", "is", null), eb("last_synced_at", "<", staleThreshold)]))
+      // Oldest-synced first, and a bounded number per 15-minute tick: each
+      // tracker costs 1 EasyPost call + ~15 D1 queries, and a Worker invocation
+      // dies at ~10,000 subrequests. Bulk-linking hundreds of orders at once
+      // (2026-10-16) made one unbounded tick able to cross that line and
+      // mislabel healthy shipments as "failed"/stale. The rest simply wait for
+      // the next tick (they are all stale-eligible until synced).
+      .orderBy("last_synced_at", "asc")
+      .limit(MAX_PER_TICK)
       .execute();
 
     let failed = 0;

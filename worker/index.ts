@@ -16,11 +16,14 @@ import { shipmentsDashboardRoutes } from "./routes/shipmentsDashboard";
 import { smartChargesRoutes } from "./routes/smartCharges";
 import { inventoryRoutes } from "./routes/inventory";
 import { invoicesRoutes } from "./routes/invoices";
+import { billingRoutes } from "./routes/billing";
 import { trackRoutes } from "./routes/track";
 import { smartAccessRoutes } from "./routes/smartAccess";
 import { getDb } from "./db/client";
 import { runHoldReleaseJob } from "./jobs/holdRelease";
 import { runEasyPostReconciliationJob } from "./jobs/easypostReconciliation";
+import { runEasyPostLabelSearchJob } from "./jobs/easypostLabelSearch";
+import { runOdooInvoiceSyncJob } from "./jobs/odooInvoiceSync";
 import { runAnomalyScanJob } from "./jobs/anomalyScan";
 
 const app = new Hono<AppEnv>();
@@ -52,6 +55,7 @@ app.route("/api/v1/shipments-dashboard", shipmentsDashboardRoutes);
 app.route("/api/v1/smart-charges", smartChargesRoutes);
 app.route("/api/v1/inventory", inventoryRoutes);
 app.route("/api/v1/invoices", invoicesRoutes);
+app.route("/api/v1/billing", billingRoutes);
 
 // Customer-facing tracking: a fully public, anonymous lookup by Order
 // Number — no accounts (the old login/registration system was decommissioned,
@@ -85,5 +89,11 @@ export default {
         })
         .catch((err) => console.error("anomaly scan failed", err)),
     );
+    // Independent of the jobs above (it can run for a couple of minutes): a
+    // failure or slow tick here must never hold up the midnight release.
+    ctx.waitUntil(runEasyPostLabelSearchJob(db, env.EASYPOST_API_KEY).catch((err) => console.error("label search failed", err)));
+    // Every other day, read-only against Odoo: links orders to their invoices and
+    // sets Invoice = Yes (see worker/jobs/odooInvoiceSync.ts).
+    ctx.waitUntil(runOdooInvoiceSyncJob(db, env.DB, env).catch((err) => console.error("odoo invoice sync failed", err)));
   },
 } satisfies ExportedHandler<AppEnv["Bindings"]>;

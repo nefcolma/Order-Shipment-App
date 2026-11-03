@@ -22,6 +22,8 @@ interface SyncResult {
   created: number;
   updated: number;
   needsReview: number;
+  orderLinks: number;
+  flaggedYes: number;
   pageLimitReached: boolean;
 }
 
@@ -113,6 +115,7 @@ export default function InvoicesPage() {
   const [syncing, setSyncing] = useState(false);
   const [syncResult, setSyncResult] = useState<SyncResult | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncWait, setSyncWait] = useState<string | null>(null); // "Odoo was just checked…" legend
 
   function load() {
     setLoadError(false);
@@ -129,13 +132,15 @@ export default function InvoicesPage() {
   async function sync() {
     setSyncing(true);
     setSyncError(null);
+    setSyncWait(null);
     setSyncResult(null);
     try {
       const result = await api.post<SyncResult>("/invoices/sync");
       setSyncResult(result);
       load();
     } catch (err) {
-      setSyncError(err instanceof ApiError ? err.message : "Could not sync invoices from Odoo.");
+      if (err instanceof ApiError && err.status === 429) setSyncWait(err.message);
+      else setSyncError(err instanceof ApiError ? err.message : "Could not sync invoices from Odoo.");
     } finally {
       setSyncing(false);
     }
@@ -157,9 +162,12 @@ export default function InvoicesPage() {
         <div className="banner banner-success">
           Checked {syncResult.checked} invoice(s) — {syncResult.created} new, {syncResult.updated} updated,{" "}
           {syncResult.needsReview} need manual review.
+          {" "}
+          {syncResult.orderLinks} order(s) linked to their invoice; Invoice set to Yes on {syncResult.flaggedYes} order(s).
           {syncResult.pageLimitReached && " (Stopped at the page limit — some invoices may not have been checked.)"}
         </div>
       )}
+      {syncWait && <div className="banner banner-warning">{syncWait}</div>}
       {syncError && <div className="error-state">{syncError}</div>}
 
       {loadError && (

@@ -11,8 +11,11 @@ const ATTEMPT_WINDOW_MINUTES = 15;
 
 export const authRoutes = new Hono<AppEnv>();
 
-function publicUser(user: { id: string; name: string; email: string; role: string }) {
-  return { id: user.id, name: user.name, email: user.email, role: user.role };
+function publicUser(user: { id: string; name: string; email: string; role: string; access_profile?: string | null }) {
+  // accessProfile is null for everyone except the restricted Billing profile
+  // (migration 0022); the frontend uses it to trim the sidebar and routes —
+  // the real enforcement is server-side in requireAuth.
+  return { id: user.id, name: user.name, email: user.email, role: user.role, accessProfile: user.access_profile ?? null };
 }
 
 // Only usable when zero users exist — creates the first ADMIN account, then

@@ -2,6 +2,8 @@ import { useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import { api, ApiError } from "../lib/api";
+import PasswordInput from "../components/PasswordInput";
+import ThemeToggle from "../components/ThemeToggle";
 
 export default function LoginPage() {
   const { login } = useAuth();
@@ -44,6 +46,9 @@ export default function LoginPage() {
 
   return (
     <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--color-bg)" }}>
+      <div className="theme-corner">
+        <ThemeToggle />
+      </div>
       <div className="card" style={{ width: "24rem" }}>
         <h1 style={{ fontSize: "1.5rem", marginBottom: "0.25rem" }}>Smart Cremation</h1>
         <p className="ui-label" style={{ marginBottom: "1.5rem" }}>Order Management &amp; Shipment App</p>
@@ -58,7 +63,7 @@ export default function LoginPage() {
             </div>
             <div className="field">
               <label htmlFor="password">Password</label>
-              <input id="password" type="password" required value={password} onChange={(e) => setPassword(e.target.value)} />
+              <PasswordInput id="password" required value={password} onChange={(e) => setPassword(e.target.value)} />
             </div>
             <button type="submit" className="btn btn-primary" style={{ width: "100%" }} disabled={loading}>
               {loading ? "Signing in…" : "Sign in"}
@@ -92,9 +97,8 @@ export default function LoginPage() {
             </div>
             <div className="field">
               <label htmlFor="register-password">Password (min 12 characters)</label>
-              <input
+              <PasswordInput
                 id="register-password"
-                type="password"
                 required
                 minLength={12}
                 value={password}

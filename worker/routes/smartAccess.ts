@@ -4,8 +4,10 @@ import { getDb } from "../db/client";
 import { recordAudit } from "../lib/audit";
 import { timingSafeEqualStr } from "../lib/easypostWebhook";
 import { createSmartAccessSession, destroySmartAccessSession, isValidSmartAccessSession } from "../lib/smartAccessSessions";
-import { getCachedDashboardPayload } from "./dashboard";
-import { buildForShippingPayload, buildShippedPayload, buildTrackingPayload, buildRemovedCancelledPayload, buildLocatePayload, parseDashboardFilters } from "./shipmentsDashboard";
+import { getCachedDashboardPayload, computeUrnsShippedInRange, DATE_KEY_RE } from "./dashboard";
+import { buildForShippingForRequest, buildShippedForRequest, buildTrackingPayload, buildRemovedCancelledPage, buildLocatePayload, parseDashboardFilters } from "./shipmentsDashboard";
+import { parseForShippingPaging } from "../lib/forShippingPaging";
+import { parseRemovedCancelledPaging, parseShippedPaging } from "../lib/listPaging";
 import { SMART_ACCESS_SESSION_COOKIE, requireSmartAccess, type SmartAccessAppEnv } from "../middleware/smartAccess";
 
 const MAX_FAILED_ATTEMPTS = 10;
@@ -110,12 +112,38 @@ smartAccessRoutes.get("/me", async (c) => {
 
 smartAccessRoutes.use("/data/*", requireSmartAccess);
 smartAccessRoutes.get("/data/dashboard", async (c) => c.json(await getCachedDashboardPayload(getDb(c.env.DB))));
-smartAccessRoutes.get("/data/shipments-dashboard/for-shipping", async (c) => c.json(await buildForShippingPayload(getDb(c.env.DB), parseDashboardFilters(c))));
-smartAccessRoutes.get("/data/shipments-dashboard/shipped", async (c) => c.json(await buildShippedPayload(getDb(c.env.DB), parseDashboardFilters(c))));
+// The For Shipping list loads in pages as the person scrolls (see worker/lib/forShippingPaging.ts) — same
+// parameters and answer as the staff route, minus the name-conflict data this read-only realm never gets.
+smartAccessRoutes.get("/data/shipments-dashboard/for-shipping", async (c) => {
+  const paging = parseForShippingPaging(c.req.query());
+  if ("error" in paging) return c.json({ error: "INVALID_INPUT", message: paging.error }, 400);
+  return c.json(await buildForShippingForRequest(getDb(c.env.DB), parseDashboardFilters(c), paging));
+});
+// Shipped and Removed/Cancelled page the same way (worker/lib/listPaging.ts, 2026-10-30).
+smartAccessRoutes.get("/data/shipments-dashboard/shipped", async (c) => {
+  const paging = parseShippedPaging(c.req.query());
+  if ("error" in paging) return c.json({ error: "INVALID_INPUT", message: paging.error }, 400);
+  return c.json(await buildShippedForRequest(getDb(c.env.DB), parseDashboardFilters(c), paging));
+});
 smartAccessRoutes.get("/data/shipments-dashboard/tracking", async (c) => c.json(await buildTrackingPayload(getDb(c.env.DB))));
-smartAccessRoutes.get("/data/shipments-dashboard/removed-cancelled", async (c) => c.json(await buildRemovedCancelledPayload(getDb(c.env.DB), parseDashboardFilters(c))));
+smartAccessRoutes.get("/data/shipments-dashboard/removed-cancelled", async (c) => {
+  const paging = parseRemovedCancelledPaging(c.req.query());
+  if ("error" in paging) return c.json({ error: "INVALID_INPUT", message: paging.error }, 400);
+  return c.json(await buildRemovedCancelledPage(getDb(c.env.DB), parseDashboardFilters(c), paging));
+});
 smartAccessRoutes.get("/data/shipments-dashboard/locate", async (c) => {
   const q = (c.req.query("q") ?? "").trim();
   if (!q) return c.json({ forShipping: false, shipped: false, removedCancelled: false });
   return c.json(await buildLocatePayload(getDb(c.env.DB), q));
+});
+smartAccessRoutes.get("/data/dashboard/urns-shipped", async (c) => {
+  const start = c.req.query("start");
+  const end = c.req.query("end");
+  if (!start || !end || !DATE_KEY_RE.test(start) || !DATE_KEY_RE.test(end)) {
+    return c.json({ error: "INVALID_INPUT", message: "start and end query params (YYYY-MM-DD) are required." }, 400);
+  }
+  if (start > end) {
+    return c.json({ error: "INVALID_INPUT", message: "start must not be after end." }, 400);
+  }
+  return c.json(await computeUrnsShippedInRange(getDb(c.env.DB), start, end));
 });
