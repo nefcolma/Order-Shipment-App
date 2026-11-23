@@ -5,6 +5,7 @@ import StatusBadge from "../../components/StatusBadge";
 import OldShipmentStatus from "../../components/OldShipmentStatus";
 import PartialOrEditedLegend from "../../components/PartialOrEditedLegend";
 import { isPartialOrEdited } from "../../lib/rowFlags";
+import { CheckLabelNameLegend, CheckLabelNameTag } from "../../components/EditRecipientName";
 import DaysBeforeShipping from "../../components/DaysBeforeShipping";
 import { PRIMARY_STATES, type PrimaryState } from "../../lib/primaryStates";
 import { formatDateMMDDYYYY } from "../../lib/dateFormat";
@@ -272,6 +273,7 @@ interface ForShippingRow extends CommonOrderFields {
   forShippingToday: "Yes" | "Not Yet";
   isSplitShipment: boolean;
   address_edited_at: string | null;
+  recipient_name_edited_at: string | null;
   hold_override_days: number | null;
   hold_override_reason: string | null;
 }
@@ -293,6 +295,7 @@ interface ShippedRow extends CommonOrderFields {
   sync_flag: "NEW" | "UPDATED" | null;
   isSplitShipment: boolean;
   address_edited_at: string | null;
+  recipient_name_edited_at: string | null;
   // UNKNOWN at EasyPost for 150+ days: shown as "Old shipment" (see worker/lib/oldShipments.ts).
   isOldShipment: boolean;
 }
@@ -307,6 +310,7 @@ interface RemovedCancelledRow extends CommonOrderFields {
   daysBeforeShipping: number;
   forShippingToday: "Yes" | "Not Yet";
   address_edited_at: string | null;
+  recipient_name_edited_at: string | null;
 }
 
 function Loading() {
@@ -679,6 +683,13 @@ export default function SmartAccessShipmentsDashboardPage() {
               (activeTab === "removed-cancelled" && (filteredRemovedCancelled ?? []).some(isPartialOrEdited))
             }
           />
+          <CheckLabelNameLegend
+            show={
+              (activeTab === "for-shipping" && (filteredForShipping ?? []).some((r) => Boolean(r.recipient_name_edited_at))) ||
+              (activeTab === "shipped" && (filteredShipped ?? []).some((r) => Boolean(r.recipient_name_edited_at))) ||
+              (activeTab === "removed-cancelled" && (filteredRemovedCancelled ?? []).some((r) => Boolean(r.recipient_name_edited_at)))
+            }
+          />
         </div>
       )}
     </div>
@@ -711,7 +722,10 @@ function ForShippingTable({ rows }: { rows: ForShippingRow[] | null }) {
         {rows.map((r) => (
           <tr key={r.id} className={isPartialOrEdited(r) ? "row-partial-or-edited" : undefined}>
             <td>{r.contract_number}</td>
-            <td>{r.shipToName}</td>
+            <td>
+              {r.shipToName}
+              <CheckLabelNameTag editedAt={r.recipient_name_edited_at} />
+            </td>
             <td>{r.sale_date ? formatDateMMDDYYYY(r.sale_date) : "—"}</td>
             <td>{formatDateMMDDYYYY(r.eligible_ship_at)}</td>
             <td><DaysBeforeShipping value={r.daysBeforeShipping} /></td>
@@ -776,7 +790,10 @@ function ShippedTable({ rows }: { rows: ShippedRow[] | null }) {
               )}
               {r.contract_number}
             </td>
-            <td>{r.shipToName}</td>
+            <td>
+              {r.shipToName}
+              <CheckLabelNameTag editedAt={r.recipient_name_edited_at} />
+            </td>
             <td>{r.sale_date ? formatDateMMDDYYYY(r.sale_date) : "—"}</td>
             <td>{r.label_created_at ? formatDateMMDDYYYY(r.label_created_at) : "—"}</td>
             <td>{r.primary_street_address ?? "—"}</td>
@@ -827,7 +844,10 @@ function RemovedCancelledTable({ rows }: { rows: RemovedCancelledRow[] | null })
         {rows.map((r) => (
           <tr key={r.id} className={isPartialOrEdited(r) ? "row-partial-or-edited" : undefined}>
             <td>{r.contract_number}</td>
-            <td>{r.shipToName}</td>
+            <td>
+              {r.shipToName}
+              <CheckLabelNameTag editedAt={r.recipient_name_edited_at} />
+            </td>
             <td>{r.sale_date ? formatDateMMDDYYYY(r.sale_date) : "—"}</td>
             <td>{formatDateMMDDYYYY(r.eligible_ship_at)}</td>
             <td><DaysBeforeShipping value={r.daysBeforeShipping} /></td>

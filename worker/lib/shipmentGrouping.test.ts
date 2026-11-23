@@ -37,8 +37,8 @@ describe("groupOrdersForShipping (2026-09-14: address + order date only, no name
   });
 
   it("does NOT combine the same last name at different addresses (2026-09-14: a shared surname alone never implies a combined shipment — e.g. the same funeral-home staff member entering orders for different branches)", () => {
-    const a = makeOrder({ purchaser_name: "Smith, Alice", city: "Springfield" });
-    const b = makeOrder({ purchaser_name: "Smith, Bob", city: "Shelbyville" });
+    const a = makeOrder({ purchaser_name: "Smith, Alice", primary_street_address: "1 Main St" });
+    const b = makeOrder({ purchaser_name: "Smith, Bob", primary_street_address: "9 Oak Ave" });
     const result = groupOrdersForShipping([a, b]);
     expect(result.every((r) => r.isCombined)).toBe(false);
   });
@@ -279,5 +279,33 @@ describe("sameDayShipments", () => {
     const undated = { id: "u", label_created_at: null };
     expect(sameDayShipments({ label_created_at: "2026-10-06T12:00:00.000Z" }, [undated])).toEqual([undated]);
     expect(sameDayShipments({ label_created_at: null }, [original, resend])).toEqual([original, resend]);
+  });
+});
+
+describe("normalizeAddress — the same house written two ways (2026-11-23)", () => {
+  it("combines the same street + ZIP even when one order names a neighborhood instead of the city (real case 8502000156986/987)", () => {
+    const jessie = makeOrder({ primary_street_address: "4469 Wawona St", city: "Glassell", state: "CA", zip: "90065", sale_date: "2026-10-30" });
+    const lourdes = makeOrder({ primary_street_address: "4469 Wawona St", city: "Los Angeles", state: "CA", zip: "90065", sale_date: "2026-10-30" });
+    expect(groupOrdersForShipping([jessie, lourdes]).every((r) => r.isCombined)).toBe(true);
+  });
+
+  it("ignores periods and commas in the street (P.O. Box 222 = PO Box 222)", () => {
+    const a = makeOrder({ primary_street_address: "P.O. Box 222", zip: "95601" });
+    const b = makeOrder({ primary_street_address: "PO Box 222", zip: "95601" });
+    expect(groupOrdersForShipping([a, b]).every((r) => r.isCombined)).toBe(true);
+  });
+
+  it("still separates the same street in different ZIP codes", () => {
+    const a = makeOrder({ primary_street_address: "611 W Birch St", zip: "98584" });
+    const b = makeOrder({ primary_street_address: "611 W Birch St", zip: "98501" });
+    expect(groupOrdersForShipping([a, b]).every((r) => r.isCombined)).toBe(false);
+  });
+
+  it("uses the city when a ZIP is missing, so different towns stay apart", () => {
+    const a = makeOrder({ primary_street_address: "1 Main St", city: "Springfield", zip: null });
+    const b = makeOrder({ primary_street_address: "1 Main St", city: "Shelbyville", zip: null });
+    expect(groupOrdersForShipping([a, b]).every((r) => r.isCombined)).toBe(false);
+    const c = makeOrder({ primary_street_address: "1 Main St.", city: "Springfield", zip: null });
+    expect(groupOrdersForShipping([a, c]).every((r) => r.isCombined)).toBe(true);
   });
 });

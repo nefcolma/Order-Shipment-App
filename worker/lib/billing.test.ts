@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildInvoiceLines,
+  formatBillingAddress,
   customerNameFor,
   dueDateFor,
   firstBillingWeekEnd,
@@ -128,6 +129,32 @@ describe("buildInvoiceLines details", () => {
       "ORDER_ITEM:837130000001 - 10/09/2026:QR code (Legacy)",
       "SHIPPING:Shipping Fee:Shipping",
     ]);
+  });
+
+  it("prints the delivery address under the order's first line only", () => {
+    const lines = buildInvoiceLines(
+      [order({ category: "LEGACY", contractNumber: "8371000555555", labelDate: "2026-10-15", isPoBox: true, address: "PO Box 93, Black Diamond, WA 98010" })],
+      FEES,
+    );
+    const items = lines.filter((l) => l.kind === "ORDER_ITEM").map((l) => l.description);
+    expect(items).toEqual([
+      "8371000555555 - 10/15/2026\nPO Box 93, Black Diamond, WA 98010",
+      "8371000555555 - 10/15/2026",
+      "8371000555555 - 10/15/2026",
+    ]);
+    // The address never changes what is billed.
+    expect(sumLines(lines)).toBe(sumLines(buildInvoiceLines([order({ category: "LEGACY", isPoBox: true })], FEES)));
+  });
+
+  it("an urn-only order carries the address on its Urn line", () => {
+    const lines = buildInvoiceLines([order({ category: "SMART", contractNumber: "8371000555556", isUrnOnly: true, address: "1 Main St, Austin, TX 78701" })], FEES);
+    expect(lines.filter((l) => l.kind === "ORDER_ITEM").map((l) => l.description)).toEqual(["8371000555556 - 10/15/2026\n1 Main St, Austin, TX 78701"]);
+  });
+
+  it("formats the address on one line, leaving out the Legacy Link marker", () => {
+    expect(formatBillingAddress("  6701 Chester Ave,  Apt 43 ", "Legacy Link", "Los Angeles", "CA", "90001")).toBe("6701 Chester Ave, Apt 43, Los Angeles, CA 90001");
+    expect(formatBillingAddress("10 Elm St", "Unit 4", "Reno", "NV", null)).toBe("10 Elm St, Unit 4, Reno, NV");
+    expect(formatBillingAddress(null, null, null, null, null)).toBeNull();
   });
 
   it("adds a PO Box line per PO Box order", () => {

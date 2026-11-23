@@ -67,6 +67,8 @@ describe("isAllowedForBillingProfile", () => {
     expect(ok("PATCH", "/api/v1/orders/abc/eligible-ship-date")).toBe(false);
     // Editing a delivery address (2026-10-30) is a full-staff action: the Billing profile may not.
     expect(ok("PATCH", "/api/v1/orders/abc/address")).toBe(false);
+    // So is editing the recipient name (2026-11-09).
+    expect(ok("PATCH", "/api/v1/orders/abc/recipient-name")).toBe(false);
     expect(ok("POST", "/api/v1/orders/abc/name-conflicts/x/resolve")).toBe(false);
     expect(ok("POST", "/api/v1/shipping-batches")).toBe(false);
     expect(ok("GET", "/api/v1/dashboard")).toBe(false);

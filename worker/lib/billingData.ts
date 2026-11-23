@@ -5,6 +5,7 @@ import { groupOrdersForShipping } from "./shipmentGrouping";
 import {
   BILLING_GO_LIVE_DATE,
   addDays,
+  formatBillingAddress,
   isPoBoxAddress,
   isUrnOnlyRemark,
   locationCodeFor,
@@ -174,6 +175,7 @@ export async function loadBillableOrders(
       labelDate: dateKeyInZone(new Date(r.label_created_at!)),
       isCombined,
       isPoBox: isPoBoxAddress(r.primary_street_address, r.secondary_address),
+      address: formatBillingAddress(r.primary_street_address, r.secondary_address, r.city, r.state, r.zip),
       isUrnOnly: isUrnOnlyRemark(r.shipment_remarks ?? r.special_comments),
     });
   }

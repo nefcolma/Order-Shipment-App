@@ -1,0 +1,11 @@
+-- When an order's shipping recipient name was last changed inside the app (2026-11-09).
+--
+-- Set by the edit-name dialog (PATCH /orders/:id/recipient-name) and when a name/address review applies an uploaded
+-- name that changes the shipping recipient. NULL means "never edited here", which is every existing order — nothing
+-- is backfilled on purpose.
+--
+-- The Shipments tables highlight the row (the same burgundy as an edited address) and put a "Check label name" tag
+-- under the name, so Logistics checks that the shipping label carries the new name — a label bought before the edit
+-- still shows the old one. The Audit Log keeps the before/after name and the reason; this column only records that it
+-- was edited, and when.
+ALTER TABLE orders ADD COLUMN recipient_name_edited_at TEXT;

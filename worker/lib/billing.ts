@@ -70,6 +70,8 @@ export interface BillableOrder {
   isCombined: boolean;
   isPoBox: boolean;
   isUrnOnly: boolean;
+  /** Delivery address on one line (formatBillingAddress); printed under the order so PO Box orders can be spotted. */
+  address?: string | null;
 }
 
 export function round2(n: number): number {
@@ -108,6 +110,24 @@ export function customerNameFor(locationCode: string): string {
  */
 export function isUrnOnlyRemark(remarks: string | null | undefined): boolean {
   return /^\s*(?:1\s*x?\s*)?urn(?:\s+only)?\s*[.!]?\s*$/i.test(remarks ?? "");
+}
+
+/**
+ * The delivery address on one line for an invoice: "Street, Unit, City, ST 12345". The secondary line is kept only
+ * when it is a real one — Legacy orders carry the literal "Legacy Link" there (a CET convention, not an address).
+ */
+export function formatBillingAddress(
+  street: string | null | undefined,
+  secondary: string | null | undefined,
+  city: string | null | undefined,
+  state: string | null | undefined,
+  zip: string | null | undefined,
+): string | null {
+  const clean = (v: string | null | undefined) => (v ?? "").replace(/\s+/g, " ").trim();
+  const second = clean(secondary);
+  const parts = [clean(street), /^legacy link$/i.test(second) ? "" : second, clean(city), [clean(state), clean(zip)].filter(Boolean).join(" ")];
+  const text = parts.filter(Boolean).join(", ");
+  return text || null;
 }
 
 export function isPoBoxAddress(street: string | null | undefined, secondary?: string | null): boolean {
@@ -170,13 +190,18 @@ export function buildInvoiceLines(orders: BillableOrder[], fees: FeeSchedule): I
 
   for (const o of sorted) {
     const label = `${o.contractNumber} - ${formatUsDate(o.labelDate)}`;
-    if (!o.isUrnOnly) {
-      lines.push(line({ kind: "ORDER_ITEM", description: label, productLabel: "Prepaid", quantity: 1, unitPrice: fees.prepaid, orderId: o.orderId }));
-    }
-    lines.push(line({ kind: "ORDER_ITEM", description: label, productLabel: "Urn", quantity: 1, unitPrice: fees.urn, orderId: o.orderId }));
-    if (o.category === "LEGACY") {
-      lines.push(line({ kind: "ORDER_ITEM", description: label, productLabel: "QR code (Legacy)", quantity: 1, unitPrice: fees.qr, orderId: o.orderId }));
-    }
+    // The delivery address goes on the order's FIRST line only (2026-11-12, explicit request): Billing needs to see
+    // which orders go to a PO Box, and repeating it on the Urn / QR lines would only add noise.
+    const firstLabel = o.address ? `${label}\n${o.address}` : label;
+    const items: Array<{ productLabel: string; unitPrice: number }> = [];
+    if (!o.isUrnOnly) items.push({ productLabel: "Prepaid", unitPrice: fees.prepaid });
+    items.push({ productLabel: "Urn", unitPrice: fees.urn });
+    if (o.category === "LEGACY") items.push({ productLabel: "QR code (Legacy)", unitPrice: fees.qr });
+    items.forEach((item, i) => {
+      lines.push(
+        line({ kind: "ORDER_ITEM", description: i === 0 ? firstLabel : label, productLabel: item.productLabel, quantity: 1, unitPrice: item.unitPrice, orderId: o.orderId }),
+      );
+    });
   }
 
   for (const o of sorted) {

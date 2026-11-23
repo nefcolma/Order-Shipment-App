@@ -1411,3 +1411,23 @@ textarea.cell-input {
 .sidebar-footer .theme-toggle-btn {
   flex: 1;
 }
+
+/* "Check label name" (2026-11-09): the recipient name of this order was edited in the app, so Logistics must check
+   that the shipping label shows the new name. Blue so it reads apart from the amber "Review differences" and the
+   burgundy row highlight. */
+.label-check-tag {
+  display: inline-block;
+  margin-top: 0.2rem;
+  padding: 0.05rem 0.45rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--tone-blue-fg);
+  background: var(--tone-blue-bg);
+  border: 1px solid var(--tone-blue-border);
+  border-radius: 999px;
+}
+.table-legend .label-check-tag {
+  margin-top: 0;
+  flex: none;
+}

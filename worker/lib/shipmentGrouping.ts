@@ -1,11 +1,29 @@
 import type { Order } from "../db/types";
 import { dateKeyInZone } from "./centralTime";
 
+/**
+ * The "same delivery address" key used for Combined pairs and label matching.
+ *
+ * When the ZIP is known, the city is left out (2026-11-23): the same house is
+ * often written with a neighborhood or a reservation name instead of the city
+ * ("4469 Wawona St, Glassell 90065" vs "…, Los Angeles 90065"; "611 W Birch St,
+ * Skokomish Nation 98584" vs "…, Shelton 98584"), and both pairs came out
+ * Individual although they shipped in one box. Street + ZIP already pins the
+ * house down. Without a ZIP (old Masterlist-recovered orders) the city is still
+ * needed. Periods and commas in the street are ignored ("P.O. Box 222" =
+ * "PO Box 222", "W. Farlington St" = "W Farlington St").
+ */
 export function normalizeAddress(order: Pick<Order, "primary_street_address" | "city" | "state" | "zip">): string {
-  const street = (order.primary_street_address ?? "").trim().toUpperCase().replace(/\s+/g, " ");
-  const city = (order.city ?? "").trim().toUpperCase();
+  const street = (order.primary_street_address ?? "")
+    .toUpperCase()
+    .replace(/\./g, "")
+    .replace(/,/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   const zip5 = (order.zip ?? "").trim().slice(0, 5);
-  return `${street}|${city}|${order.state}|${zip5}`;
+  if (zip5) return `${street}|${order.state}|${zip5}`;
+  const city = (order.city ?? "").trim().toUpperCase();
+  return `${street}|${city}|${order.state}|`;
 }
 
 /**

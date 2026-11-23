@@ -7,6 +7,7 @@
  *    legitimately shows up in both tabs at once. Without this note that reads as a duplicate or a bug.
  *  - Edited address. The order's delivery address was changed inside the app after it was loaded, so what staff are
  *    about to ship to is not what the order came in with (2026-10-30, explicit request: same colour and legend).
+ *  - Edited recipient name (2026-11-09): same colour; the row also carries a "Check label name" tag with its own legend.
  *
  * Renders only when at least one such row is on screen.
  */
@@ -17,7 +18,8 @@ export default function PartialOrEditedLegend({ show }: { show: boolean }) {
       <span className="legend-swatch" aria-hidden="true" />
       <span>
         Partial shipment or edited address — part of this order has already shipped while another part is still pending
-        (so it appears under both For Shipping and Shipped), or its delivery address was changed after the order was loaded.
+        (so it appears under both For Shipping and Shipped), or its delivery address or recipient name was changed after the
+        order was loaded.
       </span>
     </div>
   );

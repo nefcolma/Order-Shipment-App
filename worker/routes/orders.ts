@@ -21,6 +21,7 @@ import { shipToName } from "./shipmentsDashboard";
 import { applyTrackingNumberToShipment } from "./shipments";
 import { addressesDiffer, incomingMatchesExisting, parseIncoming } from "../lib/nameConflicts";
 import { validateAddressEdit } from "../lib/addressEdit";
+import { validateRecipientNameEdit } from "../lib/recipientNameEdit";
 import { findActiveInvoiceForOrder, describeInvoice } from "../lib/billingGuards";
 import { requireAuth, requireRole, type AppEnv } from "../middleware/auth";
 import { runAtomicBatch } from "../db/batch";
@@ -1108,6 +1109,8 @@ ordersRoutes.post("/:orderId/name-conflicts/:issueId/resolve", async (c) => {
       }
     : {};
   const changes = { ...nameChanges, ...addressChanges };
+  const recipientNameChanged =
+    nameDiffers && (incoming.shippingRecipientName ?? "").trim() !== (order.shipping_recipient_name ?? "").trim();
   const previous = Object.fromEntries(
     Object.keys(changes).map((k) => [k, (order as unknown as Record<string, unknown>)[k]]),
   );
@@ -1118,9 +1121,15 @@ ordersRoutes.post("/:orderId/name-conflicts/:issueId/resolve", async (c) => {
       ? [
           db
             .updateTable("orders")
-            // Applying an uploaded delivery address counts as an edited address too (row highlight, migration 0025);
-            // a name-only change doesn't. Kept out of `changes` so the audit values still list only the order's own fields.
-            .set({ ...changes, updated_at: nowIso, ...(addressDiffers ? { address_edited_at: nowIso } : {}) })
+            // Applying an uploaded delivery address counts as an edited address (row highlight, migration 0025), and
+            // an uploaded name that changes the shipping recipient counts as an edited name (migration 0026 — Logistics
+            // must check the label). Kept out of `changes` so the audit values still list only the order's own fields.
+            .set({
+              ...changes,
+              updated_at: nowIso,
+              ...(addressDiffers ? { address_edited_at: nowIso } : {}),
+              ...(recipientNameChanged ? { recipient_name_edited_at: nowIso } : {}),
+            })
             .where("id", "=", orderId)
             .compile(),
         ]
@@ -1336,6 +1345,70 @@ ordersRoutes.patch("/:orderId/address", async (c) => {
     ok: true,
     changedFields: checked.changedFields,
     order: { id: orderId, ...checked.next, state: order.state, updated_at: nowIso },
+  });
+});
+
+/**
+ * Edit the shipping recipient name of an order already loaded into the app (2026-11-09) — a customer can ask
+ * Logistics to address the package to someone else. Same rules as the address edit above: any authenticated staff,
+ * a REASON is required, and the change and its Audit Log entry (name before and after) go in one atomic batch.
+ *
+ * Only `shipping_recipient_name` changes (the "Ship To - Name" and the reports' Delivery Address/Name); purchaser and
+ * beneficiary stay as the CET file had them. Refused while the order is reserved in a shipping batch (its report was
+ * generated with the old name — void it first) and while deleted/cancelled. A shipped order CAN be edited: it corrects
+ * our record, and the "Check label name" tag tells Logistics that the label bought earlier still has the old name.
+ */
+ordersRoutes.patch("/:orderId/recipient-name", async (c) => {
+  const db = getDb(c.env.DB);
+  const orderId = c.req.param("orderId");
+  if (!orderId) return c.json({ error: "INVALID_INPUT" }, 400);
+
+  const order = await db.selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirst();
+  if (!order) return c.json({ error: "NOT_FOUND", message: "That order doesn't exist." }, 404);
+  if (order.deleted_at) {
+    return c.json({ error: "INVALID_STATE", message: "This order was deleted or cancelled — restore it first to edit its name." }, 409);
+  }
+  if (order.order_status === "BATCHED") {
+    return c.json(
+      { error: "INVALID_STATE", message: "This order is already reserved in a shipping batch — void the batch first (its report was generated with the old name)." },
+      409,
+    );
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const checked = validateRecipientNameEdit(body ?? {}, order.shipping_recipient_name);
+  if (!checked.ok) return c.json({ error: "INVALID_INPUT", message: checked.message }, 400);
+
+  const user = c.get("user");
+  const nowIso = new Date().toISOString();
+
+  await runAtomicBatch(c.env.DB, [
+    // recipient_name_edited_at highlights the row and shows the "Check label name" tag (migration 0026).
+    db
+      .updateTable("orders")
+      .set({ shipping_recipient_name: checked.name, updated_at: nowIso, recipient_name_edited_at: nowIso })
+      .where("id", "=", orderId)
+      .compile(),
+    compileAuditInsert(db, {
+      userId: user.id,
+      action: "ORDER_RECIPIENT_NAME_EDITED",
+      entityType: "ORDER",
+      entityId: orderId,
+      previousValues: { orderNumber: order.contract_number, shipping_recipient_name: order.shipping_recipient_name },
+      newValues: { orderNumber: order.contract_number, shipping_recipient_name: checked.name },
+      reason: checked.reason,
+      correlationId: c.get("correlationId"),
+    }),
+  ]);
+
+  return c.json({
+    ok: true,
+    order: {
+      id: orderId,
+      shipping_recipient_name: checked.name,
+      shipToName: shipToName({ shipping_recipient_name: checked.name, category: order.category }),
+      updated_at: nowIso,
+    },
   });
 });
 

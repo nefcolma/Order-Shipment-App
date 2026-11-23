@@ -6,6 +6,7 @@ import PartialOrEditedLegend from "../components/PartialOrEditedLegend";
 import NameConflictLegend from "../components/NameConflictLegend";
 import { isPartialOrEdited } from "../lib/rowFlags";
 import ShipToNameCell, { type NameConflictInfo } from "../components/NameConflictReview";
+import { CheckLabelNameLegend } from "../components/EditRecipientName";
 import { useAuth } from "../context/AuthContext";
 import { forShippingDisplayStatus } from "../lib/forShippingStatus";
 import DaysBeforeShipping from "../components/DaysBeforeShipping";
@@ -31,6 +32,8 @@ const TABS: { key: TabKey; label: string }[] = [
 // user's own internal tracking workbook columns.
 interface CommonOrderFields {
   shipToName: string;
+  // The stored name without the Legacy_ prefix — what the edit-name dialog starts with (always sent by the API).
+  shipping_recipient_name: string;
   primary_street_address: string | null;
   city: string | null;
   state: string;
@@ -45,8 +48,13 @@ interface CommonOrderFields {
   nameConflicts?: NameConflictInfo[];
 }
 
-/** Row highlight classes: amber when a name needs review, burgundy when partially shipped or its address was edited. */
-function rowHighlightClass(r: { isSplitShipment?: boolean; address_edited_at?: string | null; nameConflicts?: NameConflictInfo[] }): string | undefined {
+/** Row highlight classes: amber when a name needs review, burgundy when partially shipped or its address or name was edited. */
+function rowHighlightClass(r: {
+  isSplitShipment?: boolean;
+  address_edited_at?: string | null;
+  recipient_name_edited_at?: string | null;
+  nameConflicts?: NameConflictInfo[];
+}): string | undefined {
   const classes: string[] = [];
   if (isPartialOrEdited(r)) classes.push("row-partial-or-edited");
   if ((r.nameConflicts?.length ?? 0) > 0) classes.push("row-name-conflict");
@@ -299,6 +307,7 @@ interface ForShippingRow extends CommonOrderFields {
   isSplitShipment: boolean;
   // When the delivery address was last edited in the app (highlights the row) — null if never.
   address_edited_at: string | null;
+  recipient_name_edited_at: string | null;
   hold_override_days: number | null;
   hold_override_reason: string | null;
 }
@@ -419,6 +428,7 @@ interface ShippedRow extends CommonOrderFields {
   order_status: string;
   isSplitShipment: boolean;
   address_edited_at: string | null;
+  recipient_name_edited_at: string | null;
   // UNKNOWN at EasyPost for 150+ days: shown as "Old shipment" (see worker/lib/oldShipments.ts).
   isOldShipment: boolean;
 }
@@ -433,6 +443,7 @@ interface RemovedCancelledRow extends CommonOrderFields {
   daysBeforeShipping: number;
   forShippingToday: "Yes" | "Not Yet";
   address_edited_at: string | null;
+  recipient_name_edited_at: string | null;
   // True only for the "Cancel" button's soft-cancelled source — a plain
   // CANCELED status or a RETURN_TO_SENDER shipment has no clean "restore"
   // semantic and never gets this.
@@ -1528,6 +1539,13 @@ export default function ShipmentsDashboardPage() {
               (activeTab === "removed-cancelled" && (filteredRemovedCancelled ?? []).some(isPartialOrEdited))
             }
           />
+          <CheckLabelNameLegend
+            show={
+              (activeTab === "for-shipping" && (filteredForShipping ?? []).some((r) => Boolean(r.recipient_name_edited_at))) ||
+              (activeTab === "shipped" && (filteredShipped ?? []).some((r) => Boolean(r.recipient_name_edited_at))) ||
+              (activeTab === "removed-cancelled" && (filteredRemovedCancelled ?? []).some((r) => Boolean(r.recipient_name_edited_at)))
+            }
+          />
           <NameConflictLegend
             show={
               (activeTab === "for-shipping" && (filteredForShipping ?? []).some((r) => (r.nameConflicts?.length ?? 0) > 0)) ||
@@ -2026,6 +2044,20 @@ function ForShippingTable({
                     currentAddress={currentAddressOf(r)}
                     conflicts={readOnly ? undefined : r.nameConflicts}
                     onResolved={onStatusChanged}
+                    nameEditedAt={r.recipient_name_edited_at}
+                    nameEdit={
+                      readOnly
+                        ? undefined
+                        : {
+                            orderId: r.id,
+                            contractNumber: r.contract_number,
+                            recipientName: r.shipping_recipient_name,
+                            isLegacy: r.category === "LEGACY",
+                            batched: r.order_status === "BATCHED",
+                            alreadyShipped: false,
+                            editedAt: r.recipient_name_edited_at,
+                          }
+                    }
                   />
                 </td>
                 <td>{r.sale_date ? formatDateMMDDYYYY(r.sale_date) : "—"}</td>
@@ -2241,6 +2273,20 @@ function ShippedTable({ rows, onChanged, restricted = false }: { rows: ShippedRo
                   currentAddress={currentAddressOf(r)}
                   conflicts={restricted ? undefined : r.nameConflicts}
                   onResolved={onChanged}
+                  nameEditedAt={r.recipient_name_edited_at}
+                  nameEdit={
+                    restricted
+                      ? undefined
+                      : {
+                          orderId: r.orderId,
+                          contractNumber: r.contract_number,
+                          recipientName: r.shipping_recipient_name,
+                          isLegacy: r.category === "LEGACY",
+                          batched: r.order_status === "BATCHED",
+                          alreadyShipped: true,
+                          editedAt: r.recipient_name_edited_at,
+                        }
+                  }
                 />
               </td>
               <td>{r.sale_date ? formatDateMMDDYYYY(r.sale_date) : "—"}</td>
@@ -2384,6 +2430,20 @@ function RemovedCancelledTable({ rows, onChanged, readOnly = false }: { rows: Re
                 currentAddress={currentAddressOf(r)}
                 conflicts={readOnly ? undefined : r.nameConflicts}
                 onResolved={onChanged}
+                nameEditedAt={r.recipient_name_edited_at}
+                nameEdit={
+                  readOnly || r.canRestore
+                    ? undefined
+                    : {
+                        orderId: r.id,
+                        contractNumber: r.contract_number,
+                        recipientName: r.shipping_recipient_name,
+                        isLegacy: r.category === "LEGACY",
+                        batched: r.order_status === "BATCHED",
+                        alreadyShipped: r.order_status === "RETURN_TO_SENDER",
+                        editedAt: r.recipient_name_edited_at,
+                      }
+                }
               />
             </td>
             <td>{r.sale_date ? formatDateMMDDYYYY(r.sale_date) : "—"}</td>

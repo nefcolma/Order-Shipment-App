@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { api, ApiError } from "../lib/api";
 import Modal from "./Modal";
+import { CheckLabelNameTag, EditRecipientNameButton, type EditableNameOrder } from "./EditRecipientName";
 
 /**
  * One open conflict: a later CET upload carried this order's Order Number with
@@ -20,10 +21,11 @@ export interface NameConflictInfo {
 }
 
 /**
- * "Ship To - Name" cell for the staff Shipments tables. Plain text for the
- * overwhelming majority of rows; when the order has an open conflict, a small
- * "Review differences" button opens a side-by-side comparison where staff
- * choose which record to keep.
+ * "Ship To - Name" cell for the staff Shipments tables: the name, a pencil to
+ * edit it (2026-11-09, staff only), a "Check label name" tag once it has been
+ * edited, and — when the order has an open conflict — a small "Review
+ * differences" button that opens a side-by-side comparison where staff choose
+ * which record to keep.
  *
  * Not used by the Smart Access mirror, which is read-only and is never sent
  * conflict data at all (see worker/routes/shipmentsDashboard.ts).
@@ -36,6 +38,8 @@ export default function ShipToNameCell({
   currentAddress,
   conflicts,
   onResolved,
+  nameEdit,
+  nameEditedAt,
 }: {
   orderId: string;
   name: string;
@@ -44,13 +48,25 @@ export default function ShipToNameCell({
   currentAddress: string;
   conflicts: NameConflictInfo[] | undefined;
   onResolved: () => void;
+  /** When given, a pencil next to the name opens the edit-name dialog (staff only; omitted for read-only rows). */
+  nameEdit?: EditableNameOrder;
+  /** Set when the recipient name was edited in the app — shows the "Check label name" tag. */
+  nameEditedAt?: string | null;
 }) {
   const [open, setOpen] = useState(false);
   const hasConflict = (conflicts?.length ?? 0) > 0;
 
   return (
     <>
-      {name}
+      {nameEdit ? (
+        <span className="row" style={{ flexWrap: "nowrap", gap: "0.35rem", alignItems: "flex-start" }}>
+          <span>{name}</span>
+          <EditRecipientNameButton order={nameEdit} onSaved={onResolved} />
+        </span>
+      ) : (
+        name
+      )}
+      <CheckLabelNameTag editedAt={nameEditedAt} />
       {hasConflict && (
         <div>
           <button

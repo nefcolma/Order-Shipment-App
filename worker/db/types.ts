@@ -204,6 +204,9 @@ export interface OrdersTable {
   // "edited address" row highlight on the Shipments tables. Generated<> for the same reason as the columns above: no
   // insert path has to know about it.
   address_edited_at: Generated<string | null>;
+  // Same idea for the shipping recipient name (migration 0026): set by the edit-name dialog and by a review that applies
+  // an uploaded name. Drives the same highlight plus a "Check label name" tag for Logistics.
+  recipient_name_edited_at: Generated<string | null>;
 
   created_at: Generated<ISODate>;
   updated_at: Generated<ISODate>;

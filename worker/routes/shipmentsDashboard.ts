@@ -576,6 +576,8 @@ export async function buildShippedPage(db: Kysely<Database>, filters: DashboardF
         "orders.combined_override",
         // Set when the delivery address was edited inside the app — highlights the row (migration 0025).
         "orders.address_edited_at",
+        // Set when the recipient name was edited inside the app — same highlight plus a "Check label name" tag (migration 0026).
+        "orders.recipient_name_edited_at",
         // Real Odoo invoice number, once matched (Invoices page, "Matched
         // Order" column) — a scalar subquery rather than a LEFT JOIN so an
         // order that somehow ended up with more than one invoice row
