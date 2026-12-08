@@ -4,7 +4,8 @@ import { getDb } from "../db/client";
 import { recordAudit } from "../lib/audit";
 import { getTracker, createTracker, listTrackersByCode, EasyPostError, type EasyPostTracker } from "../lib/easypost";
 import { pickOriginalTracker } from "../lib/historyRecovery";
-import { applyTrackerSnapshot } from "../lib/shipmentSync";
+import { applyTrackerSnapshot, propagateStatusToOrder } from "../lib/shipmentSync";
+import { normalizeEasyPostStatus } from "../lib/shipmentStatus";
 import { findCombinedSiblingShipments } from "../lib/combinedSiblings";
 import { findActiveInvoiceForShipment, describeInvoice } from "../lib/billingGuards";
 import { requireAuth, type AppEnv } from "../middleware/auth";
@@ -163,6 +164,17 @@ export async function applyTrackingNumberToShipment(
   auditAction: string,
   auditReason?: string,
 ): Promise<{ easypostRegistered: boolean; easypostError: string | null }> {
+  // A person typing a number decides it belongs to this order — that lifts an earlier "Clear & Revert" block on the
+  // same number (migration 0027), so automatic syncing treats it like any other label again.
+  const target = await db.selectFrom("shipments").select("order_id").where("id", "=", shipmentId).executeTakeFirst();
+  if (target) {
+    await db
+      .deleteFrom("shipment_link_exclusions")
+      .where("order_id", "=", target.order_id)
+      .where("tracking_number", "=", trackingNumber)
+      .execute();
+  }
+
   await db
     .updateTable("shipments")
     .set({ tracking_number: trackingNumber, carrier: carrier || null, updated_at: new Date().toISOString() })
@@ -198,6 +210,8 @@ export async function applyTrackingNumberToShipment(
         .execute();
       const reloaded = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirstOrThrow();
       await applyTrackerSnapshot(db, reloaded, tracker);
+      // If the shipment already had this status the snapshot changes nothing, so make sure the order follows it.
+      await propagateStatusToOrder(db, reloaded.order_id, normalizeEasyPostStatus(tracker.status), new Date().toISOString());
       easypostRegistered = true;
     } catch (err) {
       easypostError = err instanceof EasyPostError ? JSON.stringify(err.body) : "Could not reach EasyPost.";
@@ -275,10 +289,28 @@ shipmentsRoutes.patch("/:shipmentId/tracking-number", async (c) => {
       await db.selectFrom("shipment_events").select(({ fn }) => fn.countAll<number>().as("count")).where("shipment_id", "=", shipmentId).executeTakeFirstOrThrow()
     ).count;
 
+    // Remember that this label was taken off this order, or the EasyPost label search / webhook finds the same
+    // label again (it still exists, addressed to this customer) and moves the order back to Shipped within minutes —
+    // what happened to 8301000157722 twice on 2026-11-17. Typing the number again by hand lifts the block.
+    const excludeLabel = shipment.provider_tracker_id || shipment.tracking_number;
     await runAtomicBatch(c.env.DB, [
       db.deleteFrom("shipment_events").where("shipment_id", "=", shipmentId).compile(),
       db.deleteFrom("shipments").where("id", "=", shipmentId).compile(),
       db.updateTable("orders").set({ order_status: "READY_TO_SHIP", updated_at: new Date().toISOString() }).where("id", "=", shipment.order_id).compile(),
+      ...(excludeLabel
+        ? [
+            db
+              .insertInto("shipment_link_exclusions")
+              .values({
+                id: crypto.randomUUID(),
+                order_id: shipment.order_id,
+                provider_tracker_id: shipment.provider_tracker_id,
+                tracking_number: shipment.tracking_number,
+                created_by: c.get("user").id,
+              })
+              .compile(),
+          ]
+        : []),
     ]);
 
     await recordAudit(db, {

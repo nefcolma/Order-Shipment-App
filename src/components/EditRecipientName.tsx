@@ -1,4 +1,5 @@
 import { useId, useState, type FormEvent } from "react";
+import { useLegendCollapsed } from "./TableLegends";
 import { api, ApiError } from "../lib/api";
 import Modal from "./Modal";
 import { PencilIcon } from "./icons";
@@ -171,16 +172,19 @@ export function CheckLabelNameTag({ editedAt }: { editedAt: string | null | unde
 
 /** Explains the "Check label name" tag; rendered only when a row on screen carries it. */
 export function CheckLabelNameLegend({ show }: { show: boolean }) {
+  const collapsed = useLegendCollapsed();
   if (!show) return null;
   return (
     <div className="table-legend">
       <span className="label-check-tag" aria-hidden="true">
         Check label name
       </span>
-      <span>
-        The recipient name was changed after the order was loaded. Before shipping, make sure the shipping label shows
-        the new name — a label bought before the change still has the old one.
-      </span>
+      {!collapsed && (
+        <span>
+          The recipient name was changed after the order was loaded. Before shipping, make sure the shipping label shows
+          the new name — a label bought before the change still has the old one.
+        </span>
+      )}
     </div>
   );
 }

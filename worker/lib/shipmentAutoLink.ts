@@ -4,7 +4,7 @@ import { extractLastName } from "./nameParsing";
 import { nameTokens } from "./nameConflicts";
 import { normalizeAddress } from "./shipmentGrouping";
 import { normalizeEasyPostStatus } from "./shipmentStatus";
-import { applyTrackerSnapshot } from "./shipmentSync";
+import { applyTrackerSnapshot, propagateStatusToOrder } from "./shipmentSync";
 import { recordAudit } from "./audit";
 import { getShipment, getTracker, type EasyPostAddress, type EasyPostTracker } from "./easypost";
 import { findCombinedSiblingShipments } from "./combinedSiblings";
@@ -185,6 +185,30 @@ export interface AutoLinkResult {
  * exist before, 'UPDATED' for filling in a blank one that was already
  * visible (e.g. from a prior manual "mark as shipped").
  */
+/**
+ * True when a person took this label off this order ("Clear & Revert" on the Shipped tab), so no automatic path —
+ * the webhook, the label search, the Combined-partner fill or the own-label rule — may link it again (2026-11-25,
+ * migration 0027). Matches on the tracker id or the tracking number, whichever the excluded label had.
+ */
+export async function isLinkExcluded(
+  db: Kysely<Database>,
+  orderId: string,
+  tracker: Pick<EasyPostTracker, "id" | "tracking_code">,
+): Promise<boolean> {
+  const row = await db
+    .selectFrom("shipment_link_exclusions")
+    .select("id")
+    .where("order_id", "=", orderId)
+    .where((eb) =>
+      eb.or([
+        eb("provider_tracker_id", "=", tracker.id),
+        ...(tracker.tracking_code ? [eb("tracking_number", "=", tracker.tracking_code)] : []),
+      ]),
+    )
+    .executeTakeFirst();
+  return Boolean(row);
+}
+
 export async function linkOrderToTracker(
   db: Kysely<Database>,
   order: Pick<Order, "id" | "active_shipping_batch_id">,
@@ -196,6 +220,8 @@ export async function linkOrderToTracker(
   // pass it so we never fill in a different one.
   opts: { shipmentId?: string } = {},
 ): Promise<AutoLinkResult | null> {
+  if (await isLinkExcluded(db, order.id, tracker)) return null;
+
   const existingShipment = opts.shipmentId
     ? await db.selectFrom("shipments").selectAll().where("id", "=", opts.shipmentId).where("order_id", "=", order.id).executeTakeFirst()
     : await db.selectFrom("shipments").selectAll().where("order_id", "=", order.id).executeTakeFirst();
@@ -223,8 +249,11 @@ export async function linkOrderToTracker(
       .where("id", "=", shipmentId)
       .execute();
   } else {
+    // OR IGNORE + the unique (order_id, provider_tracker_id) index (migration 0027): when the label search and the
+    // webhook link the same label at the same moment, the second insert does nothing instead of a duplicate shipment.
     await db
       .insertInto("shipments")
+      .orIgnore()
       .values({
         id: shipmentId,
         order_id: order.id,
@@ -242,7 +271,9 @@ export async function linkOrderToTracker(
       .execute();
   }
 
-  const newShipment = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirstOrThrow();
+  const newShipment = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirst();
+  // Not there = another run linked this label to this order a moment ago; nothing left to do.
+  if (!newShipment) return null;
 
   await db
     .insertInto("shipment_events")
@@ -258,12 +289,23 @@ export async function linkOrderToTracker(
     })
     .execute();
 
-  await applyTrackerSnapshot(db, newShipment, tracker);
-
   // A real label existing is ground truth regardless of our own order's
   // current status (including ON_HOLD) — reflecting that beats silently
-  // leaving the order stuck showing as not-yet-shipped.
-  await db.updateTable("orders").set({ order_status: "LABEL_CREATED", updated_at: nowIso }).where("id", "=", order.id).execute();
+  // leaving the order stuck showing as not-yet-shipped. Done BEFORE the
+  // snapshot and only from a pre-shipment status: until 2026-12-01 this ran
+  // after it, unconditionally, and knocked every order whose label was
+  // already delivered back to LABEL_CREATED (1,224 orders in production).
+  await db
+    .updateTable("orders")
+    .set({ order_status: "LABEL_CREATED", updated_at: nowIso })
+    .where("id", "=", order.id)
+    .where("order_status", "in", ["ON_HOLD", "READY_TO_SHIP", "BATCHED", "HISTORICAL_UNRECONCILED"])
+    .execute();
+
+  await applyTrackerSnapshot(db, newShipment, tracker);
+  // The row above was written with the tracker's status already, so the
+  // snapshot sees "no change" and never moves the order: do it here.
+  await propagateStatusToOrder(db, order.id, normalizeEasyPostStatus(tracker.status), nowIso);
 
   await recordAudit(db, {
     userId: auditContext.userId,
@@ -510,6 +552,7 @@ export async function relinkBorrowedShipmentToOwnLabel(
 
   const inUse = await db.selectFrom("shipments").select("id").where("provider_tracker_id", "=", tracker.id).executeTakeFirst();
   if (inUse) return false;
+  if (await isLinkExcluded(db, order.id, tracker)) return false;
 
   const sharedRecipient = await lookupSharedRecipient(shipment.provider_tracker_id);
   if (!sharedRecipient || classifySharedLabelOwner(order, partners, sharedRecipient) !== "PARTNER") return false;

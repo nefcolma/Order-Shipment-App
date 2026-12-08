@@ -63,6 +63,8 @@ function makeOrder(overrides: Partial<Order> = {}): Order {
     combined_override: null,
     address_edited_at: null,
     recipient_name_edited_at: null,
+    ship_date_changed_at: null,
+    ship_date_previous: null,
     created_at: "2026-08-19T00:00:00.000Z",
     updated_at: "2026-08-19T00:00:00.000Z",
     ...overrides,

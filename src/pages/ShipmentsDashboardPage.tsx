@@ -2,11 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, ApiError } from "../lib/api";
 import StatusBadge from "../components/StatusBadge";
+import TableLegends from "../components/TableLegends";
 import PartialOrEditedLegend from "../components/PartialOrEditedLegend";
 import NameConflictLegend from "../components/NameConflictLegend";
 import { isPartialOrEdited } from "../lib/rowFlags";
 import ShipToNameCell, { type NameConflictInfo } from "../components/NameConflictReview";
 import { CheckLabelNameLegend } from "../components/EditRecipientName";
+import { ShipDateChangedLegend, ShipDateChangedTag } from "../components/ShipDateChanged";
 import { useAuth } from "../context/AuthContext";
 import { forShippingDisplayStatus } from "../lib/forShippingStatus";
 import DaysBeforeShipping from "../components/DaysBeforeShipping";
@@ -308,6 +310,9 @@ interface ForShippingRow extends CommonOrderFields {
   // When the delivery address was last edited in the app (highlights the row) — null if never.
   address_edited_at: string | null;
   recipient_name_edited_at: string | null;
+  // Expected Ship Date changed by hand (migration 0028) — the "Date changed" tag.
+  ship_date_changed_at: string | null;
+  ship_date_previous: string | null;
   hold_override_days: number | null;
   hold_override_reason: string | null;
 }
@@ -444,6 +449,8 @@ interface RemovedCancelledRow extends CommonOrderFields {
   forShippingToday: "Yes" | "Not Yet";
   address_edited_at: string | null;
   recipient_name_edited_at: string | null;
+  ship_date_changed_at: string | null;
+  ship_date_previous: string | null;
   // True only for the "Cancel" button's soft-cancelled source — a plain
   // CANCELED status or a RETURN_TO_SENDER shipment has no clean "restore"
   // semantic and never gets this.
@@ -1248,6 +1255,25 @@ export default function ShipmentsDashboardPage() {
     }
   }
 
+  // Which legends apply to the rows on screen (the strip under the table shows only those).
+  const showPartialLegend =
+    (activeTab === "for-shipping" && (filteredForShipping ?? []).some(isPartialOrEdited)) ||
+    (activeTab === "shipped" && (filteredShipped ?? []).some(isPartialOrEdited)) ||
+    (activeTab === "removed-cancelled" && (filteredRemovedCancelled ?? []).some(isPartialOrEdited));
+  const showLabelLegend =
+    (activeTab === "for-shipping" && (filteredForShipping ?? []).some((r) => Boolean(r.recipient_name_edited_at))) ||
+    (activeTab === "shipped" && (filteredShipped ?? []).some((r) => Boolean(r.recipient_name_edited_at))) ||
+    (activeTab === "removed-cancelled" && (filteredRemovedCancelled ?? []).some((r) => Boolean(r.recipient_name_edited_at)));
+  // Shipped doesn't show the Expected Ship Date, so the tag (and its legend) only exist on the other two tabs.
+  const showDateLegend =
+    (activeTab === "for-shipping" && (filteredForShipping ?? []).some((r) => Boolean(r.ship_date_changed_at))) ||
+    (activeTab === "removed-cancelled" && (filteredRemovedCancelled ?? []).some((r) => Boolean(r.ship_date_changed_at)));
+  const showConflictLegend =
+    (activeTab === "for-shipping" && (filteredForShipping ?? []).some((r) => (r.nameConflicts?.length ?? 0) > 0)) ||
+    (activeTab === "shipped" && (filteredShipped ?? []).some((r) => (r.nameConflicts?.length ?? 0) > 0)) ||
+    (activeTab === "removed-cancelled" &&
+      (filteredRemovedCancelled ?? []).some((r) => (r.nameConflicts?.length ?? 0) > 0));
+
   return (
     <div className="stack page-fill">
       <div className="page-header">
@@ -1531,30 +1557,12 @@ export default function ShipmentsDashboardPage() {
           past every order to reach one at the bottom of the table. Each one
           renders only when a row it explains is on screen. */}
       {!error && (
-        <div className="table-legends">
-          <PartialOrEditedLegend
-            show={
-              (activeTab === "for-shipping" && (filteredForShipping ?? []).some(isPartialOrEdited)) ||
-              (activeTab === "shipped" && (filteredShipped ?? []).some(isPartialOrEdited)) ||
-              (activeTab === "removed-cancelled" && (filteredRemovedCancelled ?? []).some(isPartialOrEdited))
-            }
-          />
-          <CheckLabelNameLegend
-            show={
-              (activeTab === "for-shipping" && (filteredForShipping ?? []).some((r) => Boolean(r.recipient_name_edited_at))) ||
-              (activeTab === "shipped" && (filteredShipped ?? []).some((r) => Boolean(r.recipient_name_edited_at))) ||
-              (activeTab === "removed-cancelled" && (filteredRemovedCancelled ?? []).some((r) => Boolean(r.recipient_name_edited_at)))
-            }
-          />
-          <NameConflictLegend
-            show={
-              (activeTab === "for-shipping" && (filteredForShipping ?? []).some((r) => (r.nameConflicts?.length ?? 0) > 0)) ||
-              (activeTab === "shipped" && (filteredShipped ?? []).some((r) => (r.nameConflicts?.length ?? 0) > 0)) ||
-              (activeTab === "removed-cancelled" &&
-                (filteredRemovedCancelled ?? []).some((r) => (r.nameConflicts?.length ?? 0) > 0))
-            }
-          />
-        </div>
+        <TableLegends visible={showPartialLegend || showLabelLegend || showDateLegend || showConflictLegend}>
+          <PartialOrEditedLegend show={showPartialLegend} />
+          <CheckLabelNameLegend show={showLabelLegend} />
+          <ShipDateChangedLegend show={showDateLegend} />
+          <NameConflictLegend show={showConflictLegend} />
+        </TableLegends>
       )}
 
       {previewOpen && (
@@ -2067,6 +2075,7 @@ function ForShippingTable({
                   ) : (
                     <EditableExpectedShipDate orderId={r.id} value={r.eligible_ship_at} onChanged={onStatusChanged} />
                   )}
+                  <ShipDateChangedTag changedAt={r.ship_date_changed_at} previous={r.ship_date_previous} />
                 </td>
                 <td><DaysBeforeShipping value={r.daysBeforeShipping} /></td>
                 <td>
@@ -2095,6 +2104,7 @@ function ForShippingTable({
                         city: r.city,
                         state: r.state,
                         zip: r.zip,
+                        phone: r.primary_phone_raw,
                         batched: r.order_status === "BATCHED",
                         alreadyShipped: false,
                         editedAt: r.address_edited_at,
@@ -2204,7 +2214,7 @@ function ShippedTable({ rows, onChanged, restricted = false }: { rows: ShippedRo
       setTrackingInput("");
       setCarrierInput("");
       if ("reverted" in res) {
-        setRowWarning("Tracking number cleared — this order moved back to For Shipping.");
+        setRowWarning("Tracking number cleared — this order moved back to For Shipping. The automatic label search won't link that label to it again (typing the number back in here undoes that).");
       } else {
         const notes: string[] = [];
         if (!res.easypostRegistered) {
@@ -2304,6 +2314,7 @@ function ShippedTable({ rows, onChanged, restricted = false }: { rows: ShippedRo
                       city: r.city,
                       state: r.state,
                       zip: r.zip,
+                      phone: r.primary_phone_raw,
                       batched: r.order_status === "BATCHED",
                       alreadyShipped: true,
                       editedAt: r.address_edited_at,
@@ -2447,7 +2458,10 @@ function RemovedCancelledTable({ rows, onChanged, readOnly = false }: { rows: Re
               />
             </td>
             <td>{r.sale_date ? formatDateMMDDYYYY(r.sale_date) : "—"}</td>
-            <td>{formatDateMMDDYYYY(r.eligible_ship_at)}</td>
+            <td>
+              {formatDateMMDDYYYY(r.eligible_ship_at)}
+              <ShipDateChangedTag changedAt={r.ship_date_changed_at} previous={r.ship_date_previous} />
+            </td>
             <td><DaysBeforeShipping value={r.daysBeforeShipping} /></td>
             <td><StatusBadge status={r.order_status} /></td>
             <td>
@@ -2463,6 +2477,7 @@ function RemovedCancelledTable({ rows, onChanged, readOnly = false }: { rows: Re
                     city: r.city,
                     state: r.state,
                     zip: r.zip,
+                    phone: r.primary_phone_raw,
                     batched: r.order_status === "BATCHED",
                     alreadyShipped: r.order_status === "RETURN_TO_SENDER",
                     editedAt: r.address_edited_at,

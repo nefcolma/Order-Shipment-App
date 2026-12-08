@@ -1,3 +1,4 @@
+import { sql } from "kysely";
 import { Hono } from "hono";
 import { getDb } from "../db/client";
 import { compileAuditInsert, recordAudit } from "../lib/audit";
@@ -6,6 +7,7 @@ import {
   nextBusinessDay,
   previousBusinessDay,
   computeHoldOutcome,
+  pickEffectiveHoldRule,
   resolveHoldStartDateKey,
   DEFAULT_AUTO_HOLD_BUSINESS_DAYS,
 } from "../lib/holdEngine";
@@ -13,14 +15,14 @@ import { zonedMidnightToUtc, currentCentralDateKey, dateKeyInZone, CENTRAL_TZ } 
 import { daysShippedEarly } from "../lib/earlyShipping";
 import { createTracker, EasyPostError } from "../lib/easypost";
 import { normalizeEasyPostStatus } from "../lib/shipmentStatus";
-import { applyTrackerSnapshot } from "../lib/shipmentSync";
+import { applyTrackerSnapshot, propagateStatusToOrder } from "../lib/shipmentSync";
 import { groupingKey, groupOrdersForShipping, type GroupableOrder } from "../lib/shipmentGrouping";
 import { guessCarrierFromTrackingNumber } from "../lib/carrierGuess";
 import { ensureActiveHoldRuleForState } from "./admin/holdRules";
 import { shipToName } from "./shipmentsDashboard";
 import { applyTrackingNumberToShipment } from "./shipments";
 import { addressesDiffer, incomingMatchesExisting, parseIncoming } from "../lib/nameConflicts";
-import { validateAddressEdit } from "../lib/addressEdit";
+import { validateAddressEdit, US_STATE_CODES } from "../lib/addressEdit";
 import { validateRecipientNameEdit } from "../lib/recipientNameEdit";
 import { findActiveInvoiceForOrder, describeInvoice } from "../lib/billingGuards";
 import { requireAuth, requireRole, type AppEnv } from "../middleware/auth";
@@ -549,6 +551,7 @@ ordersRoutes.post("/:orderId/hold-override", requireRole("ADMIN"), async (c) => 
     .updateTable("orders")
     .set({
       eligible_ship_at: newEligibleShipAt,
+      ...shipDateChangeFields(previousEligibleShipAt, newEligibleShipAt, nowIso),
       hold_override_days: dayDelta,
       hold_override_reason: reason,
       hold_override_by: user.id,
@@ -572,6 +575,16 @@ ordersRoutes.post("/:orderId/hold-override", requireRole("ADMIN"), async (c) => 
   const updated = await db.selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirstOrThrow();
   return c.json(updated);
 });
+
+/**
+ * The "Date changed" marker (migration 0028): every manual change of the Expected Ship Date stamps when it happened —
+ * but only when the date really moves, so re-saving the same date leaves no tag. ship_date_previous keeps the ORIGINAL
+ * date (the one before the first manual change; COALESCE never overwrites it), which is what staff compare against.
+ */
+function shipDateChangeFields(previous: string, next: string, nowIso: string) {
+  if (previous === next) return {};
+  return { ship_date_changed_at: nowIso, ship_date_previous: sql<string>`coalesce(ship_date_previous, ${previous})` };
+}
 
 // Manual status toggle for the For Shipping tab's status dropdown
 // (Hold ⇄ Awaiting Shipment) — open to any authenticated staff, not
@@ -619,6 +632,7 @@ ordersRoutes.patch("/:orderId/status", async (c) => {
       .set({
         order_status: "READY_TO_SHIP",
         eligible_ship_at: nowIso,
+        ...shipDateChangeFields(order.eligible_ship_at, nowIso, nowIso),
         hold_override_days: null,
         hold_override_reason: reason,
         hold_override_by: user.id,
@@ -674,6 +688,7 @@ ordersRoutes.patch("/:orderId/status", async (c) => {
       .set({
         order_status: "ON_HOLD",
         eligible_ship_at: zonedMidnightToUtc(releaseDate, CENTRAL_TZ).toISOString(),
+        ...shipDateChangeFields(order.eligible_ship_at, zonedMidnightToUtc(releaseDate, CENTRAL_TZ).toISOString(), nowIso),
         hold_override_days: null,
         hold_override_reason: reason,
         hold_override_by: user.id,
@@ -751,9 +766,8 @@ ordersRoutes.post("/:orderId/shipments", async (c) => {
     })
     .execute();
 
-  const shipment = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirstOrThrow();
-  await applyTrackerSnapshot(db, shipment, tracker);
-
+  // LABEL_CREATED first, then let the tracker's real status move the order forward (2026-12-01: this used to run
+  // after the snapshot and reset already-delivered orders back to LABEL_CREATED).
   if (order.order_status === "BATCHED" || order.order_status === "READY_TO_SHIP") {
     await db
       .updateTable("orders")
@@ -761,6 +775,10 @@ ordersRoutes.post("/:orderId/shipments", async (c) => {
       .where("id", "=", orderId)
       .execute();
   }
+
+  const shipment = await db.selectFrom("shipments").selectAll().where("id", "=", shipmentId).executeTakeFirstOrThrow();
+  await applyTrackerSnapshot(db, shipment, tracker);
+  await propagateStatusToOrder(db, orderId, normalizeEasyPostStatus(tracker.status), nowIso);
 
   await recordAudit(db, {
     userId: user.id,
@@ -1081,7 +1099,7 @@ ordersRoutes.post("/:orderId/name-conflicts/:issueId/resolve", async (c) => {
     return c.json(
       {
         error: "STATE_DIFFERS",
-        message: `The uploaded row is for a different state (${incoming.state}, on file ${order.state}). The state sets the hold period, so it can't be swapped here — choose "Keep current" and correct the order by hand.`,
+        message: `The uploaded row is for a different state (${incoming.state}, on file ${order.state}). The state sets the hold period, so it can't be swapped here — choose "Keep current", then change the state with the address pencil (it recalculates the hold).`,
       },
       409,
     );
@@ -1282,6 +1300,74 @@ ordersRoutes.patch("/:orderId/remarks", async (c) => {
 });
 
 /**
+ * Whether a change of STATE recalculates this order's hold (2026-11-25). Returns null when it does — the order is
+ * OPERATIONAL, has no shipment, is ON_HOLD or READY_TO_SHIP and has no manual hold date — or the reason its dates are
+ * kept. Shared by the save (PATCH /:orderId/address) and its preview (GET /:orderId/state-change-preview), so the
+ * notice in the dialog can never promise something the save doesn't do.
+ */
+async function stateChangeKeepsDatesReason(
+  db: ReturnType<typeof getDb>,
+  order: { id: string; order_status: OrderStatus; import_mode: string; hold_override_reason: string | null },
+): Promise<string | null> {
+  const shipmentCount = Number(
+    (await db.selectFrom("shipments").select(({ fn }) => fn.countAll<number>().as("n")).where("order_id", "=", order.id).executeTakeFirstOrThrow()).n,
+  );
+  const unshipped = shipmentCount === 0 && (order.order_status === "ON_HOLD" || order.order_status === "READY_TO_SHIP");
+  const manual = order.hold_override_reason !== null;
+  if (order.import_mode === "OPERATIONAL" && unshipped && !manual) return null;
+  return !unshipped
+    ? "The order already shipped (or isn't waiting to ship), so its dates are not changed."
+    : manual
+      ? "This order has a manual hold date, so it is kept — change the Expected Ship Date by hand if needed."
+      : "Historical orders keep their dates.";
+}
+
+/**
+ * Read-only preview for the address dialog (2026-11-25, explicit request: tell the user, the moment they pick a new
+ * state, that the order's ship date would change because of it). Computes exactly what the save would — same rule
+ * lookup, same calculation from the Order Date — but writes nothing: a state with no hold rule is previewed with the
+ * placeholder the save would create, without creating it.
+ */
+ordersRoutes.get("/:orderId/state-change-preview", async (c) => {
+  const db = getDb(c.env.DB);
+  const orderId = c.req.param("orderId");
+  if (!orderId) return c.json({ error: "INVALID_INPUT" }, 400);
+  const state = (c.req.query("state") ?? "").trim().toUpperCase();
+  if (!(US_STATE_CODES as readonly string[]).includes(state)) {
+    return c.json({ error: "INVALID_INPUT", message: "state must be a US state code (two letters, like NV)." }, 400);
+  }
+  const order = await db.selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirst();
+  if (!order) return c.json({ error: "NOT_FOUND", message: "That order doesn't exist." }, 404);
+
+  const current = { currentState: order.state, currentEligibleShipAt: order.eligible_ship_at };
+  if (state === order.state) return c.json({ ...current, willRecalculate: false, note: null });
+  const keepReason = await stateChangeKeepsDatesReason(db, order);
+  if (keepReason !== null) return c.json({ ...current, willRecalculate: false, note: keepReason });
+
+  const rows = await db.selectFrom("hold_rules").selectAll().where("state", "=", state).execute();
+  const existing = pickEffectiveHoldRule(rows, state, currentCentralDateKey());
+  const holdStartDateKey = resolveHoldStartDateKey(order);
+  const outcome = computeHoldOutcome({
+    importMode: "OPERATIONAL",
+    hasActiveRule: true,
+    rule: existing ?? { id: "preview", nominal_business_days: DEFAULT_AUTO_HOLD_BUSINESS_DAYS },
+    state,
+    holdStartDateKey,
+    nowIso: new Date().toISOString(),
+  });
+  return c.json({
+    ...current,
+    willRecalculate: true,
+    note: null,
+    holdStartDateKey,
+    holdDays: outcome.holdDays,
+    newEligibleShipAt: outcome.eligibleShipAt,
+    newStatus: outcome.orderStatus,
+    placeholderRule: !existing,
+  });
+});
+
+/**
  * Edit the delivery address of an order already loaded into the app (2026-10-30): Address 1 (the street, with the
  * apartment/unit inside it), City and ZIP. Any authenticated staff — same tier as remarks / Expected Ship Date /
  * Hold-Release — but a REASON is required and the change is written to the Audit Log, with the address before and
@@ -1321,21 +1407,88 @@ ordersRoutes.patch("/:orderId/address", async (c) => {
   const before = {
     primary_street_address: order.primary_street_address,
     city: order.city,
+    state: order.state,
     zip: order.zip,
+    primary_phone_raw: order.primary_phone_raw,
   };
 
+  // A new STATE means a different hold period (2026-11-25). For an order that hasn't shipped and whose dates come
+  // from the automatic rule, the hold is recalculated from its Order Date with the new state's rule — the same
+  // calculation a CET import makes. An order with a manual hold/override keeps the date a person chose, and a
+  // shipped or historical order has nothing to recalculate; the response says which case applied.
+  const holdUpdate: Partial<Pick<NewOrder, "hold_rule_id" | "hold_days_applied" | "eligible_ship_at" | "order_status" | "queue_entered_at" | "pending_hold_rule_state">> = {};
+  let hold: { recalculated: boolean; note: string; eligibleShipAt: string; orderStatus: OrderStatus; holdDays: number } | null = null;
+  if (checked.changedFields.includes("state")) {
+    const newState = checked.next.state as string;
+    const keepReason = await stateChangeKeepsDatesReason(db, order);
+    if (keepReason === null) {
+      const { rule, autoCreated } = await ensureActiveHoldRuleForState(db, newState, currentCentralDateKey(), user.id, c.get("correlationId"), {
+        action: "HOLD_RULE_AUTO_CREATED_FROM_STATE_EDIT",
+        reason: `State "${newState}" had no hold rule when Order ${order.contract_number}'s state was changed to it — auto-created at ${DEFAULT_AUTO_HOLD_BUSINESS_DAYS} nominal day(s) as a placeholder. Review and set this state's real hold period on the Hold Rules page.`,
+      });
+      const outcome = computeHoldOutcome({
+        importMode: "OPERATIONAL",
+        hasActiveRule: true,
+        rule,
+        state: newState,
+        holdStartDateKey: resolveHoldStartDateKey(order),
+        nowIso,
+      });
+      holdUpdate.hold_rule_id = rule.id;
+      holdUpdate.hold_days_applied = outcome.holdDays;
+      holdUpdate.eligible_ship_at = outcome.eligibleShipAt;
+      holdUpdate.order_status = outcome.orderStatus;
+      holdUpdate.pending_hold_rule_state = null;
+      if (outcome.orderStatus === "READY_TO_SHIP") holdUpdate.queue_entered_at = order.queue_entered_at ?? nowIso;
+      hold = {
+        recalculated: true,
+        note: `Hold recalculated with ${newState}'s rule (${outcome.holdDays} day(s) from the Order Date)${autoCreated ? ` — ${newState} had no hold rule, so a ${DEFAULT_AUTO_HOLD_BUSINESS_DAYS}-day placeholder was created; review it on Hold Rules` : ""}.`,
+        eligibleShipAt: outcome.eligibleShipAt,
+        orderStatus: outcome.orderStatus,
+        holdDays: outcome.holdDays,
+      };
+    } else {
+      hold = {
+        recalculated: false,
+        note: keepReason,
+        eligibleShipAt: order.eligible_ship_at,
+        orderStatus: order.order_status,
+        holdDays: order.hold_days_applied,
+      };
+    }
+  }
+
+  // The state column is NOT NULL, so it is only ever set to a real code (validateAddressEdit guarantees one).
+  const { state: changedState, ...addressChanges } = checked.changes;
   await runAtomicBatch(c.env.DB, [
     // address_edited_at is what makes the Shipments tables highlight the row (migration 0025).
-    db.updateTable("orders").set({ ...checked.changes, updated_at: nowIso, address_edited_at: nowIso }).where("id", "=", orderId).compile(),
+    db
+      .updateTable("orders")
+      .set({ ...addressChanges, ...(changedState ? { state: changedState } : {}), ...holdUpdate,
+        ...(holdUpdate.eligible_ship_at ? shipDateChangeFields(order.eligible_ship_at, holdUpdate.eligible_ship_at, nowIso) : {}),
+        updated_at: nowIso,
+        address_edited_at: nowIso,
+      })
+      .where("id", "=", orderId)
+      .compile(),
     compileAuditInsert(db, {
       userId: user.id,
       action: "ORDER_ADDRESS_EDITED",
       entityType: "ORDER",
       entityId: orderId,
-      // The reason is exactly what the staff member typed; the order number and the before/after addresses sit
-      // in the values so the Audit Log can show what changed without anyone having to look the order up.
-      previousValues: { orderNumber: order.contract_number, state: order.state, ...before },
-      newValues: { orderNumber: order.contract_number, state: order.state, ...checked.next, changedFields: checked.changedFields },
+      // The reason is exactly what the staff member typed; the order number and the before/after details sit in
+      // the values so the Audit Log can show what changed without anyone having to look the order up.
+      previousValues: {
+        orderNumber: order.contract_number,
+        ...before,
+        ...(hold?.recalculated ? { eligible_ship_at: order.eligible_ship_at, hold_days_applied: order.hold_days_applied, order_status: order.order_status } : {}),
+      },
+      newValues: {
+        orderNumber: order.contract_number,
+        ...checked.next,
+        ...(hold?.recalculated ? { eligible_ship_at: hold.eligibleShipAt, hold_days_applied: hold.holdDays, order_status: hold.orderStatus } : {}),
+        changedFields: checked.changedFields,
+      },
       reason: checked.reason,
       correlationId: c.get("correlationId"),
     }),
@@ -1344,7 +1497,8 @@ ordersRoutes.patch("/:orderId/address", async (c) => {
   return c.json({
     ok: true,
     changedFields: checked.changedFields,
-    order: { id: orderId, ...checked.next, state: order.state, updated_at: nowIso },
+    hold,
+    order: { id: orderId, ...checked.next, updated_at: nowIso },
   });
 });
 
@@ -1455,7 +1609,11 @@ ordersRoutes.patch("/:orderId/eligible-ship-date", async (c) => {
   const newEligibleShipAt = zonedMidnightToUtc(date, CENTRAL_TZ).toISOString();
   await db
     .updateTable("orders")
-    .set({ eligible_ship_at: newEligibleShipAt, updated_at: nowIso })
+    .set({
+      eligible_ship_at: newEligibleShipAt,
+      ...shipDateChangeFields(order.eligible_ship_at, newEligibleShipAt, nowIso),
+      updated_at: nowIso,
+    })
     .where("id", "=", orderId)
     .execute();
 

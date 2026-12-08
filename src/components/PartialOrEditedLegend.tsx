@@ -1,3 +1,5 @@
+import { useLegendCollapsed } from "./TableLegends";
+
 /**
  * Explains the burgundy row highlight on the Shipments tables. One colour covers two situations (see
  * src/lib/rowFlags.ts):
@@ -12,15 +14,20 @@
  * Renders only when at least one such row is on screen.
  */
 export default function PartialOrEditedLegend({ show }: { show: boolean }) {
+  const collapsed = useLegendCollapsed();
   if (!show) return null;
   return (
     <div className="table-legend">
       <span className="legend-swatch" aria-hidden="true" />
-      <span>
-        Partial shipment or edited address — part of this order has already shipped while another part is still pending
-        (so it appears under both For Shipping and Shipped), or its delivery address or recipient name was changed after the
-        order was loaded.
-      </span>
+      {collapsed ? (
+        <span>Partial shipment or edited address/name</span>
+      ) : (
+        <span>
+          Partial shipment or edited address — part of this order has already shipped while another part is still pending
+          (so it appears under both For Shipping and Shipped), or its delivery address or recipient name was changed after
+          the order was loaded.
+        </span>
+      )}
     </div>
   );
 }

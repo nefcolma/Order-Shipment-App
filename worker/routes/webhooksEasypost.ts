@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { isNonSmartLabel } from "../lib/labelSource";
 import type { Kysely } from "kysely";
 import { getDb } from "../db/client";
 import { validateEasyPostWebhook, type EasyPostWebhookEvent } from "../lib/easypostWebhook";
@@ -81,6 +82,11 @@ async function tryAutoLinkUnmatchedTracker(
 
   const matchedOrder = matchOrderForRecipient([...candidates, ...borrowed.map((b) => b.order)], epShipment.to_address);
   if (!matchedOrder) return null;
+  // A web-store label for a Smart customer at the same house is not theirs — see labelSource.ts.
+  if (isNonSmartLabel(epShipment.reference, matchedOrder.contract_number)) {
+    console.log(`auto-link skipped: label ${epShipment.id} matched order ${matchedOrder.contract_number} but its reference "${epShipment.reference}" is not a Smart one`);
+    return null;
+  }
 
   const borrowedEntry = borrowed.find((b) => b.order.id === matchedOrder.id);
   if (borrowedEntry) {

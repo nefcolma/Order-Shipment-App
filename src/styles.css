@@ -43,6 +43,9 @@
   --tone-blue-bg: #e3effd;
   --tone-blue-fg: #1d5fa8;
   --tone-blue-border: #b5d0f0;
+  --tone-violet-bg: #efe8fb;
+  --tone-violet-fg: #5b3aa8;
+  --tone-violet-border: #d3c4f0;
   --tone-neutral-bg: #efefef;
   --tone-neutral-border: #dcdcdc;
 
@@ -113,6 +116,9 @@
   --tone-blue-bg: #14243a;
   --tone-blue-fg: #8fbdf5;
   --tone-blue-border: #274b78;
+  --tone-violet-bg: #241a38;
+  --tone-violet-fg: #c6b2f5;
+  --tone-violet-border: #4b3a75;
   --tone-neutral-bg: #2a2527;
   --tone-neutral-border: #413a3d;
 
@@ -1430,4 +1436,101 @@ textarea.cell-input {
 .table-legend .label-check-tag {
   margin-top: 0;
   flex: none;
+}
+
+/* "Date changed" under the Expected Ship Date (migration 0028, 2026-11-25) — violet, unlike the blue label tag. */
+.date-changed-tag {
+  display: inline-block;
+  margin-top: 0.2rem;
+  padding: 0.05rem 0.45rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--tone-violet-fg);
+  background: var(--tone-violet-bg);
+  border: 1px solid var(--tone-violet-border);
+  border-radius: 999px;
+}
+.date-changed-previous {
+  font-size: 0.7rem;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+.table-legend .date-changed-tag {
+  margin-top: 0;
+  flex: none;
+}
+
+/* The legend strip can be collapsed to one line of short titles (2026-11-25, explicit request) so the table above
+   gets the freed height — the frame (.sheet) absorbs whatever space is left. */
+.table-legends {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+.table-legends-items {
+  flex: 1;
+  min-width: 0;
+}
+.table-legends-collapsed .table-legends-items {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--space-4);
+}
+.table-legends-toggle {
+  flex: none;
+  margin-top: 0.4rem;
+  padding: 0.15rem 0.5rem;
+  font-size: 0.75rem;
+  color: var(--color-accent-text);
+  background: transparent;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+.table-legends-chevron {
+  flex: none;
+  transition: transform 0.15s ease;
+}
+.table-legends-chevron-up {
+  transform: rotate(180deg);
+}
+.table-legends-toggle:hover {
+  background: var(--color-surface-muted, rgba(127, 127, 127, 0.08));
+}
+
+/* Dashboard "Received, not yet shipped": oldest / newest order (2026-12-01). */
+.order-age-range {
+  display: grid;
+  gap: 0.4rem;
+  margin-top: 0.5rem;
+}
+.order-age-endpoint {
+  border-left: 3px solid var(--color-border);
+  padding-left: 0.5rem;
+}
+.order-age-endpoint:first-child {
+  border-left-color: var(--color-warning);
+}
+.order-age-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.75rem;
+}
+.order-age-label {
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.order-age-days {
+  font-weight: 600;
+}
+.order-age-body {
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
 }

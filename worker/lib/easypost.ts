@@ -84,6 +84,8 @@ export interface EasyPostShipment {
   id: string;
   to_address: EasyPostAddress | null;
   tracking_code: string | null;
+  /** Free text set by whoever bought the label; Odoo writes "<source> - <WH>/OUT/<n>". See labelSource.ts. */
+  reference?: string | null;
 }
 
 // Bare Trackers (registered directly from EasyPost's web panel when buying

@@ -3,9 +3,11 @@ import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../../lib/api";
 import StatusBadge from "../../components/StatusBadge";
 import OldShipmentStatus from "../../components/OldShipmentStatus";
+import TableLegends from "../../components/TableLegends";
 import PartialOrEditedLegend from "../../components/PartialOrEditedLegend";
 import { isPartialOrEdited } from "../../lib/rowFlags";
 import { CheckLabelNameLegend, CheckLabelNameTag } from "../../components/EditRecipientName";
+import { ShipDateChangedLegend, ShipDateChangedTag } from "../../components/ShipDateChanged";
 import DaysBeforeShipping from "../../components/DaysBeforeShipping";
 import { PRIMARY_STATES, type PrimaryState } from "../../lib/primaryStates";
 import { formatDateMMDDYYYY } from "../../lib/dateFormat";
@@ -274,6 +276,8 @@ interface ForShippingRow extends CommonOrderFields {
   isSplitShipment: boolean;
   address_edited_at: string | null;
   recipient_name_edited_at: string | null;
+  ship_date_changed_at: string | null;
+  ship_date_previous: string | null;
   hold_override_days: number | null;
   hold_override_reason: string | null;
 }
@@ -311,6 +315,8 @@ interface RemovedCancelledRow extends CommonOrderFields {
   forShippingToday: "Yes" | "Not Yet";
   address_edited_at: string | null;
   recipient_name_edited_at: string | null;
+  ship_date_changed_at: string | null;
+  ship_date_previous: string | null;
 }
 
 function Loading() {
@@ -375,8 +381,9 @@ export default function SmartAccessShipmentsDashboardPage() {
   // Date range of the For Shipping tab, on the Expected Ship Date (kept apart from the Shipped tab's Processed Date range above: different date, different meaning).
   const [forShippingFrom, setForShippingFrom] = useState("");
   const [forShippingTo, setForShippingTo] = useState("");
-  const [searchQuery, setSearchQuery] = useState("");
-  const [debouncedSearch, setDebouncedSearch] = useState("");
+  // ?search= pre-fills the search box (links from the Dashboard's oldest/newest order).
+  const [searchQuery, setSearchQuery] = useState(() => params.get("search") ?? "");
+  const [debouncedSearch, setDebouncedSearch] = useState(() => (params.get("search") ?? "").trim());
   const [locateResult, setLocateResult] = useState<{ forShipping: boolean; shipped: boolean; removedCancelled: boolean } | null>(null);
 
   // Already filtered server-side (see the staff Shipments Dashboard's
@@ -569,6 +576,19 @@ export default function SmartAccessShipmentsDashboardPage() {
     };
   }, [activeTab, debouncedSearch, forShipping, shipped, removedCancelled]);
 
+  // Which legends apply to the rows on screen (the strip under the table shows only those).
+  const showPartialLegend =
+    (activeTab === "for-shipping" && (filteredForShipping ?? []).some(isPartialOrEdited)) ||
+    (activeTab === "shipped" && (filteredShipped ?? []).some(isPartialOrEdited)) ||
+    (activeTab === "removed-cancelled" && (filteredRemovedCancelled ?? []).some(isPartialOrEdited));
+  const showLabelLegend =
+    (activeTab === "for-shipping" && (filteredForShipping ?? []).some((r) => Boolean(r.recipient_name_edited_at))) ||
+    (activeTab === "shipped" && (filteredShipped ?? []).some((r) => Boolean(r.recipient_name_edited_at))) ||
+    (activeTab === "removed-cancelled" && (filteredRemovedCancelled ?? []).some((r) => Boolean(r.recipient_name_edited_at)));
+  const showDateLegend =
+    (activeTab === "for-shipping" && (filteredForShipping ?? []).some((r) => Boolean(r.ship_date_changed_at))) ||
+    (activeTab === "removed-cancelled" && (filteredRemovedCancelled ?? []).some((r) => Boolean(r.ship_date_changed_at)));
+
   return (
     <div className="stack page-fill">
       <div className="page-header">
@@ -675,22 +695,11 @@ export default function SmartAccessShipmentsDashboardPage() {
       {/* Outside the scrolling frame (2026-10-14, mirrors the staff page) so
           the legend is always visible without scrolling past every order. */}
       {!error && (
-        <div className="table-legends">
-          <PartialOrEditedLegend
-            show={
-              (activeTab === "for-shipping" && (filteredForShipping ?? []).some(isPartialOrEdited)) ||
-              (activeTab === "shipped" && (filteredShipped ?? []).some(isPartialOrEdited)) ||
-              (activeTab === "removed-cancelled" && (filteredRemovedCancelled ?? []).some(isPartialOrEdited))
-            }
-          />
-          <CheckLabelNameLegend
-            show={
-              (activeTab === "for-shipping" && (filteredForShipping ?? []).some((r) => Boolean(r.recipient_name_edited_at))) ||
-              (activeTab === "shipped" && (filteredShipped ?? []).some((r) => Boolean(r.recipient_name_edited_at))) ||
-              (activeTab === "removed-cancelled" && (filteredRemovedCancelled ?? []).some((r) => Boolean(r.recipient_name_edited_at)))
-            }
-          />
-        </div>
+        <TableLegends visible={showPartialLegend || showLabelLegend || showDateLegend}>
+          <PartialOrEditedLegend show={showPartialLegend} />
+          <CheckLabelNameLegend show={showLabelLegend} />
+          <ShipDateChangedLegend show={showDateLegend} />
+        </TableLegends>
       )}
     </div>
   );
@@ -727,7 +736,10 @@ function ForShippingTable({ rows }: { rows: ForShippingRow[] | null }) {
               <CheckLabelNameTag editedAt={r.recipient_name_edited_at} />
             </td>
             <td>{r.sale_date ? formatDateMMDDYYYY(r.sale_date) : "—"}</td>
-            <td>{formatDateMMDDYYYY(r.eligible_ship_at)}</td>
+            <td>
+              {formatDateMMDDYYYY(r.eligible_ship_at)}
+              <ShipDateChangedTag changedAt={r.ship_date_changed_at} previous={r.ship_date_previous} />
+            </td>
             <td><DaysBeforeShipping value={r.daysBeforeShipping} /></td>
             <td>{forShippingStatusLabel(r)}</td>
             <td>{r.primary_street_address ?? "—"}</td>
@@ -849,7 +861,10 @@ function RemovedCancelledTable({ rows }: { rows: RemovedCancelledRow[] | null })
               <CheckLabelNameTag editedAt={r.recipient_name_edited_at} />
             </td>
             <td>{r.sale_date ? formatDateMMDDYYYY(r.sale_date) : "—"}</td>
-            <td>{formatDateMMDDYYYY(r.eligible_ship_at)}</td>
+            <td>
+              {formatDateMMDDYYYY(r.eligible_ship_at)}
+              <ShipDateChangedTag changedAt={r.ship_date_changed_at} previous={r.ship_date_previous} />
+            </td>
             <td><DaysBeforeShipping value={r.daysBeforeShipping} /></td>
             <td><StatusBadge status={r.order_status} /></td>
             <td>{r.primary_street_address ?? "—"}</td>

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, ApiError } from "../lib/api";
 import StatusBadge from "../components/StatusBadge";
+import OrderAgeRange, { type OrderAgeEndpoint } from "../components/OrderAgeRange";
 import StatusBreakdownChart from "../components/StatusBreakdownChart";
 import StateBreakdownChart from "../components/StateBreakdownChart";
 import { KpiCardTitle, SectionCardTitle } from "../components/CardTitle";
@@ -9,7 +10,14 @@ import { PackageIcon, TruckIcon, CalendarIcon, PieChartIcon, LocationPinIcon, An
 import { formatDateMMDDYYYY } from "../lib/dateFormat";
 
 interface DashboardData {
-  receivedNotShipped: { total: number; oldestAgeDays: number | null; byStatus: Record<string, number> };
+  receivedNotShipped: {
+    total: number;
+    oldestAgeDays: number | null;
+    byStatus: Record<string, number>;
+    // 2026-12-01; missing from a payload cached before then (falls back to "Oldest: Nd").
+    oldestOrder?: OrderAgeEndpoint | null;
+    newestOrder?: OrderAgeEndpoint | null;
+  };
   shippedYtd: { total: number; monthlyTrend: Record<string, number> };
   // New alternate view for the same card (2026-09-09 request) — computed
   // server-side alongside YTD in the same query, not a separate fetch, so
@@ -153,8 +161,16 @@ export default function HomePage() {
         <div className="card">
           <KpiCardTitle icon={PackageIcon} tone="accent">Received, not yet shipped</KpiCardTitle>
           <div style={{ fontSize: "2rem", fontWeight: 700, marginTop: "0.5rem" }}>{data.receivedNotShipped.total}</div>
-          {data.receivedNotShipped.oldestAgeDays !== null && (
-            <div className="micro-copy">Oldest: {data.receivedNotShipped.oldestAgeDays}d</div>
+          {data.receivedNotShipped.oldestOrder !== undefined ? (
+            <OrderAgeRange
+              oldest={data.receivedNotShipped.oldestOrder}
+              newest={data.receivedNotShipped.newestOrder}
+              basePath="/shipments-dashboard"
+            />
+          ) : (
+            data.receivedNotShipped.oldestAgeDays !== null && (
+              <div className="micro-copy">Oldest: {data.receivedNotShipped.oldestAgeDays}d</div>
+            )
           )}
           <div className="row" style={{ marginTop: "0.5rem" }}>
             {Object.entries(data.receivedNotShipped.byStatus).map(([status, count]) => (

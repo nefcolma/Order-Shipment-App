@@ -221,7 +221,7 @@ function shipmentStatusToOrderStatus(status: NormalizedShipmentStatus): OrderSta
  * directly. Uses the same "never regress, exceptions lock" shape as
  * shouldApplyNewStatus, but over the order's own (wider) status enum.
  */
-async function propagateStatusToOrder(
+export async function propagateStatusToOrder(
   db: Kysely<Database>,
   orderId: string,
   incomingShipmentStatus: NormalizedShipmentStatus,

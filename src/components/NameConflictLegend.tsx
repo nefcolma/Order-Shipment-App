@@ -1,3 +1,5 @@
+import { useLegendCollapsed } from "./TableLegends";
+
 /**
  * Explains the amber row highlight on the staff Shipments tables.
  *
@@ -7,14 +9,19 @@
  * discarding it.
  */
 export default function NameConflictLegend({ show }: { show: boolean }) {
+  const collapsed = useLegendCollapsed();
   if (!show) return null;
   return (
     <div className="table-legend">
       <span className="legend-swatch legend-swatch-conflict" aria-hidden="true" />
-      <span>
-        Data to review — a later upload carried this Order Number with a different name or address. Click "Review
-        differences" to choose which one to keep.
-      </span>
+      {collapsed ? (
+        <span>Data to review</span>
+      ) : (
+        <span>
+          Data to review — a later upload carried this Order Number with a different name or address. Click "Review
+          differences" to choose which one to keep.
+        </span>
+      )}
     </div>
   );
 }

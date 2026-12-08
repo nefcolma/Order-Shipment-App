@@ -207,6 +207,10 @@ export interface OrdersTable {
   // Same idea for the shipping recipient name (migration 0026): set by the edit-name dialog and by a review that applies
   // an uploaded name. Drives the same highlight plus a "Check label name" tag for Logistics.
   recipient_name_edited_at: Generated<string | null>;
+  /** Set when staff changed the Expected Ship Date by hand (migration 0028); drives the "Date changed" tag. */
+  ship_date_changed_at: Generated<string | null>;
+  /** eligible_ship_at as it was before the FIRST manual change — the original date (migration 0028). */
+  ship_date_previous: Generated<string | null>;
 
   created_at: Generated<ISODate>;
   updated_at: Generated<ISODate>;
@@ -371,6 +375,16 @@ export interface OdooInvoiceOrdersTable {
   invoice_number: string;
   invoice_date: string | null;
   contract_number: string;
+  created_at: Generated<ISODate>;
+}
+
+/** Labels a person took off an order, so automatic linking never puts them back (migration 0027). */
+export interface ShipmentLinkExclusionsTable {
+  id: string;
+  order_id: string;
+  provider_tracker_id: string | null;
+  tracking_number: string | null;
+  created_by: string | null;
   created_at: Generated<ISODate>;
 }
 
@@ -589,6 +603,7 @@ export interface Database {
   shipment_events: ShipmentEventsTable;
   invoices: InvoicesTable;
   odoo_invoice_orders: OdooInvoiceOrdersTable;
+  shipment_link_exclusions: ShipmentLinkExclusionsTable;
   billing_invoices: BillingInvoicesTable;
   billing_invoice_shipments: BillingInvoiceShipmentsTable;
   billing_counters: BillingCountersTable;

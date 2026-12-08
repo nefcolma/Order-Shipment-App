@@ -5,6 +5,7 @@ import { getDb } from "../db/client";
 import { currentCentralDateKey, zonedMidnightToUtc } from "../lib/centralTime";
 import { requireAuth, type AppEnv } from "../middleware/auth";
 import type { Database } from "../db/types";
+import { shipToName } from "./shipmentsDashboard";
 
 export const dashboardRoutes = new Hono<AppEnv>();
 dashboardRoutes.use("*", requireAuth);
@@ -32,6 +33,14 @@ function isNonUrnItem(specialComments: string | null): boolean {
 
 export const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+function daysBetweenDateKeys(fromKey: string, toKey: string): number {
+  const toUtc = (k: string) => {
+    const [y, m, d] = k.split("-").map(Number) as [number, number, number];
+    return Date.UTC(y, m - 1, d);
+  };
+  return Math.round((toUtc(toKey) - toUtc(fromKey)) / 86_400_000);
+}
+
 function addDaysToDateKey(dateKey: string, days: number): string {
   const [y, m, d] = dateKey.split("-").map(Number) as [number, number, number];
   const dt = new Date(Date.UTC(y, m - 1, d));
@@ -55,19 +64,50 @@ export async function buildDashboardPayload(db: Kysely<Database>) {
   // hundreds of real orders once the backfill landed (caught 2026-08-26).
   const notShippedRows = await db
     .selectFrom("orders")
-    .select(["order_status", "created_at"])
+    .select([
+      "contract_number",
+      "shipping_recipient_name",
+      "category",
+      "order_status",
+      "sale_date",
+      "sale_entry_date",
+      "eligible_ship_at",
+    ])
     .where("import_mode", "in", ["OPERATIONAL", "HISTORICAL_BACKFILL"])
     .where("order_status", "in", [...PENDING_STATUSES])
     .where("deleted_at", "is", null)
     .execute();
 
+  // 2026-12-01: the age used to come from orders.created_at — the moment the row was loaded into the app, so every
+  // Masterlist-backfilled order looked ~100 days old whatever its real date. It now uses the customer's Order Date
+  // (the same date the hold is counted from), and the card names the oldest and the newest order it counts.
   const notShippedByStatus: Record<string, number> = {};
-  let oldestAgeDays: number | null = null;
+  let oldest: (typeof notShippedRows)[number] | null = null;
+  let newest: (typeof notShippedRows)[number] | null = null;
+  const orderDateOf = (r: (typeof notShippedRows)[number]) => r.sale_date ?? r.sale_entry_date;
   for (const r of notShippedRows) {
     notShippedByStatus[r.order_status] = (notShippedByStatus[r.order_status] ?? 0) + 1;
-    const ageDays = Math.floor((Date.now() - new Date(r.created_at).getTime()) / 86_400_000);
-    if (oldestAgeDays === null || ageDays > oldestAgeDays) oldestAgeDays = ageDays;
+    const d = orderDateOf(r);
+    if (!d) continue;
+    if (!oldest || d < orderDateOf(oldest)!) oldest = r;
+    if (!newest || d > orderDateOf(newest)!) newest = r;
   }
+  const describe = (r: (typeof notShippedRows)[number] | null) => {
+    if (!r) return null;
+    const orderDate = orderDateOf(r)!.slice(0, 10);
+    const ageDays = daysBetweenDateKeys(orderDate, todayKey);
+    return {
+      contractNumber: r.contract_number,
+      name: shipToName(r),
+      status: r.order_status,
+      orderDate,
+      ageDays,
+      // The far-future placeholder of an order still waiting for its state's hold rule is not a real date.
+      expectedShipDate: r.eligible_ship_at && !r.eligible_ship_at.startsWith("9999") ? r.eligible_ship_at.slice(0, 10) : null,
+    };
+  };
+  const oldestOrder = describe(oldest);
+  const newestOrder = describe(newest);
 
   // Area 2: orders shipped year to date (spec §10.2), plus a "last 15 days"
   // alternate view added 2026-09-09. Fixed the same day: this card was
@@ -183,7 +223,9 @@ export async function buildDashboardPayload(db: Kysely<Database>) {
   return {
     receivedNotShipped: {
       total: notShippedRows.length,
-      oldestAgeDays,
+      oldestAgeDays: oldestOrder?.ageDays ?? null,
+      oldestOrder,
+      newestOrder,
       byStatus: notShippedByStatus,
     },
     shippedYtd: {

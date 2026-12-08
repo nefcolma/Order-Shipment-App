@@ -1,4 +1,5 @@
 import type { Kysely } from "kysely";
+import { isNonSmartLabel } from "./labelSource";
 import type { Database, Order } from "../db/types";
 import { listPurchasedShipments, getTracker, EasyPostError, type EasyPostShipmentWithTracker } from "./easypost";
 import { findCombinedSiblingShipments } from "./combinedSiblings";
@@ -48,6 +49,8 @@ export interface LabelSliceResult {
   checked: number;
   newCount: number;
   updatedCount: number;
+  /** Labels that matched an order by name + address but carry a non-Smart (web-store) reference, so were not linked. */
+  skippedNonSmart?: number;
   /** null when this slice is finished; otherwise pass it back to continue. */
   nextBeforeId: string | null;
   /** Set when EasyPost could not be reached/answered — the caller must surface it. */
@@ -174,6 +177,12 @@ export async function scanLabelSlice(opts: {
 
       const matched = matchOrderForRecipient([...atAddress, ...borrowedAtAddress], to);
       if (!matched) continue;
+      // Same surname + address is not enough when the label is a web-store one
+      // (a Smart customer who also bought from UPD Urns) — see labelSource.ts.
+      if (isNonSmartLabel(label.reference, matched.contract_number)) {
+        result.skippedNonSmart = (result.skippedNonSmart ?? 0) + 1;
+        continue;
+      }
 
       // The label belongs to an order that is holding its partner's tracker:
       // move that order onto its own label (only when the partner clearly owns
