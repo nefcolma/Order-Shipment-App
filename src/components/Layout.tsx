@@ -19,6 +19,7 @@ import {
   TrashIcon,
   PackageIcon,
   InvoiceIcon,
+  MonthlyNumbersIcon,
 } from "./icons";
 
 // "Shipments" is the one item that renders as a collapsible sidebar
@@ -78,12 +79,17 @@ const NAV_ITEMS: SidebarNavItemDef[] = [
 // to the restricted Billing profile only (worker/routes/billing.ts).
 const BILLING_ITEM: SidebarNavItemDef = { to: "/billing", label: "Billing", icon: InvoiceIcon };
 
+// Urns per month / quarter for the Smart rebates (2026-12-22) — Admins, and the
+// Billing profile read-only (worker/routes/smartMonthly.ts).
+const MONTHLY_ITEM: SidebarNavItemDef = { to: "/smart-monthly", label: "Monthly Numbers", icon: MonthlyNumbersIcon };
+
 // The restricted Billing profile sees its own section, the three Shipments
 // tabs (For Shipping and Removed/Cancelled read-only; Shipped with the few
 // edits the owner allowed) and Report History (view and download only, 2026-10-23).
 // No Add Order and no Odoo Invoices page.
 const BILLING_PROFILE_NAV_ITEMS: SidebarNavItemDef[] = [
   BILLING_ITEM,
+  MONTHLY_ITEM,
   {
     to: "/shipments-dashboard",
     label: "Shipments",
@@ -125,7 +131,7 @@ export default function Layout() {
   const navItems: SidebarNavItemDef[] = restricted
     ? BILLING_PROFILE_NAV_ITEMS
     : user?.role === "ADMIN"
-      ? [NAV_ITEMS[0]!, NAV_ITEMS[1]!, BILLING_ITEM, ...NAV_ITEMS.slice(2)]
+      ? [NAV_ITEMS[0]!, NAV_ITEMS[1]!, BILLING_ITEM, MONTHLY_ITEM, ...NAV_ITEMS.slice(2)]
       : NAV_ITEMS;
   const roleLabel = restricted ? "BILLING" : user?.role;
 

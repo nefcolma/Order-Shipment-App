@@ -26,6 +26,8 @@ const RULES: Array<{ methods: Method[]; path: RegExp }> = [
   { methods: ["POST"], path: /^\/auth\/change-password$/ },
   // The Billing section — its router applies its own finer rules.
   { methods: ANY, path: /^\/billing(\/.*)?$/ },
+  // Smart Monthly Numbers, read-only: the report and its Excel export. Changing the threshold stays blocked.
+  { methods: ["GET"], path: /^\/smart-monthly(\/export)?$/ },
   // Shipments: all three tabs can be read (For Shipping, Shipped, Removed /
   // Cancelled, plus the search hint and the "Last synced" label) — but only
   // Shipped has edits, the three the owner allowed. No refresh/reserve/report

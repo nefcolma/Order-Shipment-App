@@ -20,7 +20,7 @@ interface AuditEntry {
 // kept as an explicit list (not derived from loaded data) so the dropdown
 // still shows every real category even when the current 500-row window
 // happens to contain none of it.
-const ENTITY_TYPES = ["ANOMALY", "HOLD_RULE", "IMPORT_BATCH", "INVOICE", "ORDER", "SHIPMENT", "SHIPPING_BATCH", "SMART_ACCESS", "SMART_CHARGE", "USER"] as const;
+const ENTITY_TYPES = ["ANOMALY", "HOLD_RULE", "IMPORT_BATCH", "INVOICE", "ORDER", "SHIPMENT", "SHIPPING_BATCH", "SMART_ACCESS", "SMART_CHARGE", "SMART_MONTHLY", "USER"] as const;
 
 function matchesSearch(entry: AuditEntry, query: string): boolean {
   const q = query.trim().toLowerCase();

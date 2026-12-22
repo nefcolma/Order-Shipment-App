@@ -588,6 +588,24 @@ export interface BillingCountersTable {
   next_number: number;
 }
 
+/** Urn counts loaded from the owner's monthly workbook (migration 0029) — see worker/lib/smartMonthly.ts. */
+export interface SmartMonthlyBaselineTable {
+  month: string;
+  state: string;
+  category: "SMART" | "LEGACY";
+  grouping: "COMBINED" | "INDIVIDUAL";
+  urns: number;
+}
+
+export interface SmartRebateYearsTable {
+  year: number;
+  quarterly_threshold: number;
+  /** Last day (YYYY-MM-DD) taken from smart_monthly_baseline; the app counts from the next day. */
+  baseline_through: string | null;
+  updated_at: ISODate;
+  updated_by: string | null;
+}
+
 export interface Database {
   users: UsersTable;
   sessions: SessionsTable;
@@ -621,6 +639,8 @@ export interface Database {
   smart_access_sessions: SmartAccessSessionsTable;
   smart_access_login_attempts: SmartAccessLoginAttemptsTable;
   dashboard_cache: DashboardCacheTable;
+  smart_monthly_baseline: SmartMonthlyBaselineTable;
+  smart_rebate_years: SmartRebateYearsTable;
 }
 
 export type User = Selectable<UsersTable>;

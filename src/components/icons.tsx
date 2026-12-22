@@ -213,6 +213,15 @@ export function CancelIcon(props: SVGProps<SVGSVGElement>) {
 // Disclosure indicator for the sidebar's expandable nav groups (see
 // SidebarNavGroup.tsx) — small on purpose, meant to sit at the end of a
 // nav row rather than stand alone.
+export function MonthlyNumbersIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <Svg {...props}>
+      <path d="M3 17h14" />
+      <path d="M5 14v-3.5M9 14V8M13 14V5.5M16.5 14V3" />
+    </Svg>
+  );
+}
+
 export function InvoiceIcon(props: SVGProps<SVGSVGElement>) {
   return (
     <Svg {...props}>

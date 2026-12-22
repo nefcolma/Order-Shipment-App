@@ -20,6 +20,9 @@ describe("isAllowedForBillingProfile", () => {
     expect(ok("GET", "/api/v1/shipments-dashboard/removed-cancelled")).toBe(true);
     expect(ok("GET", "/api/v1/shipments-dashboard/locate")).toBe(true);
     expect(ok("GET", "/api/v1/shipments-dashboard/shipped/export")).toBe(true);
+    expect(ok("GET", "/api/v1/smart-monthly")).toBe(true);
+    expect(ok("GET", "/api/v1/smart-monthly/export")).toBe(true);
+    expect(ok("PATCH", "/api/v1/smart-monthly/threshold")).toBe(false);
     expect(ok("POST", "/api/v1/shipments-dashboard/shipped/export")).toBe(false);
     expect(ok("GET", "/api/v1/shipments-dashboard/shipped/export/extra")).toBe(false);
     expect(ok("GET", "/api/v1/shipments-dashboard/for-shipping/export")).toBe(true);

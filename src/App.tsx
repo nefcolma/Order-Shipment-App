@@ -14,6 +14,7 @@ import InventoryPage from "./pages/InventoryPage";
 import InvoicesPage from "./pages/InvoicesPage";
 import BillingPage from "./pages/BillingPage";
 import BillingInvoicePage from "./pages/BillingInvoicePage";
+import SmartMonthlyPage from "./pages/SmartMonthlyPage";
 import AddOrderPage from "./pages/AddOrderPage";
 import AnomaliesPage from "./pages/AnomaliesPage";
 import ImportsPage from "./pages/ImportsPage";
@@ -43,7 +44,7 @@ function RequireAuth({ children }: { children: ReactNode }) {
 
 /**
  * The restricted Billing profile (users.access_profile) only sees the Billing
- * section, the Shipments tabs, Report History (view/download) and its own account page. This keeps its screens
+ * section, Monthly Numbers (read-only), the Shipments tabs, Report History (view/download) and its own account page. This keeps its screens
  * tidy — the real enforcement is server-side (worker/lib/accessProfile.ts).
  */
 function ProfileGate({ children }: { children: ReactNode }) {
@@ -53,6 +54,7 @@ function ProfileGate({ children }: { children: ReactNode }) {
     const allowed =
       pathname === "/billing" ||
       pathname.startsWith("/billing/") ||
+      pathname === "/smart-monthly" ||
       pathname === "/shipments-dashboard" ||
       pathname === "/report-history" ||
       pathname === "/account";
@@ -66,7 +68,7 @@ function HomeRedirect() {
   return <Navigate to={user?.accessProfile === "BILLING" ? "/billing" : "/home"} replace />;
 }
 
-/** Billing: Admins and the Billing profile only. */
+/** Billing and Monthly Numbers: Admins and the Billing profile only. */
 function RequireBillingAccess({ children }: { children: ReactNode }) {
   const { user } = useAuth();
   if (user?.role !== "ADMIN" && user?.accessProfile !== "BILLING") return <Navigate to="/home" replace />;
@@ -135,6 +137,14 @@ export default function App() {
               element={
                 <RequireBillingAccess>
                   <BillingInvoicePage />
+                </RequireBillingAccess>
+              }
+            />
+            <Route
+              path="/smart-monthly"
+              element={
+                <RequireBillingAccess>
+                  <SmartMonthlyPage />
                 </RequireBillingAccess>
               }
             />

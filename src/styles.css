@@ -1534,3 +1534,10 @@ textarea.cell-input {
   font-size: 0.8125rem;
   overflow-wrap: anywhere;
 }
+
+/* Smart Monthly Numbers (2026-12-22): figures line up on the right. */
+.monthly-table th:not(:first-child),
+.monthly-table td:not(:first-child) {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}

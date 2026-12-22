@@ -17,6 +17,7 @@ import { smartChargesRoutes } from "./routes/smartCharges";
 import { inventoryRoutes } from "./routes/inventory";
 import { invoicesRoutes } from "./routes/invoices";
 import { billingRoutes } from "./routes/billing";
+import { smartMonthlyRoutes } from "./routes/smartMonthly";
 import { trackRoutes } from "./routes/track";
 import { smartAccessRoutes } from "./routes/smartAccess";
 import { getDb } from "./db/client";
@@ -56,6 +57,7 @@ app.route("/api/v1/smart-charges", smartChargesRoutes);
 app.route("/api/v1/inventory", inventoryRoutes);
 app.route("/api/v1/invoices", invoicesRoutes);
 app.route("/api/v1/billing", billingRoutes);
+app.route("/api/v1/smart-monthly", smartMonthlyRoutes);
 
 // Customer-facing tracking: a fully public, anonymous lookup by Order
 // Number — no accounts (the old login/registration system was decommissioned,
