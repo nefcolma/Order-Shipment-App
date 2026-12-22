@@ -38,13 +38,14 @@ describe("buildSmartMonthlyReport", () => {
     category: "SMART",
     grouping: "INDIVIDUAL",
     urns,
+    urnPrice: 45.15,
     ...extra,
   });
   const report = buildSmartMonthlyReport(
     2026,
     [
       row("2026-01", 60, { category: "LEGACY", grouping: "COMBINED" }),
-      row("2026-03", 50),
+      row("2026-03", 50, { urnPrice: 46.15 }),
       row("2026-04", 90, { state: "AL" }),
       row("2026-07", 10),
       row("2025-12", 999),
@@ -55,12 +56,24 @@ describe("buildSmartMonthlyReport", () => {
   );
 
   it("adds up quarters against the threshold and knows which are closed", () => {
-    expect(report.quarters).toEqual([
+    expect(report.quarters.map(({ quarter, total, overUnder, status }) => ({ quarter, total, overUnder, status }))).toEqual([
       { quarter: 1, total: 110, overUnder: 10, status: "CLOSED" },
       { quarter: 2, total: 90, overUnder: -10, status: "CLOSED" },
       { quarter: 3, total: 10, overUnder: -90, status: "IN_PROGRESS" },
       { quarter: 4, total: 0, overUnder: -100, status: "NOT_STARTED" },
     ]);
+  });
+  it("pays 16% of what the urns were billed at, and nothing below the threshold", () => {
+    // Q1: 60 × 45.15 + 50 × 46.15 = 5,016.50
+    expect(report.quarters[0]).toMatchObject({ prices: [45.15, 46.15], urnSales: 5016.5, rebateIfReached: 802.64, rebate: 802.64 });
+    expect(report.quarters[1]).toMatchObject({ urnSales: 4063.5, rebateIfReached: 650.16, rebate: 0 });
+    expect(report.quarters[2]).toMatchObject({ rebateIfReached: 72.24, rebate: 0 });
+    expect(report.quarters[3]).toMatchObject({ prices: [], urnSales: 0, rebate: 0 });
+    expect(report.rebateTotal).toBe(802.64);
+  });
+  it("pays from the moment the threshold is exactly met", () => {
+    const met = buildSmartMonthlyReport(2026, [row("2026-07", 100)], 100, "2026-08-15");
+    expect(met.quarters[2]).toMatchObject({ overUnder: 0, status: "IN_PROGRESS", rebate: 722.4 });
   });
   it("splits by category and grouping, ignoring other years", () => {
     expect(report.months[0]).toMatchObject({ total: 60, combined: 60, individual: 0, legacyCombined: 60, smartCombined: 0 });

@@ -38,6 +38,8 @@ import { acquireOdooSyncLock, releaseOdooSyncLock } from "../lib/odooSyncLock";
 import { BILLING_DOCUMENT } from "../lib/billingDocument";
 import { loadBillableOrders, loadFeeSchedule } from "../lib/billingData";
 import { invoicePdfFileName, renderInvoicePdf, type InvoicePdfInput } from "../lib/billingPdf";
+import { urnPriceByDay } from "../lib/urnPrices";
+import { saveUrnPrices } from "../lib/urnPriceStore";
 import { requireAuth, requireBillingAccess, requireRole, type AppEnv } from "../middleware/auth";
 
 /**
@@ -652,6 +654,12 @@ async function issueInvoice(
     newValues: { invoiceNumber: issued.invoice_number, total: issued.total, locationCode: issued.location_code, weekEnd: issued.week_end, orderCount: issued.order_count },
     correlationId,
   });
+  // The invoice is already issued: a problem storing its urn price must not report it as failed.
+  await saveUrnPrices(
+    db,
+    c.env.DB,
+    urnPriceByDay(lines.filter((l) => l.productLabel === "Urn").map((l) => ({ text: l.description, quantity: l.quantity, unitPrice: l.unitPrice }))),
+  ).catch((err) => console.error("could not store the urn price of an issued invoice", err));
   return { ok: true, invoiceNumber: issued.invoice_number };
 }
 

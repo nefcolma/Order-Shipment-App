@@ -595,6 +595,15 @@ export interface SmartMonthlyBaselineTable {
   category: "SMART" | "LEGACY";
   grouping: "COMBINED" | "INDIVIDUAL";
   urns: number;
+  /** What an urn was billed at that month (migration 0030). */
+  urn_price: Generated<number>;
+}
+
+/** Urn price really billed for each ship day — see worker/lib/urnPrices.ts. */
+export interface UrnPricesTable {
+  ship_day: string;
+  price: number;
+  updated_at: ISODate;
 }
 
 export interface SmartRebateYearsTable {
@@ -641,6 +650,7 @@ export interface Database {
   dashboard_cache: DashboardCacheTable;
   smart_monthly_baseline: SmartMonthlyBaselineTable;
   smart_rebate_years: SmartRebateYearsTable;
+  urn_prices: UrnPricesTable;
 }
 
 export type User = Selectable<UsersTable>;

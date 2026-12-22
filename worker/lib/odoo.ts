@@ -129,6 +129,10 @@ async function withRetry<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
 export interface OdooInvoiceLine {
   id: number;
   name: string;
+  /** "[18570] Scheme of Smart USA URN"; null for a line without a product. */
+  product: string | null;
+  quantity: number;
+  unitPrice: number;
 }
 
 export interface OdooInvoice {
@@ -202,8 +206,8 @@ export async function listSmartOrdersInvoices(
   const allLineIds = rows.flatMap((r) => r.invoice_line_ids);
   const lineRows = allLineIds.length
     ? await withRetry(() =>
-        executeKwWithUid<Array<{ id: number; name: string; move_id: [number, string] }>>(config, uid, "account.move.line", "read", [allLineIds], {
-          fields: ["name", "move_id"],
+        executeKwWithUid<Array<{ id: number; name: string; move_id: [number, string]; product_id: [number, string] | false; quantity: number; price_unit: number }>>(config, uid, "account.move.line", "read", [allLineIds], {
+          fields: ["name", "move_id", "product_id", "quantity", "price_unit"],
         }),
       )
     : [];
@@ -211,7 +215,7 @@ export async function listSmartOrdersInvoices(
   for (const l of lineRows) {
     const moveId = l.move_id[0];
     const list = linesByMoveId.get(moveId) ?? [];
-    list.push({ id: l.id, name: l.name });
+    list.push({ id: l.id, name: l.name, product: l.product_id ? l.product_id[1] : null, quantity: l.quantity, unitPrice: l.price_unit });
     linesByMoveId.set(moveId, list);
   }
 

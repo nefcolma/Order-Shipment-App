@@ -10,6 +10,8 @@ import {
   type MatchConfidence,
 } from "./invoiceMatching";
 import { runAtomicBatch, chunk } from "../db/batch";
+import { urnPriceByDay, type BilledUrnLine } from "./urnPrices";
+import { saveUrnPrices } from "./urnPriceStore";
 
 /**
  * The read-only Odoo invoice sync, shared by the Invoices page's "Sync now"
@@ -24,6 +26,9 @@ import { runAtomicBatch, chunk } from "../db/batch";
  * amount+name suggestion) single-order matching for anything not already
  * CONFIRMED. Every result stays editable afterward via PATCH /invoices/:id.
  */
+
+// The urn in Odoo's catalog; its billed price per ship day feeds the rebate (worker/lib/urnPrices.ts).
+const URN_PRODUCT_PREFIX = "[18570]";
 
 // Odoo's own per-page cap for this sync — unrelated to the D1 fix below,
 // this only bounds how many rows one search_read/line-read pair covers.
@@ -145,6 +150,7 @@ export async function syncOdooInvoices(db: Kysely<Database>, d1: D1Database, con
   let totalChecked = 0;
   let flaggedYes = 0;
   const pendingWrites: PendingWrite[] = [];
+  const urnLines: BilledUrnLine[] = [];
 
   try {
     // One authenticate call for the entire sync and one total count, both
@@ -159,6 +165,9 @@ export async function syncOdooInvoices(db: Kysely<Database>, d1: D1Database, con
 
       for (const inv of invoices) {
         const existing = existingByOdooId.get(inv.id);
+        for (const l of inv.lines) {
+          if (l.product?.startsWith(URN_PRODUCT_PREFIX)) urnLines.push({ text: l.name, quantity: l.quantity, unitPrice: l.unitPrice });
+        }
 
         // Every order this invoice bills (a weekly per-location invoice bills
         // dozens), whatever the match below decides about the invoice row itself.
@@ -277,6 +286,8 @@ export async function syncOdooInvoices(db: Kysely<Database>, d1: D1Database, con
       );
       await runAtomicBatch(d1, queries);
     }
+    await saveUrnPrices(db, d1, urnPriceByDay(urnLines));
+
     // An order that appears on a posted Odoo invoice has been invoiced: set the
     // Shipped tab's Invoice box to Yes wherever it isn't already (blank or No).
     // One statement with no bound ids, so the number of orders never matters.

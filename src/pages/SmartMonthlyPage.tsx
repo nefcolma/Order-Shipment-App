@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { useAuth } from "../context/AuthContext";
 import { api, ApiError } from "../lib/api";
 import { formatDateMMDDYYYY } from "../lib/dateFormat";
+import { formatMoney } from "./BillingPage";
 
 interface MonthNumbers {
   month: string;
@@ -21,7 +22,20 @@ interface Report {
   thresholdFromYear: number | null;
   baselineThrough: string | null;
   months: MonthNumbers[];
-  quarters: { quarter: number; total: number; overUnder: number; status: "CLOSED" | "IN_PROGRESS" | "NOT_STARTED" }[];
+  quarters: {
+    quarter: number;
+    total: number;
+    overUnder: number;
+    status: "CLOSED" | "IN_PROGRESS" | "NOT_STARTED";
+    prices: number[];
+    urnSales: number;
+    rebateIfReached: number;
+    rebate: number;
+  }[];
+  rebateRate: number;
+  rebateTotal: number;
+  /** Set when some urns shipped after the last billed day, so their price is not confirmed yet. */
+  provisionalPrice: { after: string; price: number } | null;
   states: { state: string; months: number[]; total: number }[];
   total: number;
   comparison: { month: string; spreadsheet: number; app: number; difference: number }[];
@@ -56,6 +70,14 @@ function QuarterCard({ q, threshold }: { q: Report["quarters"][number]; threshol
             : q.status === "CLOSED"
               ? `${num(-q.overUnder)} under the ${num(threshold)} threshold`
               : `${num(-q.overUnder)} more to reach ${num(threshold)}`}
+        </div>
+      )}
+      {q.status !== "NOT_STARTED" && (
+        <div style={{ marginTop: "var(--space-2)" }}>
+          Rebate: <strong>{formatMoney(q.rebate)}</strong>
+          {q.status === "IN_PROGRESS" && !over && (
+            <div style={{ color: "var(--color-text-muted)" }}>{formatMoney(q.rebateIfReached)} so far, due only if the threshold is reached</div>
+          )}
         </div>
       )}
     </div>
@@ -177,6 +199,50 @@ export default function SmartMonthlyPage() {
         {data.quarters.map((q) => (
           <QuarterCard key={q.quarter} q={q} threshold={data.threshold} />
         ))}
+      </div>
+
+      <div className="card" style={{ overflowX: "auto" }}>
+        <h3 style={{ marginTop: 0 }}>Rebate</h3>
+        <table className="data-table monthly-table">
+          <thead>
+            <tr>
+              <th>Quarter</th>
+              <th>Urns</th>
+              <th>Urn price</th>
+              <th>Urn sales</th>
+              <th>{data.rebateRate * 100}% of sales</th>
+              <th>Rebate</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.quarters
+              .filter((q) => q.status !== "NOT_STARTED")
+              .map((q) => (
+                <tr key={q.quarter}>
+                  <td>Quarter {q.quarter}</td>
+                  <td>{num(q.total)}</td>
+                  <td>{q.prices.map(formatMoney).join(" / ")}</td>
+                  <td>{formatMoney(q.urnSales)}</td>
+                  <td>{formatMoney(q.rebateIfReached)}</td>
+                  <td>
+                    <strong>{formatMoney(q.rebate)}</strong>
+                  </td>
+                </tr>
+              ))}
+          </tbody>
+          <tfoot>
+            <tr className="totals-row">
+              <td colSpan={5}>Total {data.year}</td>
+              <td>{formatMoney(data.rebateTotal)}</td>
+            </tr>
+          </tfoot>
+        </table>
+        <p style={{ color: "var(--color-text-muted)", marginBottom: 0 }}>
+          Urns × urn price × {data.rebateRate * 100}%. A quarter below the threshold gets no rebate. The price is what was invoiced for the
+          urn on the day it shipped, not the current Smart Charges amount.
+          {data.provisionalPrice &&
+            ` Urns shipped after ${formatDateMMDDYYYY(data.provisionalPrice.after)} use the last invoiced price (${formatMoney(data.provisionalPrice.price)}) until their invoices are synced.`}
+        </p>
       </div>
 
       <div className="card" style={{ overflowX: "auto" }}>

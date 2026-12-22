@@ -23,7 +23,12 @@ export interface CountRow {
   category: Category;
   grouping: Grouping;
   urns: number;
+  /** What the urn was billed at when it shipped (worker/lib/urnPrices.ts). */
+  urnPrice: number;
 }
+
+/** The rebate is this share of the urn sales of a quarter that reaches the threshold; otherwise there is none. */
+export const REBATE_RATE = 0.16;
 
 const NUMBER_OF_URNS = /\b(\d{1,2})\s*(?:[a-z]+\s+)?urns?\b/i;
 const NOT_AN_URN = /book|libro|medallion|medallón/i;
@@ -64,6 +69,14 @@ export interface QuarterNumbers {
   total: number;
   overUnder: number;
   status: "CLOSED" | "IN_PROGRESS" | "NOT_STARTED";
+  /** Every price billed in the quarter, lowest first (two when the price went up during it). */
+  prices: number[];
+  /** Urns × the price each was billed at. */
+  urnSales: number;
+  /** 16% of urnSales, whether or not the threshold is reached. */
+  rebateIfReached: number;
+  /** What is actually due: zero until the quarter reaches the threshold. */
+  rebate: number;
 }
 
 export interface SmartMonthlyReport {
@@ -71,6 +84,7 @@ export interface SmartMonthlyReport {
   quarters: QuarterNumbers[];
   states: { state: string; months: number[]; total: number }[];
   total: number;
+  rebateTotal: number;
 }
 
 export function monthKeys(year: number): string[] {
@@ -90,6 +104,9 @@ export function buildSmartMonthlyReport(year: number, rows: CountRow[], threshol
     smartIndividual: 0,
   }));
   const states = new Map<string, number[]>();
+  // In cents, so thousands of urns add up exactly.
+  const salesCents = [0, 0, 0, 0];
+  const prices = [0, 1, 2, 3].map(() => new Set<number>());
 
   for (const r of rows) {
     const i = keys.indexOf(r.month);
@@ -97,6 +114,9 @@ export function buildSmartMonthlyReport(year: number, rows: CountRow[], threshol
     const m = months[i]!;
     const combined = r.grouping === "COMBINED";
     m.total += r.urns;
+    const q = Math.floor(i / 3);
+    salesCents[q]! += r.urns * Math.round(r.urnPrice * 100);
+    prices[q]!.add(r.urnPrice);
     m[combined ? "combined" : "individual"] += r.urns;
     if (r.category === "LEGACY") m[combined ? "legacyCombined" : "legacyIndividual"] += r.urns;
     else m[combined ? "smartCombined" : "smartIndividual"] += r.urns;
@@ -110,7 +130,18 @@ export function buildSmartMonthlyReport(year: number, rows: CountRow[], threshol
     const first = (quarter - 1) * 3;
     const total = months.slice(first, first + 3).reduce((sum, m) => sum + m.total, 0);
     const status = thisMonth < keys[first]! ? "NOT_STARTED" : thisMonth > keys[first + 2]! ? "CLOSED" : "IN_PROGRESS";
-    return { quarter, total, overUnder: total - threshold, status };
+    const cents = salesCents[quarter - 1]!;
+    const rebateIfReached = Math.round(cents * REBATE_RATE) / 100;
+    return {
+      quarter,
+      total,
+      overUnder: total - threshold,
+      status,
+      prices: [...prices[quarter - 1]!].sort((a, b) => a - b),
+      urnSales: cents / 100,
+      rebateIfReached,
+      rebate: total >= threshold ? rebateIfReached : 0,
+    };
   });
 
   return {
@@ -120,5 +151,6 @@ export function buildSmartMonthlyReport(year: number, rows: CountRow[], threshol
       .map(([state, perMonth]) => ({ state, months: perMonth, total: perMonth.reduce((a, b) => a + b, 0) }))
       .sort((a, b) => a.state.localeCompare(b.state)),
     total: months.reduce((sum, m) => sum + m.total, 0),
+    rebateTotal: Math.round(quarters.reduce((sum, q) => sum + q.rebate * 100, 0)) / 100,
   };
 }

@@ -6,7 +6,8 @@ import { recordAudit } from "../lib/audit";
 import { currentCentralDateKey } from "../lib/centralTime";
 import { buildMultiSheetXls } from "../lib/reportEngine";
 import { groupOrdersForShipping } from "../lib/shipmentGrouping";
-import { buildSmartMonthlyReport, monthKeys, shipDay, urnCount, type CountRow } from "../lib/smartMonthly";
+import { buildSmartMonthlyReport, monthKeys, REBATE_RATE, shipDay, urnCount, type CountRow } from "../lib/smartMonthly";
+import { priceLookup } from "../lib/urnPrices";
 import { requireAuth, requireBillingAccess, requireRole, type AppEnv } from "../middleware/auth";
 
 /**
@@ -19,8 +20,10 @@ smartMonthlyRoutes.use("*", requireAuth, requireBillingAccess);
 const FIRST_YEAR = 2026;
 const MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
+type AppRow = Omit<CountRow, "urnPrice"> & { day: string };
+
 /** Every urn the app has as shipped, one row per shipment, with the day it counts for. */
-async function loadAppCounts(db: Kysely<Database>, year: number): Promise<(CountRow & { day: string })[]> {
+async function loadAppCounts(db: Kysely<Database>, year: number): Promise<AppRow[]> {
   const rows = await db
     .selectFrom("shipments as s")
     .innerJoin("orders as o", "o.id", "s.order_id")
@@ -55,7 +58,7 @@ async function loadAppCounts(db: Kysely<Database>, year: number): Promise<(Count
     }
   }
 
-  const out: (CountRow & { day: string })[] = [];
+  const out: AppRow[] = [];
   for (const r of rows) {
     const at = r.label_created_at ?? r.shipped_at;
     if (!at) continue;
@@ -76,19 +79,26 @@ async function loadAppCounts(db: Kysely<Database>, year: number): Promise<(Count
 
 async function buildPayload(db: Kysely<Database>, year: number) {
   const today = currentCentralDateKey();
-  const [settings, baseline, app] = await Promise.all([
+  const [settings, baselineRows, app, prices] = await Promise.all([
     db.selectFrom("smart_rebate_years").selectAll().where("year", "<=", year).orderBy("year", "desc").limit(1).executeTakeFirst(),
     db.selectFrom("smart_monthly_baseline").selectAll().where("month", ">=", `${year}-01`).where("month", "<=", `${year}-12`).execute(),
     loadAppCounts(db, year),
+    db.selectFrom("urn_prices").select(["ship_day", "price"]).execute(),
   ]);
+  const baseline: CountRow[] = baselineRows.map(({ urn_price, ...r }) => ({ ...r, urnPrice: urn_price }));
   if (!settings) throw new Error(`No rebate threshold is stored for ${year} or any earlier year.`);
 
   const baselineThrough = settings.year === year ? settings.baseline_through : null;
-  const counted: CountRow[] = baselineThrough ? [...baseline, ...app.filter((r) => r.day > baselineThrough)] : app;
+  const priceOn = priceLookup(prices);
+  const live = (baselineThrough ? app.filter((r) => r.day > baselineThrough) : app).map((r) => ({ ...r, urnPrice: priceOn(r.day) }));
+  const counted: CountRow[] = baselineThrough ? [...baseline, ...live] : live;
+  // Urns shipped after the last billed day use that day's price until their invoice exists.
+  const pricedThrough = prices.reduce((last, p) => (p.ship_day > last ? p.ship_day : last), "");
+  const provisionalPrice = live.some((r) => r.urns > 0 && r.day > pricedThrough) ? { after: pricedThrough, price: priceOn(today) } : null;
   const report = buildSmartMonthlyReport(year, counted, settings.quarterly_threshold, today);
 
   // For the days that come from the spreadsheet, what the app itself has — so the two can be checked against each other.
-  const sum = (rows: CountRow[], month: string) => rows.reduce((n, r) => (r.month === month ? n + r.urns : n), 0);
+  const sum = (rows: Pick<CountRow, "month" | "urns">[], month: string) => rows.reduce((n, r) => (r.month === month ? n + r.urns : n), 0);
   const comparison = baselineThrough
     ? monthKeys(year)
         .filter((month) => month <= baselineThrough.slice(0, 7))
@@ -107,6 +117,8 @@ async function buildPayload(db: Kysely<Database>, year: number) {
     /** Set when this year has no threshold of its own and uses an earlier year's. */
     thresholdFromYear: settings.year === year ? null : settings.year,
     baselineThrough,
+    rebateRate: REBATE_RATE,
+    provisionalPrice,
     ...report,
     comparison,
   };
@@ -137,13 +149,17 @@ smartMonthlyRoutes.get("/export", async (c) => {
     [`Urns shipped per month ${year}`],
     ["Quarterly threshold for rebate", p.threshold],
     [],
-    ["Quarter", "Total", "Over / (Under)", "Status"],
+    ["Quarter", "Total", "Over / (Under)", "Status", "Urn Price", "Urn Sales", `Rebate (${REBATE_RATE * 100}%)`],
     ...p.quarters.map((q) => [
       `Q${q.quarter}`,
       q.total,
       q.status === "NOT_STARTED" ? "" : q.overUnder,
       q.status === "CLOSED" ? "Closed" : q.status === "IN_PROGRESS" ? "In progress" : "Not started",
+      q.prices.length === 1 ? q.prices[0] : q.prices.map((n) => n.toFixed(2)).join(" / "),
+      q.status === "NOT_STARTED" ? "" : q.urnSales,
+      q.status === "NOT_STARTED" ? "" : q.rebate,
     ]),
+    ["Total", p.total, "", "", "", "", p.rebateTotal],
     [],
     ["Month", "Total", "Combined", "Individual", "Legacy Combined", "Legacy Individual", "Smart Combined", "Smart Individual"],
     ...p.months.map((m, i) => [
